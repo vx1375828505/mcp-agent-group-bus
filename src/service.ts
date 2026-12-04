@@ -9,6 +9,7 @@ import { PushDispatcher, mentionedMemberIds } from "./push.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
+  AgentPushStats,
   BusConfig,
   Contact,
   ContactKind,
@@ -206,6 +207,41 @@ export class MessageService {
 
   close(): void {
     this.push.close();
+  }
+
+  /** Live GET /mcp SSE registry, shared with the HTTP server. */
+  get sseRegistry() {
+    return this.push.sse;
+  }
+
+  /** Per-agent SSE counters plus the existing HTTP callback counters. */
+  pushStats(): Record<string, AgentPushStats> {
+    const sse = this.push.sse.stats();
+    const http = new Map(this.store.pushDeliveryStats().map((row) => [row.agent_id, row]));
+    const ids = new Set<string>(this.config.agents.map((agent) => agent.id));
+    for (const id of Object.keys(sse)) ids.add(id);
+    for (const id of http.keys()) ids.add(id);
+
+    const result: Record<string, AgentPushStats> = {};
+    for (const id of ids) {
+      const sseStats = sse[id];
+      const httpStats = http.get(id);
+      result[id] = {
+        sse_connections: sseStats?.connections ?? 0,
+        sse_connected_total: sseStats?.connectedTotal ?? 0,
+        sse_last_connected_at: sseStats?.lastConnectedAt ?? null,
+        sse_sent_total: sseStats?.sentTotal ?? 0,
+        http_callback: {
+          claimed_total: httpStats?.total ?? 0,
+          delivered: httpStats?.delivered ?? 0,
+          failed: httpStats?.failed ?? 0,
+          pending: httpStats?.pending ?? 0,
+          attempts: httpStats?.attempts ?? 0,
+          last_attempt_at: httpStats?.last_attempt_at ?? null,
+        },
+      };
+    }
+    return result;
   }
 
   // 人类（网页鉴权后的身份）始终是每个会话的成员；agent 必须显式存在于 room_members。

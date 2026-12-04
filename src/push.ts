@@ -5,7 +5,8 @@ import { request as httpsRequest } from "node:https";
 import type { MessageRow, MessageStore } from "./db.js";
 import { senderKind } from "./db.js";
 import { log } from "./logger.js";
-import type { AgentConfig, BusConfig } from "./types.js";
+import { SseRegistry } from "./sse.js";
+import type { AgentConfig, BusConfig, RoomKind } from "./types.js";
 
 export const PUSH_EVENT = "message.created";
 const PREVIEW_CHARS = 200;
@@ -26,6 +27,17 @@ export type PushPayload = {
   content: string;
   content_truncated: boolean;
   created_at: string;
+};
+
+/**
+ * GET /mcp SSE frame data. It mirrors the HTTP callback payload and adds the
+ * fields a streaming client needs without another lookup: room kind, a flat
+ * sender name, and an explicit 200-character preview.
+ */
+export type SsePushPayload = PushPayload & {
+  room_kind: RoomKind;
+  sender_name: string;
+  preview: string;
 };
 
 /**
@@ -87,6 +99,20 @@ export function buildPushPayload(row: MessageRow, agentId: string): PushPayload 
     content: truncated ? chars.slice(0, PREVIEW_CHARS).join("") : row.content,
     content_truncated: truncated,
     created_at: row.created_at,
+  };
+}
+
+export function buildSsePayload(
+  row: MessageRow,
+  agentId: string,
+  roomKind: RoomKind,
+): SsePushPayload {
+  const base = buildPushPayload(row, agentId);
+  return {
+    ...base,
+    room_kind: roomKind,
+    sender_name: row.sender_name,
+    preview: base.content,
   };
 }
 
@@ -205,6 +231,8 @@ function postNotification(
  * on the event loop, so a slow or offline receiver cannot delay or fail it.
  */
 export class PushDispatcher {
+  /** Live GET /mcp SSE connections, served in addition to HTTP callbacks. */
+  readonly sse = new SseRegistry();
   private readonly timers = new Set<NodeJS.Timeout>();
   private closed = false;
 
@@ -231,10 +259,15 @@ export class PushDispatcher {
         targets = targets.filter((member) => mentioned.has(member.member_id));
       }
       if (targets.length === 0) return;
+      const roomKind: RoomKind = room?.kind === "single" ? "single" : "group";
       const now = new Date().toISOString();
       for (const member of targets) {
         const agent = this.config.agents.find((item) => item.id === member.member_id);
-        if (!agent || (!agent.callbackUrl && !agent.callbackSocket)) continue;
+        if (!agent) continue;
+        // SSE is an independent channel: it works even for agents without a
+        // callback, and it never touches the HTTP callback dedupe ledger.
+        this.sse.send(agent.id, buildSsePayload(row, agent.id, roomKind));
+        if (!agent.callbackUrl && !agent.callbackSocket) continue;
         const secret = agent.callbackSecret || this.config.accessKey || agent.token;
         if (!secret) {
           log("warn", "push_no_secret", {
@@ -260,6 +293,7 @@ export class PushDispatcher {
     this.closed = true;
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    this.sse.close();
   }
 
   private schedule(row: MessageRow, agent: AgentConfig, secret: string, attempt: number): void {

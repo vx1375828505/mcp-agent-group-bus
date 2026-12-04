@@ -90,16 +90,58 @@ export function createBusHttpServer(
 
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
-        allow: "POST, OPTIONS",
+        allow: "GET, POST, OPTIONS",
         "access-control-allow-headers": "Authorization, Content-Type, X-Bus-Access-Key, MCP-Protocol-Version, Mcp-Session-Id",
-        "access-control-allow-methods": "POST, OPTIONS",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
       });
       res.end();
       return;
     }
 
+    if (req.method === "GET") {
+      let sseAgent;
+      try {
+        sseAgent = authenticateHttp(config, req.headers);
+      } catch (error) {
+        log("warn", "auth_failed", {
+          request_id: requestId,
+          ip: req.socket.remoteAddress,
+          channel: "sse",
+        });
+        res.setHeader("www-authenticate", 'Bearer realm="mcp"');
+        writeJson(res, 401, {
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "unauthorized" },
+          id: null,
+        });
+        return;
+      }
+
+      // Experimental server->client channel from the 2025-06-18 Streamable
+      // HTTP spec. Authentication is identical to POST /mcp; the connection
+      // stays open and receives heartbeat comments plus `event: message`
+      // frames for routed pushes.
+      req.socket.setTimeout(0);
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      res.flushHeaders();
+      res.write("retry: 3000\n\n");
+      service.sseRegistry.register(
+        sseAgent.id,
+        res,
+        req.socket.remoteAddress ?? "unknown",
+        typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined,
+      );
+      res.write(": connected\n\n");
+      return;
+    }
+
     if (req.method !== "POST") {
-      res.writeHead(405, { allow: "POST, OPTIONS" });
+      res.writeHead(405, { allow: "GET, POST, OPTIONS" });
       res.end();
       return;
     }

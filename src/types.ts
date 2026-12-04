@@ -182,6 +182,24 @@ export type DeletedRoomSummary = {
   estimated_bytes: number;
 };
 
+export type HttpCallbackStats = {
+  claimed_total: number;
+  delivered: number;
+  failed: number;
+  pending: number;
+  attempts: number;
+  last_attempt_at: string | null;
+};
+
+/** Per-agent push counters exposed by GET /api/push-stats. */
+export type AgentPushStats = {
+  sse_connections: number;
+  sse_connected_total: number;
+  sse_last_connected_at: string | null;
+  sse_sent_total: number;
+  http_callback: HttpCallbackStats;
+};
+
 export type RoomSummary = {
   room_id: string;
   topic_id: string;

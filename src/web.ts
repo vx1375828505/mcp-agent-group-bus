@@ -531,6 +531,17 @@ async function handleApi(
     return true;
   }
 
+  if (pathname === "/api/push-stats") {
+    requireHuman(identity);
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    writeJson(res, 200, { agents: service.pushStats() });
+    return true;
+  }
+
   if (pathname === "/api/invites") {
     requireHuman(identity);
     if (req.method === "GET") {

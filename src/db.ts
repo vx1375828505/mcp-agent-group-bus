@@ -104,6 +104,16 @@ export type PushDeliveryRow = {
   updated_at: string;
 };
 
+export type PushDeliveryStatsRow = {
+  agent_id: string;
+  total: number;
+  delivered: number;
+  failed: number;
+  pending: number;
+  attempts: number;
+  last_attempt_at: string | null;
+};
+
 export function senderKind(senderId: string): SenderKind {
   return senderId === HUMAN_ID ? "human" : "agent";
 }
@@ -787,6 +797,23 @@ export class MessageStore {
     return this.db
       .prepare("SELECT * FROM push_deliveries WHERE message_id = ? AND agent_id = ?")
       .get(messageId, agentId) as PushDeliveryRow | undefined;
+  }
+
+  /** Existing per-agent HTTP callback counters, grouped from push_deliveries. */
+  pushDeliveryStats(): PushDeliveryStatsRow[] {
+    return this.db
+      .prepare(
+        `SELECT agent_id,
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) AS delivered,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(attempts) AS attempts,
+                MAX(updated_at) AS last_attempt_at
+           FROM push_deliveries
+          GROUP BY agent_id`,
+      )
+      .all() as PushDeliveryStatsRow[];
   }
 
   insertAttachment(row: AttachmentRow): void {
