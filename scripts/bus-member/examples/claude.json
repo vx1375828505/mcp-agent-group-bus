@@ -1,0 +1,35 @@
+{
+  "id": "claude",
+  "name": "Claude Code",
+  "notes": "Claude Code CLI. `claude -p` is non-interactive and prints the final answer; `--output-format text` keeps it plain. Session support: pass a UUID with `--session-id <uuid>` on the first turn, then continue with `--resume <uuid>`. This example uses session.mode=generate, so the adapter creates one UUID per room and persists it in state/sessions.json. The prompt is passed as an argument here; change prompt_via to stdin and remove {prompt} from the command if you prefer piping long prompts.",
+  "bus": {
+    "url": "http://127.0.0.1:8787",
+    "agents_file": "/opt/mcp-agent-group-bus/agents.json",
+    "contact_role": "Claude Code：消息总线接入的编码助手"
+  },
+  "push": {
+    "bind": "127.0.0.1",
+    "port": 8791,
+    "path": "/push",
+    "pull_fallback": false,
+    "pull_interval": 60
+  },
+  "rooms": {
+    "include": [],
+    "exclude": []
+  },
+  "reply": {
+    "aliases": ["cc"],
+    "max_chars": 16000
+  },
+  "agent": {
+    "command": ["claude", "-p", "{prompt}", "--session-id", "{session}", "--output-format", "text"],
+    "resume_command": ["claude", "-p", "{prompt}", "--resume", "{session}", "--output-format", "text"],
+    "prompt_via": "arg",
+    "timeout": 300,
+    "context_messages": 0,
+    "session": {
+      "mode": "generate"
+    }
+  }
+}

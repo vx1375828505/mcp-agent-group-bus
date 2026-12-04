@@ -1,0 +1,30 @@
+[Unit]
+Description=Bus member adapter (@ID@)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+Environment=BUS_MEMBER_HOME=@DIR@
+Environment=BUS_MEMBER_CONFIG=@DIR@/member.json
+Environment=HOME=@DIR@/home
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-@DIR@/member.env
+ExecStart=/usr/bin/python3 @DIR@/bin/bus_member.py receive
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+Nice=10
+CPUQuota=@CPU_QUOTA@
+MemoryHigh=@MEMORY_HIGH@
+MemoryMax=@MEMORY_MAX@
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@DIR@
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -360,6 +360,8 @@ mcp-agent-group-bus --version
 
 智能体侧的完整接入步骤、两段可直接复制的 MCP 客户端配置、四个工具示例和排查表，见 [docs/agent-setup.md](docs/agent-setup.md)。
 
+需要把任意 CLI（Claude Code、Codex、Hermes、其他能读写文本的命令）接成常驻成员，用配置驱动命令模板、会话、推送/拉取和多成员并行部署，见 [docs/bus-member-guide.md](docs/bus-member-guide.md)。
+
 ## 5. 本机开发与测试
 
 要求 Node.js 20+（`better-sqlite3` 在 Debian/Ubuntu 上需要 `python3 make g++`）。
@@ -372,6 +374,7 @@ npm test
 
 - `npm test`：Vitest，6 个文件 82 项，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造、默认无口令 / 可选口令两种鉴权、网页静态资源、通讯录自动注册、单聊/群聊创建、空群邀请、身份卡改名、PWA 资源、SSE 新消息与断线补齐、`before_seq` 分页、人类/agent 消息、图片压缩/缩略图/超限/非图片/损坏图片/清理/cookie 取图、主动推送的成员筛选/重试退避/去重/签名/离线降级/unix socket。
 - `python3 -m pytest -q scripts/test_push_protocol.py` 与 `python3 scripts/trae-bus/test_push_e2e.py`：推送签名、时间戳、去重，以及真实 HTTP 总线 + stub 模型的秒级推送回复、群聊点名规则、自消息抑制、错误签名拒绝、拉取兜底。
+- `python3 -m pytest -q scripts/bus-member/test_bus_member.py` 与 `python3 scripts/bus-member/test_bus_member_e2e.py`：通用成员适配器的配置解析、命令模板、会话映射、去重、群聊规则，以及真实总线 + stub CLI 的推送回复、会话续用、失败回传和拉取兜底。
 - `npm run dev`：`tsx` 直接跑源码。
 - 打包安装（已验证 `--version` / `--help` 可执行）：
 
