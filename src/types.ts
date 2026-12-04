@@ -100,6 +100,11 @@ export type ReadMessagesInput = {
   after_message_id?: string;
   limit?: number;
   wait_seconds?: number;
+  /**
+   * 只返回点名自己的消息。单聊没有 `@` 语义，返回除自己以外的全部消息；
+   * 群聊只返回 `@<自己的显示名>` 且在 token 边界结束的消息，并排除自己发的消息。
+   */
+  mentions_only?: boolean;
 };
 
 export type GetLatestIdInput = {

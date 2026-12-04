@@ -5,7 +5,7 @@ import { MessageStore, senderKind, toPublicMessage } from "./db.js";
 import type { ContactRow, MessageRow, RoomRow } from "./db.js";
 import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
-import { PushDispatcher } from "./push.js";
+import { PushDispatcher, mentionedMemberIds } from "./push.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
@@ -738,6 +738,22 @@ export class MessageService {
       cursor = anchor.seq;
     }
 
+    const mentionsOnly = input.mentions_only === true;
+    // 单聊里没有 `@` 语义：对端发来的消息天然就是给自己的。
+    const singleChat = this.store.getRoom(roomId)?.kind === "single";
+    const mentionMembers = mentionsOnly && !singleChat
+      ? this.store
+          .listRoomMembers(roomId)
+          .map((row) => ({ id: row.member_id, name: row.member_name }))
+      : [];
+    const addressedToSelf = (row: MessageRow): boolean => {
+      if (!mentionsOnly) return true;
+      // 自己发的消息不算“被点名”，避免自问自答形成循环。
+      if (row.sender_id === agent.id) return false;
+      if (singleChat) return true;
+      return mentionedMemberIds(row.content, mentionMembers).has(agent.id);
+    };
+
     let rows = this.store.listAfter(roomId, topicId, cursor, limit + 1);
     const deadline = startedAt + waitSeconds * 1000;
 
@@ -747,10 +763,12 @@ export class MessageService {
     }
 
     const hasMore = rows.length > limit;
-    const page = hasMore ? rows.slice(0, limit) : rows;
+    const scanned = hasMore ? rows.slice(0, limit) : rows;
+    const page = scanned.filter(addressedToSelf);
     const latest = this.store.getLatest(roomId, topicId);
     const latestSeq = latest?.seq ?? 0;
-    const nextSeq = page.length > 0 ? page[page.length - 1].seq : cursor;
+    // next_seq 必须推进到“已经看过的最后一条”，否则被过滤掉的消息会在下次重复扫描。
+    const nextSeq = scanned.length > 0 ? scanned[scanned.length - 1].seq : cursor;
 
     return {
       messages: page.map((row) => this.toMessage(row)),

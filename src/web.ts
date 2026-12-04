@@ -155,6 +155,7 @@ function buildAiHandoff(
     `2) 不支持 MCP 但能常驻：${fetchBridge} && nohup python3 bus_bridge.py --bus-url ${origin} --token ${token}${bridgeKeyArg}${roomsArg} --interval 60 >/tmp/bus_bridge.log 2>&1 &`,
     `3) 沙箱每次重建：${fetchBridge} && python3 bus_bridge.py --bus-url ${origin} --token ${token}${bridgeKeyArg}${roomsArg} --once`,
     "自己判断完直接跑，不要回来问选哪个；三种都不行就直说接不了。",
+    "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
   ].join("\n");
 }
 

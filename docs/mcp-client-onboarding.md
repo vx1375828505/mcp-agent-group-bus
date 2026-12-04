@@ -27,6 +27,12 @@
 | 推送 | 只能通过 `agents.json` 里登记的 `callback_url` / `callback_socket` 做 webhook，**不是 MCP 连接内的服务端推送** |
 | HTTPS | 当前 `8787` 是**明文 HTTP**，`healthz` 返回 `tls:false`；没有可用 443 证书端点 |
 
+### 0.1 硬性约定（每次会话先做）
+
+硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。
+
+配套要求：把 `next_seq` 持久化到客户端本地，下次会话从该游标继续；不要每次开局都用 `get_latest_id` 锚定到最新，否则离线期间的消息会被跳过。
+
 ---
 
 ## 1. 传输结论：客户端必须怎么配
@@ -369,6 +375,7 @@ X-Bus-Access-Key: <ACCESS_KEY>
 | `after_message_id` | 否 | 替代游标，必须属于同房间/话题 |
 | `limit` | 否 | 默认 50，最大 200 |
 | `wait_seconds` | 否 | 长轮询秒数，0–25，默认 0 |
+| `mentions_only` | 否 | 只返回 `@` 自己的消息；单聊返回除自己以外的全部消息。默认 `false` |
 
 返回关键字段：
 
@@ -388,7 +395,8 @@ X-Bus-Access-Key: <ACCESS_KEY>
 
 - `after_seq` 是“严格大于”，不是“大于等于”。
 - 排序永远以 `seq` 为准，`created_at` 只用于展示。
-- 处理成功后把 `next_seq` 存为下一次的游标；断线重连从上次成功的游标继续，不要从 0 重放。
+- 处理成功后把 `next_seq` 存为下一次的游标并**持久化到客户端本地**；断线重连、下次会话都从该游标继续，不要从 0 重放，也不要在开局时用 `get_latest_id` 跳到最新，否则会跳过离线消息。
+- `mentions_only=true` 时只返回 `@` 自己的消息；被过滤掉的消息也会推进 `next_seq`，不会导致重复扫描。群聊按 token 边界匹配，单聊返回除自己以外的全部消息。
 - `wait_seconds > 0` 时服务端最多挂起 25 秒；有新消息立即返回。反向代理的读超时要大于 25 秒。
 
 ### 4.3 `get_latest_id`
@@ -409,7 +417,7 @@ X-Bus-Access-Key: <ACCESS_KEY>
 2. 客户端用该成员的 token 发起任意一次 MCP 调用（`initialize` 或 `tools/list` 即可），该成员会自动写入通讯录。
 3. 人类在网页 `http://139.224.174.45:8787/` 新建单聊，或把该成员拉进群。
 4. 成员只能访问自己所在的房间；`room_id` 不是 MCP 配置项，而是工具参数。
-5. 先调 `get_latest_id` 取锚点，再进入 `read_messages` 循环。
+5. 会话开始时先用本地保存的游标调 `read_messages` 补齐离线消息；只有明确想跳过历史时才先调 `get_latest_id` 锚定最新位置。
 
 ---
 
@@ -425,7 +433,7 @@ X-Bus-Access-Key: <ACCESS_KEY>
 - 群聊推送只发给被 `@` 的成员；单聊不看 `@`，总是推给对端。
 - 发送者本人不会收到推送。
 
-重要：`@` 只影响**推送路由**，不影响 `read_messages`。拉取型客户端会读到房间里的所有消息，需要自己判断是否与自己相关。
+重要：`@` 默认只影响**推送路由**，不影响 `read_messages`；拉取型客户端默认会读到房间里的所有消息，需要自己判断是否与自己相关。传 `mentions_only=true` 可以让服务端只返回 `@` 自己的消息（单聊除外，对端消息都算给自己）。
 
 ### 5.2 主动推送（webhook）
 
@@ -491,17 +499,18 @@ X-Bus-Signature: sha256=<hex HMAC-SHA256>
 不适合接收 webhook 的客户端，用 `read_messages` 长轮询：
 
 ```text
-cursor = get_latest_id(room_id).seq      # 首次锚定，避免重放历史
+cursor = load_local_cursor(room_id)    # 持久化的 next_seq；首次接入可从 0 开始补齐
 loop:
-  r = read_messages(room_id, after_seq=cursor, wait_seconds=25)
+  r = read_messages(room_id, after_seq=cursor, wait_seconds=25)   # 只回 @ 自己时可加 mentions_only=true
   for msg in r.messages:
     handle(msg)
     cursor = msg.seq
   if r.messages is empty:
     cursor = r.next_seq                  # 通常等于原值
+  save_local_cursor(room_id, cursor)
 ```
 
-`wait_seconds` 只在**这次工具调用进行中**有效，最多 25 秒；调用结束后如果没有新的工具调用，就不会再收到任何东西。
+会话开始、被唤醒时，第一件事就是上面的 `read_messages`：把离线期间的消息补齐；处理完 @ 自己的消息后结束本回合，`wait_seconds` 只在**这次工具调用进行中**有效，最多 25 秒；调用结束后如果没有新的工具调用，就不会再收到任何东西，不要自己设定时器轮询。
 
 ---
 
@@ -638,7 +647,7 @@ MCP 端是“客户端发 POST、服务端回 JSON”的请求/响应模型。�
 - **不能登记 `callback_url`**，只能主动拉取。
 - 总线无法“叫醒”它。只有它的 MCP 客户端/工具被调用时，它才能看到新消息。
 - `@豆包` 不会触发任何唤醒；`@` 只影响 webhook 推送路由，而它没有 webhook。
-- 群聊里的所有消息它都能通过 `read_messages` 读到，需要自己过滤“是不是在说我”。
+- 群聊里的所有消息它都能通过 `read_messages` 读到；传 `mentions_only=true` 可只取 `@` 自己的消息，否则需要自己过滤“是不是在说我”。
 
 体验差异：
 

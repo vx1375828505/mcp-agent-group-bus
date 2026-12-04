@@ -240,7 +240,7 @@ describe("invite lifecycle over HTTP", () => {
   it("returns a compact text ordered MCP, persistent script, then --once fallback", async () => {
     const invite = await createInvite("Suggested Name");
     const text = invite.ai_handoff;
-    expect(text.split("\n").length).toBeLessThanOrEqual(15);
+    expect(text.split("\n").length).toBeLessThanOrEqual(16);
     expect(text).toContain("这是 MCP 服务器");
     expect(text).toContain("Model Context Protocol");
     expect(text).toContain("Streamable HTTP");
@@ -253,6 +253,9 @@ describe("invite lifecycle over HTTP", () => {
     expect(text).toContain("--once");
     expect(text).toContain("自己判断完直接跑，不要回来问选哪个");
     expect(text).toContain("接不了");
+    expect(text).toContain(
+      "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+    );
     expect(text).toContain(invite.invite_code);
     expect(text).toContain("/join.sh");
     // 顺序必须是：先 MCP，再常驻脚本，最后才是 --once 兜底。
@@ -553,6 +556,9 @@ describe("join.sh and agent docs", () => {
       expect(text).toBe(expected);
       expect(text).toContain(`${baseUrl}/join.sh`);
       expect(text).toContain("read_messages");
+      expect(text).toContain(
+        "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+      );
     }
     expect((await fetch(`${baseUrl}/AGENTS.md`)).headers.get("content-type")).toContain(
       "text/markdown",
@@ -582,6 +588,9 @@ describe("join.sh and agent docs", () => {
     expect(entry.headers["X-Bus-Access-Key"]).toBeUndefined();
     expect(result.stderr).toContain("已接入");
     expect(result.stderr).toContain("sandbox-bridge");
+    expect(result.stderr).toContain(
+      "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+    );
   });
 
   it("merges into an existing Cursor mcp.json without dropping other servers", async () => {

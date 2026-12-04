@@ -149,6 +149,100 @@ describe("MessageService", () => {
     ]);
   });
 
+  it("returns every message accumulated while an agent was offline", async () => {
+    seedRoom("offline", [agentA, agentB]);
+    const sent = [
+      service.sendMessage(agentA, { room_id: "offline", content: "offline-1" }),
+      service.sendMessage(agentA, { room_id: "offline", content: "offline-2" }),
+      service.sendMessage(agentA, { room_id: "offline", content: "offline-3" }),
+    ];
+
+    // agentB 在三条消息写入期间都不在线，重新上线后从 0 开始补齐。
+    const page = await service.readMessages(agentB, {
+      room_id: "offline",
+      after_seq: 0,
+      limit: 50,
+    });
+    expect(page.messages.map((message) => message.content)).toEqual([
+      "offline-1",
+      "offline-2",
+      "offline-3",
+    ]);
+    expect(page.messages.map((message) => message.seq)).toEqual(sent.map((item) => item.message.seq));
+    expect(page.next_seq).toBe(sent[2].message.seq);
+    expect(page.latest_seq).toBe(sent[2].message.seq);
+    expect(page.has_new).toBe(false);
+  });
+
+  it("reads incrementally by cursor without replaying or skipping messages", async () => {
+    seedRoom("incremental", [agentA, agentB]);
+    const first = service.sendMessage(agentA, { room_id: "incremental", content: "first" });
+    const second = service.sendMessage(agentA, { room_id: "incremental", content: "second" });
+
+    const pageOne = await service.readMessages(agentB, {
+      room_id: "incremental",
+      after_seq: 0,
+      limit: 1,
+    });
+    expect(pageOne.messages.map((message) => message.message_id)).toEqual([
+      first.message.message_id,
+    ]);
+    expect(pageOne.has_more).toBe(true);
+
+    const third = service.sendMessage(agentA, { room_id: "incremental", content: "third" });
+    const pageTwo = await service.readMessages(agentB, {
+      room_id: "incremental",
+      after_seq: pageOne.next_seq,
+      limit: 50,
+    });
+    expect(pageTwo.messages.map((message) => message.message_id)).toEqual([
+      second.message.message_id,
+      third.message.message_id,
+    ]);
+    expect(pageTwo.next_seq).toBe(third.message.seq);
+
+    const pageThree = await service.readMessages(agentB, {
+      room_id: "incremental",
+      after_seq: pageTwo.next_seq,
+    });
+    expect(pageThree.messages).toEqual([]);
+    expect(pageThree.next_seq).toBe(third.message.seq);
+    expect(pageThree.has_new).toBe(false);
+  });
+
+  it("returns only messages that @ the caller when mentions_only is set", async () => {
+    seedRoom("mentions", [agentA, agentB]);
+    service.sendMessage(agentA, { room_id: "mentions", content: "@Codex 给你看" });
+    service.sendMessage(agentB, { room_id: "mentions", content: "@Claude Code 请处理" });
+    service.sendMessage(agentA, { room_id: "mentions", content: "大家早" });
+    service.sendMessage(agentB, { room_id: "mentions", content: "@Claude CodeX 不是点名" });
+    service.sendMessage(agentB, { room_id: "mentions", content: "Claude Code 没有 @" });
+    const last = service.sendMessage(agentB, { room_id: "mentions", content: "@Codex 给 Codex" });
+
+    const page = await service.readMessages(agentA, {
+      room_id: "mentions",
+      after_seq: 0,
+      mentions_only: true,
+    });
+    expect(page.messages.map((message) => message.content)).toEqual(["@Claude Code 请处理"]);
+    // 被过滤掉的消息也必须推进游标，否则每次都会重复扫描。
+    expect(page.next_seq).toBe(last.message.seq);
+    expect(page.latest_seq).toBe(last.message.seq);
+    expect(page.has_new).toBe(false);
+  });
+
+  it("treats incoming single-chat messages as addressed to the agent", async () => {
+    service.touchAgent(agentA);
+    const room = service.createRoom({ member_ids: [agentA.id] });
+    service.sendHumanMessage({ room_id: room.room_id, content: "在吗" });
+
+    const page = await service.readMessages(agentA, {
+      room_id: room.room_id,
+      mentions_only: true,
+    });
+    expect(page.messages.map((message) => message.content)).toEqual(["在吗"]);
+  });
+
   it("derives sender identity from the agent, ignoring any extra sender field", () => {
     seedRoom("main", [agentA, agentB]);
     const forged = service.sendMessage(agentA, {
