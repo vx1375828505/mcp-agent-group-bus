@@ -162,7 +162,8 @@ def clean(text):
 
 def hermes(prompt, timeout=300):
     exe = shutil.which("hermes") or "/usr/local/bin/hermes"
-    env = dict(os.environ, HERMES_HOME=str(HOME), HOME=str(BASE), NO_COLOR="1", PYTHONUNBUFFERED="1")
+    env = dict(os.environ, HERMES_HOME=str(HOME), HOME=str(BASE), TERMINAL_CWD=str(HOME),
+               NO_COLOR="1", PYTHONUNBUFFERED="1")
     try:
         p = subprocess.run([exe, "chat", "-Q", "-q", prompt, "--max-turns", "8"],
                            input="", capture_output=True, text=True, timeout=timeout,
