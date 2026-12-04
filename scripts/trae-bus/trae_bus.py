@@ -24,21 +24,28 @@ import email.utils
 import fcntl
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import random
 import re
 import secrets
 import shutil
+import socketserver
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+try:  # Python 3.7+
+    from http.server import ThreadingHTTPServer
+except ImportError:  # Python 3.6: ThreadingHTTPServer was added in 3.7.
+    class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+        daemon_threads = True
 
 BASE = Path(os.environ.get("TRAE_BUS_HOME", "/opt/trae-bus"))
 STATE = BASE / "state"
@@ -343,6 +350,33 @@ def push_path(env):
     return (env.get("BUS_PUSH_PATH") or "/push").strip() or "/push"
 
 
+ISO8601_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def parse_iso8601(value):
+    """Parse an RFC3339 timestamp; datetime.fromisoformat is Python 3.7+."""
+    match = ISO8601_RE.match(str(value).strip())
+    if not match:
+        raise ValueError("not an ISO-8601 timestamp: %r" % (value,))
+    year, month, day, hour, minute, second = [
+        int(match.group(i)) for i in range(1, 7)]
+    frac = match.group(7) or ""
+    micro = int((frac + "000000")[:6]) if frac else 0
+    zone = match.group(8)
+    if not zone:
+        return datetime(year, month, day, hour, minute, second, micro)
+    if zone in ("Z", "z"):
+        return datetime(year, month, day, hour, minute, second, micro, timezone.utc)
+    sign = 1 if zone[0] == "+" else -1
+    digits = zone[1:].replace(":", "")
+    offset = timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+    return datetime(year, month, day, hour, minute, second, micro,
+                    timezone(sign * offset))
+
+
 def created_since_start(value, slack=2.0):
     """True when a pushed message was created after this process started.
 
@@ -350,7 +384,7 @@ def created_since_start(value, slack=2.0):
     that tiny window the push must still rewind the cursor and answer it.
     """
     try:
-        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        ts = parse_iso8601(value).timestamp()
     except Exception:
         return False
     return ts >= PROCESS_STARTED_AT - slack
@@ -547,8 +581,9 @@ def _model_once(prompt, env):
         p = subprocess.run(
             [exe, "chat", "-Q", "-q", prompt, "--max-turns", str(max_turns)],
             input="",
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=timeout,
             cwd=str(HOME),
             env=child_env,

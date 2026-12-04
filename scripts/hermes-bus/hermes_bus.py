@@ -19,10 +19,16 @@ modes:
   patrol  cheap one-shot health checks; wake Hermes only on anomaly/recovery and
           post the result to the same 1:1 room. Silent while healthy.
 """
-import argparse, email.utils, hashlib, hmac, json, os, random, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import argparse, email.utils, hashlib, hmac, json, os, random, re, secrets, shutil, socketserver, subprocess, sys, threading, time, urllib.error, urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+try:  # Python 3.7+
+    from http.server import ThreadingHTTPServer
+except ImportError:  # Python 3.6: ThreadingHTTPServer was added in 3.7.
+    class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+        daemon_threads = True
 
 BASE = Path(os.environ.get("HERMES_BUS_HOME", "/opt/hermes-bus"))
 STATE = BASE / "state"
@@ -139,6 +145,33 @@ def push_path(env):
     return (env.get("BUS_PUSH_PATH") or "/push").strip() or "/push"
 
 
+ISO8601_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def parse_iso8601(value):
+    """Parse an RFC3339 timestamp; datetime.fromisoformat is Python 3.7+."""
+    match = ISO8601_RE.match(str(value).strip())
+    if not match:
+        raise ValueError("not an ISO-8601 timestamp: %r" % (value,))
+    year, month, day, hour, minute, second = [
+        int(match.group(i)) for i in range(1, 7)]
+    frac = match.group(7) or ""
+    micro = int((frac + "000000")[:6]) if frac else 0
+    zone = match.group(8)
+    if not zone:
+        return datetime(year, month, day, hour, minute, second, micro)
+    if zone in ("Z", "z"):
+        return datetime(year, month, day, hour, minute, second, micro, timezone.utc)
+    sign = 1 if zone[0] == "+" else -1
+    digits = zone[1:].replace(":", "")
+    offset = timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+    return datetime(year, month, day, hour, minute, second, micro,
+                    timezone(sign * offset))
+
+
 def created_since_start(value, slack=2.0):
     """True when a pushed message was created after this process started.
 
@@ -146,7 +179,7 @@ def created_since_start(value, slack=2.0):
     that tiny window the push must still rewind the cursor and answer it.
     """
     try:
-        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        ts = parse_iso8601(value).timestamp()
     except Exception:
         return False
     return ts >= PROCESS_STARTED_AT - slack
@@ -526,8 +559,9 @@ def _hermes_once(prompt, timeout, session_id=None):
     if session_id:
         args += ["--resume", session_id]
     try:
-        p = subprocess.run(args, input="", capture_output=True, text=True, timeout=timeout,
-                           cwd=str(HOME), env=env)
+        p = subprocess.run(args, input="", stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True,
+                           timeout=timeout, cwd=str(HOME), env=env)
     except FileNotFoundError:
         reason = "找不到 hermes CLI"
         return "", reason, "", classify_model_failure(reason)
@@ -1104,7 +1138,9 @@ def receive(env):
 
 def sh(cmd, timeout=20):
     try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True,
+                           timeout=timeout)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
