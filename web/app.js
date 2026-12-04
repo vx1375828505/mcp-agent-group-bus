@@ -7,6 +7,16 @@
     backdrop: $("#backdrop"),
     roomList: $("#roomList"),
     roomSearch: $("#roomSearch"),
+    roomMenu: $("#roomMenu"),
+    roomMenuArchive: $("#roomMenuArchive"),
+    archiveDialog: $("#archiveDialog"),
+    archiveDesc: $("#archiveDesc"),
+    archiveCancel: $("#archiveCancel"),
+    archiveConfirm: $("#archiveConfirm"),
+    archivedBtn: $("#archivedBtn"),
+    archivedDialog: $("#archivedDialog"),
+    archivedClose: $("#archivedClose"),
+    archivedList: $("#archivedList"),
     newChatBtn: $("#newChatBtn"),
     modeBadge: $("#modeBadge"),
     authBtn: $("#authBtn"),
@@ -87,8 +97,11 @@
     authMode: "none",
     accessKey: localStorage.getItem(STORAGE_KEY) || "",
     rooms: [],
+    archivedRooms: [],
     contacts: [],
     roomQuery: "",
+    roomMenu: null,
+    archiveTarget: null,
     roomId: null,
     topicId: null,
     defaultTopic: "general",
@@ -577,10 +590,13 @@
     }
 
     for (const room of rooms) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "room-item";
-      button.setAttribute(
+      const row = document.createElement("div");
+      row.className = "room-item";
+      row.dataset.roomId = room.room_id;
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.setAttribute("aria-label", roomTitleOf(room));
+      row.setAttribute(
         "aria-current",
         String(room.room_id === state.roomId && room.topic_id === state.topicId),
       );
@@ -609,12 +625,68 @@
       preview.className = "room-preview";
       preview.textContent = roomPreview(room);
 
-      body.append(top, preview);
-      button.append(avatar, body);
-      button.addEventListener("click", () => {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "room-more";
+      more.dataset.roomId = room.room_id;
+      more.setAttribute("aria-label", `会话操作：${roomTitleOf(room)}`);
+      more.setAttribute("aria-haspopup", "menu");
+      more.textContent = "⋯";
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openRoomMenu(room, more);
+      });
+
+      let pressTimer = 0;
+      let pressOrigin = null;
+      let longPressed = false;
+      const cancelPress = () => {
+        clearTimeout(pressTimer);
+        pressOrigin = null;
+      };
+      row.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        longPressed = false;
+        pressOrigin = { x: event.clientX, y: event.clientY };
+        clearTimeout(pressTimer);
+        pressTimer = setTimeout(() => {
+          longPressed = true;
+          openRoomMenu(room, more);
+        }, 550);
+      });
+      row.addEventListener("pointerup", cancelPress);
+      row.addEventListener("pointercancel", cancelPress);
+      row.addEventListener("pointerleave", cancelPress);
+      row.addEventListener("pointermove", (event) => {
+        if (!pressOrigin) return;
+        if (
+          Math.abs(event.clientX - pressOrigin.x) > 10 ||
+          Math.abs(event.clientY - pressOrigin.y) > 10
+        ) {
+          cancelPress();
+        }
+      });
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        openRoomMenu(room, row);
+      });
+      row.addEventListener("click", (event) => {
+        if (longPressed) {
+          longPressed = false;
+          return;
+        }
+        if (event.target instanceof Element && event.target.closest(".room-more")) return;
         void selectRoom(room.room_id, room.topic_id);
       });
-      els.roomList.append(button);
+      row.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        void selectRoom(room.room_id, room.topic_id);
+      });
+
+      body.append(top, preview);
+      row.append(avatar, body, more);
+      els.roomList.append(row);
     }
   }
 
@@ -634,6 +706,155 @@
     state.roomsTimer = setTimeout(() => {
       void refreshRooms();
     }, 900);
+  }
+
+  function closeRoomMenu() {
+    els.roomMenu.hidden = true;
+    state.roomMenu = null;
+  }
+
+  function openRoomMenu(room, anchor) {
+    state.roomMenu = room;
+    els.roomMenu.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const menuRect = els.roomMenu.getBoundingClientRect();
+    const maxLeft = Math.max(8, window.innerWidth - menuRect.width - 8);
+    const left = Math.min(Math.max(8, rect.right - menuRect.width), maxLeft);
+    let top = rect.bottom + 4;
+    if (top + menuRect.height > window.innerHeight - 8) {
+      top = Math.max(8, rect.top - menuRect.height - 4);
+    }
+    els.roomMenu.style.left = `${left}px`;
+    els.roomMenu.style.top = `${top}px`;
+  }
+
+  function requestArchive(room) {
+    if (!room) return;
+    closeRoomMenu();
+    state.archiveTarget = room;
+    els.archiveDesc.textContent =
+      `将「${roomTitleOf(room)}」从列表移除。仅从列表移除，记录保留，可在已归档里恢复。`;
+    els.archiveDialog.hidden = false;
+    els.archiveConfirm.focus();
+  }
+
+  async function confirmArchive() {
+    const room = state.archiveTarget;
+    if (!room) return;
+    els.archiveConfirm.disabled = true;
+    try {
+      await api(`/api/rooms/${encodeURIComponent(room.room_id)}/archive`, {
+        method: "POST",
+      });
+      state.archiveTarget = null;
+      els.archiveDialog.hidden = true;
+      state.rooms = state.rooms.filter((item) => item.room_id !== room.room_id);
+      renderRooms();
+      if (state.roomId === room.room_id) {
+        const next = state.rooms[0] || null;
+        if (next) {
+          await selectRoom(next.room_id, next.topic_id);
+        } else {
+          closeStream();
+          state.historyToken += 1;
+          state.roomId = null;
+          state.topicId = null;
+          state.messages = [];
+          state.seqs = new Set();
+          state.loadingHistory = false;
+          els.messageList.replaceChildren();
+          els.loadMore.hidden = true;
+          setRoomHeader();
+          renderEmpty("开始聊天", "会话已归档。点「已归档」可以恢复。", true);
+          setConnection("idle", "待连接");
+        }
+      }
+      toast("已移除会话，可在「已归档」中恢复");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
+    } finally {
+      els.archiveConfirm.disabled = false;
+    }
+  }
+
+  function renderArchivedRooms() {
+    els.archivedList.replaceChildren();
+    if (state.archivedRooms.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "archived-empty";
+      empty.textContent = "没有已归档的会话。";
+      els.archivedList.append(empty);
+      return;
+    }
+    for (const room of state.archivedRooms) {
+      const row = document.createElement("div");
+      row.className = "archived-item";
+      row.dataset.roomId = room.room_id;
+
+      const avatar = createAvatar(roomTitleOf(room), room.room_id, "room-avatar");
+      const body = document.createElement("span");
+      body.className = "archived-body";
+      const name = document.createElement("span");
+      name.className = "archived-name";
+      name.textContent = roomTitleOf(room);
+      const preview = document.createElement("span");
+      preview.className = "archived-preview";
+      preview.textContent = roomPreview(room);
+      body.append(name, preview);
+
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "btn ghost archived-restore";
+      restore.dataset.roomId = room.room_id;
+      restore.setAttribute("aria-label", `恢复 ${roomTitleOf(room)}`);
+      restore.textContent = "恢复";
+      restore.addEventListener("click", () => {
+        void restoreRoom(room, restore);
+      });
+
+      row.append(avatar, body, restore);
+      els.archivedList.append(row);
+    }
+  }
+
+  async function refreshArchived() {
+    const payload = await api("/api/rooms?archived=1");
+    state.archivedRooms = payload.rooms || [];
+    renderArchivedRooms();
+  }
+
+  async function openArchived() {
+    closeRoomMenu();
+    closeSidebar();
+    els.archivedDialog.hidden = false;
+    els.archivedList.replaceChildren();
+    try {
+      await refreshArchived();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载已归档失败");
+    }
+  }
+
+  function closeArchived() {
+    els.archivedDialog.hidden = true;
+  }
+
+  async function restoreRoom(room, button) {
+    if (button) button.disabled = true;
+    try {
+      await api(`/api/rooms/${encodeURIComponent(room.room_id)}/unarchive`, {
+        method: "POST",
+      });
+      state.archivedRooms = state.archivedRooms.filter(
+        (item) => item.room_id !== room.room_id,
+      );
+      renderArchivedRooms();
+      await refreshRooms();
+      toast("已恢复会话");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "恢复失败");
+      if (button) button.disabled = false;
+    }
   }
 
   function renderContacts() {
@@ -1389,6 +1610,27 @@
     renderRooms();
   });
 
+  els.roomMenuArchive.addEventListener("click", () => requestArchive(state.roomMenu));
+  els.archiveCancel.addEventListener("click", () => {
+    state.archiveTarget = null;
+    els.archiveDialog.hidden = true;
+  });
+  els.archiveConfirm.addEventListener("click", () => {
+    void confirmArchive();
+  });
+  els.archiveDialog.addEventListener("click", (event) => {
+    if (event.target !== els.archiveDialog) return;
+    state.archiveTarget = null;
+    els.archiveDialog.hidden = true;
+  });
+  els.archivedBtn.addEventListener("click", () => {
+    void openArchived();
+  });
+  els.archivedClose.addEventListener("click", closeArchived);
+  els.archivedDialog.addEventListener("click", (event) => {
+    if (event.target === els.archivedDialog) closeArchived();
+  });
+
   els.newChatBtn.addEventListener("click", openNewChat);
   els.emptyNewChat.addEventListener("click", openNewChat);
   els.newChatCancel.addEventListener("click", closeNewChat);
@@ -1588,6 +1830,22 @@
     closeMentionMenu();
   });
 
+  document.addEventListener("pointerdown", (event) => {
+    if (els.roomMenu.hidden) return;
+    const target = event.target;
+    if (
+      target instanceof Node &&
+      (els.roomMenu.contains(target) ||
+        (target instanceof Element && target.closest(".room-more")))
+    ) {
+      return;
+    }
+    closeRoomMenu();
+  });
+
+  window.addEventListener("scroll", closeRoomMenu, true);
+  window.addEventListener("resize", closeRoomMenu);
+
   els.attach.addEventListener("click", () => els.fileInput.click());
   els.fileInput.addEventListener("change", () => {
     const files = [...els.fileInput.files];
@@ -1622,8 +1880,13 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (state.mention.open) closeMentionMenu();
+    if (!els.roomMenu.hidden) closeRoomMenu();
+    else if (state.mention.open) closeMentionMenu();
     else if (!els.lightbox.hidden) closeLightbox();
+    else if (!els.archiveDialog.hidden) {
+      state.archiveTarget = null;
+      els.archiveDialog.hidden = true;
+    } else if (!els.archivedDialog.hidden) closeArchived();
     else if (!els.contactEditDialog.hidden) closeContactEdit();
     else if (!els.inviteDialog.hidden) closeInvite();
     else if (!els.newChatDialog.hidden) closeNewChat();

@@ -174,6 +174,16 @@ CREATE TABLE IF NOT EXISTS room_members (
   PRIMARY KEY (room_id, member_id)
 );
 
+-- 会话归档（软删除）：只记录“从列表隐藏”的状态，不动 messages / attachments。
+CREATE TABLE IF NOT EXISTS room_archives (
+  room_id     TEXT PRIMARY KEY,
+  archived_at TEXT NOT NULL,
+  archived_by TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_archives_at
+  ON room_archives (archived_at);
+
 CREATE TABLE IF NOT EXISTS push_deliveries (
   message_id TEXT NOT NULL,
   agent_id   TEXT NOT NULL,
@@ -436,6 +446,37 @@ export class MessageStore {
 
   listRoomMeta(): RoomRow[] {
     return this.db.prepare("SELECT * FROM rooms").all() as RoomRow[];
+  }
+
+  listArchivedRoomIds(): Set<string> {
+    const rows = this.db
+      .prepare("SELECT room_id FROM room_archives")
+      .all() as Array<{ room_id: string }>;
+    return new Set(rows.map((row) => row.room_id));
+  }
+
+  isRoomArchived(roomId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS present FROM room_archives WHERE room_id = ?")
+      .get(roomId) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
+  archiveRoom(roomId: string, archivedBy: string, archivedAt: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO room_archives (room_id, archived_at, archived_by)
+         VALUES (?, ?, ?)
+         ON CONFLICT(room_id) DO UPDATE SET
+           archived_at = excluded.archived_at,
+           archived_by = excluded.archived_by`,
+      )
+      .run(roomId, archivedAt, archivedBy);
+  }
+
+  unarchiveRoom(roomId: string): boolean {
+    const result = this.db.prepare("DELETE FROM room_archives WHERE room_id = ?").run(roomId);
+    return result.changes > 0;
   }
 
   isRoomMember(roomId: string, memberId: string): boolean {

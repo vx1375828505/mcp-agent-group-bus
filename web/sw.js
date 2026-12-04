@@ -1,5 +1,5 @@
 /* Agent Bus PWA service worker: cache the app shell only, never messages. */
-const CACHE = "agent-bus-shell-v1";
+const CACHE = "agent-bus-shell-v2";
 const SHELL = [
   "/",
   "/ui/app.js",

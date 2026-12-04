@@ -36,7 +36,10 @@
       <div class="room-list" id="roomList"></div>
       <div class="sidebar-foot">
         <span class="mode-badge" id="modeBadge">连接中</span>
-        <button class="link-btn" id="authBtn" type="button" hidden>口令</button>
+        <span class="foot-actions">
+          <button class="link-btn" id="archivedBtn" type="button">已归档</button>
+          <button class="link-btn" id="authBtn" type="button" hidden>口令</button>
+        </span>
       </div>
     </aside>
     <div class="backdrop" id="backdrop" hidden></div>
@@ -200,11 +203,39 @@
     </div>
   </div>
 
+  <div class="dialog-backdrop" id="archiveDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="archiveTitle">
+      <h2 id="archiveTitle">删除会话？</h2>
+      <p class="dialog-desc" id="archiveDesc">仅从列表移除，记录保留，可在已归档里恢复。</p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="archiveCancel" type="button">取消</button>
+        <button class="btn danger" id="archiveConfirm" type="button">删除会话</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="archivedDialog" hidden>
+    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="archivedTitle">
+      <div class="dialog-head">
+        <h2 id="archivedTitle">已归档</h2>
+        <button class="icon-btn" id="archivedClose" type="button" aria-label="关闭已归档">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <p class="dialog-hint">归档的会话不会出现在会话列表，消息记录仍然保留，随时可以恢复。</p>
+      <div class="archived-list" id="archivedList"></div>
+    </div>
+  </div>
+
   <div class="lightbox" id="lightbox" hidden>
     <button class="lightbox-close" id="lightboxClose" type="button" aria-label="关闭大图">×</button>
     <img id="lightboxImg" alt="图片大图">
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
+
+  <div class="room-menu" id="roomMenu" role="menu" aria-label="会话操作" hidden>
+    <button class="room-menu-item" id="roomMenuArchive" type="button" role="menuitem">删除会话</button>
+  </div>
 </body>
 </html>

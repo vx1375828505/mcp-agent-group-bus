@@ -385,7 +385,9 @@ async function handleApi(
 
   if (pathname === "/api/rooms") {
     if (req.method === "GET") {
-      writeJson(res, 200, { rooms: service.listRooms(identity) });
+      const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
+      const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
+      writeJson(res, 200, { rooms: service.listRooms(identity, { archived }) });
       return true;
     }
     if (req.method === "POST") {
@@ -458,7 +460,7 @@ async function handleApi(
     return true;
   }
 
-  const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(messages|stream|attachments|members))?$/.exec(pathname);
+  const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(messages|stream|attachments|members|archive|unarchive))?$/.exec(pathname);
   if (!roomMatch) {
     writeJson(res, 404, { error: { code: "NOT_FOUND", message: "not found" } });
     return true;
@@ -478,6 +480,23 @@ async function handleApi(
       return true;
     }
     await handleStream(req, res, service, config, roomId, url, identity);
+    return true;
+  }
+
+  if (action === "archive" || action === "unarchive") {
+    requireHuman(identity);
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    writeJson(
+      res,
+      200,
+      action === "archive"
+        ? service.archiveRoom(roomId)
+        : service.unarchiveRoom(roomId),
+    );
     return true;
   }
 

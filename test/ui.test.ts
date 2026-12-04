@@ -243,6 +243,33 @@ describe("web page", () => {
     expect(script).not.toContain("<@");
   });
 
+  it("ships the room archive entry points and confirmation copy", async () => {
+    const html = await (await api("/")).text();
+    for (const id of [
+      "roomMenu",
+      "roomMenuArchive",
+      "archiveDialog",
+      "archiveConfirm",
+      "archivedBtn",
+      "archivedDialog",
+      "archivedList",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain("仅从列表移除，记录保留，可在已归档里恢复");
+    expect(html).toContain("删除会话");
+    expect(html).toContain("已归档");
+
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).toContain("roomMenuArchive");
+    expect(script).toContain("archivedBtn");
+    expect(script).toContain("/archive");
+    expect(script).toContain("/unarchive");
+    expect(script).toContain("?archived=1");
+    expect(script).toContain("contextmenu");
+    expect(script).toContain("pointerdown");
+  });
+
   it("serves a PWA manifest, service worker, icons and install metadata", async () => {
     const manifest = await api("/manifest.webmanifest");
     expect(manifest.status).toBe(200);

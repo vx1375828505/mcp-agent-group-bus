@@ -733,13 +733,19 @@ export class MessageService {
     };
   }
 
-  listRooms(agent: AgentConfig = HUMAN_AGENT): RoomSummary[] {
+  listRooms(
+    agent: AgentConfig = HUMAN_AGENT,
+    options: { archived?: boolean } = {},
+  ): RoomSummary[] {
     const meta = new Map(this.store.listRoomMeta().map((row) => [row.room_id, row]));
+    const archivedIds = this.store.listArchivedRoomIds();
+    const wantArchived = options.archived === true;
     const result = new Map<string, RoomSummary>();
     const withMessages = new Set<string>();
     const key = (roomId: string, topicId: string): string => `${roomId}\u0000${topicId}`;
 
     for (const row of this.store.listRooms()) {
+      if (archivedIds.has(row.room_id) !== wantArchived) continue;
       if (!this.canAccessRoom(agent, row.room_id)) continue;
       const info = meta.get(row.room_id);
       const state = this.topicState(row.room_id, row.topic_id);
@@ -771,12 +777,38 @@ export class MessageService {
 
     for (const info of meta.values()) {
       if (withMessages.has(info.room_id)) continue;
+      if (archivedIds.has(info.room_id) !== wantArchived) continue;
       if (!this.canAccessRoom(agent, info.room_id)) continue;
       const mapKey = key(info.room_id, this.config.defaultTopic);
       result.set(mapKey, this.buildRoomSummary(info));
     }
 
     return [...result.values()].sort((a, b) => b.last_at.localeCompare(a.last_at));
+  }
+
+  archiveRoom(roomId: string): {
+    room_id: string;
+    archived: true;
+    archived_at: string;
+  } {
+    const validRoom = validateSlug(roomId, "room_id");
+    this.assertRoomExists(validRoom);
+    const now = new Date().toISOString();
+    this.store.archiveRoom(validRoom, HUMAN_ID, now);
+    return { room_id: validRoom, archived: true, archived_at: now };
+  }
+
+  unarchiveRoom(roomId: string): { room_id: string; archived: false } {
+    const validRoom = validateSlug(roomId, "room_id");
+    this.assertRoomExists(validRoom);
+    this.store.unarchiveRoom(validRoom);
+    return { room_id: validRoom, archived: false };
+  }
+
+  private assertRoomExists(roomId: string): void {
+    if (!this.store.getRoom(roomId) && this.store.countRoomMessages(roomId) === 0) {
+      throw roomNotFound();
+    }
   }
 
   getLatestId(agent: AgentConfig, input: GetLatestIdInput): {
