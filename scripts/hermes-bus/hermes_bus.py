@@ -243,7 +243,8 @@ def serve(env):
     bus = Bus(env)
     self_id = env["BUS_AGENT_ID"]
     try:
-        agent_limit = max(0, int(env.get("HERMES_AGENT_REPLY_LIMIT") or 3))
+        raw_limit = os.environ.get("HERMES_AGENT_REPLY_LIMIT") or env.get("HERMES_AGENT_REPLY_LIMIT")
+        agent_limit = max(0, int(raw_limit or 3))
     except ValueError:
         agent_limit = 3
     log("listener start url=%s agent=%s agent_reply_limit=%s"
