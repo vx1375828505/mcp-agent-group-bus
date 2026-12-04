@@ -4,9 +4,10 @@
 modes:
   enroll  add the `hermes` agent to agents.json, write bus.env, restart the bus,
           register the contact card and write the Hermes MCP client config.
-  serve   long-poll the 1:1 room(s) containing this agent, run Hermes on human
-          messages (and on other agents' messages in those 1:1 rooms), post the
-          answer back. Group rooms still only answer human messages.
+  serve   long-poll every room this agent is a member of. In 1:1 rooms answer
+          human and peer-agent messages; in group rooms answer human messages
+          and peer-agent messages that mention this agent (with a lower turn
+          cap). Rooms without this agent are ignored.
   patrol  cheap one-shot health checks; wake Hermes only on anomaly/recovery and
           post the result to the same 1:1 room. Silent while healthy.
 """
@@ -150,9 +151,13 @@ def my_rooms(bus):
     out = []
     for room in bus.rooms().get("rooms", []):
         ids = [m.get("id") for m in room.get("members", [])]
-        if room.get("kind") == "single" and bus.env["BUS_AGENT_ID"] in ids:
-            if not fixed or room.get("room_id") == fixed:
-                out.append(room)
+        # Membership is the permission boundary: only rooms that list this
+        # agent as a member are handled. Group rooms list agent members only
+        # (the human is implicit), so the same check works for both kinds.
+        if bus.env["BUS_AGENT_ID"] not in ids:
+            continue
+        if not fixed or room.get("room_id") == fixed:
+            out.append(room)
     return out
 
 
@@ -161,6 +166,23 @@ def clean(text):
     lines = [l.rstrip() for l in text.splitlines()
              if l.strip() and not re.match(r"^(Session|Resume|Tip:|─+)", l.strip())]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+NAME_SPLIT = re.compile(r"[\s,，、/|·:：;；()（）\[\]【】<>《》\"'“”‘’]+")
+
+
+def mention_terms(self_id, name):
+    """Aliases that point at this agent: its bus id and words in its name."""
+    terms = {self_id.lower()}
+    for token in NAME_SPLIT.split((name or "").lower()):
+        if len(token) >= 2:
+            terms.add(token)
+    return terms
+
+
+def mentions_self(content, self_id, name):
+    text = (content or "").lower()
+    return any(term in text for term in mention_terms(self_id, name))
 
 
 def hermes(prompt, timeout=300):
@@ -207,9 +229,10 @@ def human_prompt(rid, body):
 只输出最终回复正文，不要调用 send_message/read_messages。"""
 
 
-def agent_prompt(rid, sender, body):
+def agent_prompt(rid, sender, body, group=False):
     name = sender.get("name") or sender.get("id") or "另一个智能体"
-    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）与另一个智能体对话。
+    scene = "群聊" if group else "单聊"
+    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线{scene}（room {rid}）与另一个智能体对话。
 对方智能体：{name}（id: {sender.get("id") or "unknown"}）
 对方消息：
 <<<
@@ -242,18 +265,25 @@ def remember_reply(message_id):
 def serve(env):
     bus = Bus(env)
     self_id = env["BUS_AGENT_ID"]
-    try:
-        raw_limit = os.environ.get("HERMES_AGENT_REPLY_LIMIT") or env.get("HERMES_AGENT_REPLY_LIMIT")
-        agent_limit = max(0, int(raw_limit or 3))
-    except ValueError:
-        agent_limit = 3
-    log("listener start url=%s agent=%s agent_reply_limit=%s"
-        % (env["BUS_URL"], self_id, agent_limit))
+
+    def env_limit(key, default):
+        raw = (os.environ.get(key) or env.get(key) or "").strip()
+        try:
+            return max(0, int(raw)) if raw else default
+        except ValueError:
+            return default
+
+    agent_limit = env_limit("HERMES_AGENT_REPLY_LIMIT", 3)
+    # Group rooms are noisier, so default to a single agent reply until a
+    # human message resets the counter.
+    group_agent_limit = env_limit("HERMES_GROUP_AGENT_REPLY_LIMIT", min(agent_limit, 1))
+    log("listener start url=%s agent=%s single_agent_reply_limit=%s group_agent_reply_limit=%s"
+        % (env["BUS_URL"], self_id, agent_limit, group_agent_limit))
     while True:
         try:
             rooms = my_rooms(bus)
             if not rooms:
-                log("no single room with %s; retry 15s" % self_id)
+                log("no room with %s; retry 15s" % self_id)
                 time.sleep(15)
                 continue
             cursors = rj(CURSOR, {})
@@ -262,8 +292,8 @@ def serve(env):
             for room in rooms:
                 rid = room["room_id"]
                 if rid not in cursors:
-                    # A newly discovered 1:1 is normally empty; start at 0 so the
-                    # very first user message is never missed if it arrived
+                    # A newly discovered room is normally empty; start at 0 so
+                    # the very first message is never missed if it arrived
                     # before the listener noticed the room.
                     cursors[rid] = 0
                     wj(CURSOR, cursors)
@@ -275,11 +305,14 @@ def serve(env):
                     continue
                 nxt = max(int(m.get("seq") or 0) for m in msgs)
                 human = [m for m in msgs if (m.get("sender") or {}).get("kind") == "human"]
-                # Another agent's messages are only answered in 1:1 rooms; group
-                # rooms remain human-only. Our own messages are never answered.
+                # Our own messages are never answered. In 1:1 rooms every peer
+                # agent message is in scope; in group rooms only messages that
+                # mention this agent are.
                 agents = [m for m in msgs
                           if (m.get("sender") or {}).get("kind") == "agent"
                           and (m.get("sender") or {}).get("id") != self_id]
+                self_name = next((m.get("name") or "" for m in room.get("members", [])
+                                  if m.get("id") == self_id), "")
                 if human:
                     if turns.get(rid):
                         turns[rid] = 0
@@ -288,14 +321,27 @@ def serve(env):
                     body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
                     reply_kind = "human"
                     prompt = human_prompt(rid, body)
-                elif room.get("kind") == "single" and agents:
-                    if turns.get(rid, 0) >= agent_limit:
+                elif agents and room.get("kind") in ("single", "group"):
+                    if room.get("kind") == "group":
+                        candidates = [m for m in agents
+                                      if mentions_self(m.get("content"), self_id, self_name)]
+                        if not candidates:
+                            log("group message in %s does not mention %s; skip seq<=%s"
+                                % (rid, self_id, nxt))
+                            cursors[rid] = nxt
+                            wj(CURSOR, cursors)
+                            continue
+                        limit = group_agent_limit
+                    else:
+                        candidates = agents
+                        limit = agent_limit
+                    if turns.get(rid, 0) >= limit:
                         log("agent loop capped %s turns=%s/%s; skip seq<=%s"
-                            % (rid, turns.get(rid, 0), agent_limit, nxt))
+                            % (rid, turns.get(rid, 0), limit, nxt))
                         cursors[rid] = nxt
                         wj(CURSOR, cursors)
                         continue
-                    fresh = [m for m in agents
+                    fresh = [m for m in candidates
                              if m.get("message_id") and m["message_id"] not in replied]
                     if not fresh:
                         log("agent message already answered in %s; skip seq<=%s" % (rid, nxt))
@@ -305,7 +351,8 @@ def serve(env):
                     trigger = fresh[-1]
                     body = (trigger.get("content") or "")[:8000]
                     reply_kind = "agent"
-                    prompt = agent_prompt(rid, trigger.get("sender") or {}, body)
+                    prompt = agent_prompt(rid, trigger.get("sender") or {}, body,
+                                          group=(room.get("kind") == "group"))
                 else:
                     cursors[rid] = nxt
                     wj(CURSOR, cursors)
