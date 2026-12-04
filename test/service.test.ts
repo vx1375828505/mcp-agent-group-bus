@@ -22,11 +22,13 @@ beforeEach(() => {
   store = new MessageStore(db);
   config = {
     transport: "http",
+    authMode: "none",
     host: "127.0.0.1",
     port: 0,
     dbPath,
-    accessKey: "test-access-key-0123456789",
+    accessKey: undefined,
     agents: [agentA, agentB],
+    defaultAgent: agentA,
     defaultTopic: "general",
     maxBodyBytes: 1024 * 1024,
   };

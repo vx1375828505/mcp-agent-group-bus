@@ -18,6 +18,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./certs:/app/certs:ro
+      # 使用 BUS_AGENTS_FILE 时取消下一行注释；agents.json 不要提交
+      # - ./agents.json:/app/agents.json:ro
     # 2C2G 单机：给容器设硬上限，避免 Node 峰值把系统拖进 OOM
     mem_limit: 256m
     memswap_limit: 512m

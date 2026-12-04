@@ -15,7 +15,8 @@
     "dist",
     "README.md",
     "LICENSE",
-    ".env.example"
+    ".env.example",
+    "agents.example.json"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

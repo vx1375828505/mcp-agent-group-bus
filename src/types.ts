@@ -6,13 +6,17 @@ export type AgentConfig = {
 
 export type TransportKind = "stdio" | "http";
 
+export type AuthMode = "password" | "none";
+
 export type BusConfig = {
   transport: TransportKind;
+  authMode: AuthMode;
   host: string;
   port: number;
   dbPath: string;
   accessKey?: string;
   agents: AgentConfig[];
+  defaultAgent?: AgentConfig;
   defaultTopic: string;
   tlsCertPath?: string;
   tlsKeyPath?: string;

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { BusError } from "./errors.js";
-import type { AgentConfig, BusConfig, TransportKind } from "./types.js";
+import type { AgentConfig, AuthMode, BusConfig, TransportKind } from "./types.js";
 
 const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
@@ -65,20 +65,20 @@ function parseAgents(raw: string): AgentConfig[] {
     if (!name || name.length > 64) {
       throw new BusError("INVALID_ARGUMENT", `BUS_AGENTS[${index}].name must be 1-64 characters`);
     }
-    if (token.length < 16) {
+    if (token.length > 0 && token.length < 16) {
       throw new BusError(
         "INVALID_ARGUMENT",
-        `BUS_AGENTS[${index}].token must be at least 16 characters`,
+        `BUS_AGENTS[${index}].token must be empty or at least 16 characters`,
       );
     }
     if (seenIds.has(id)) {
       throw new BusError("INVALID_ARGUMENT", `duplicate agent id: ${id}`);
     }
-    if (seenTokens.has(token)) {
+    if (token && seenTokens.has(token)) {
       throw new BusError("INVALID_ARGUMENT", `duplicate agent token for id: ${id}`);
     }
     seenIds.add(id);
-    seenTokens.add(token);
+    if (token) seenTokens.add(token);
     return { id, name, token };
   });
 }
@@ -104,12 +104,47 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
   }
 
   const agents = loadAgents();
+
+  // 默认无口令直连；写入口令必须显式切到 password，避免“填了口令却被忽略”。
+  const rawAuthMode = optional("BUS_AUTH_MODE") ?? "none";
+  if (rawAuthMode !== "password" && rawAuthMode !== "none") {
+    throw new BusError("INVALID_ARGUMENT", "BUS_AUTH_MODE must be password or none");
+  }
+  const authMode: AuthMode = rawAuthMode;
+
   const accessKey = optional("BUS_ACCESS_KEY");
-  if (transport === "http" && (!accessKey || accessKey.length < 16)) {
+  if (authMode !== "password" && accessKey !== undefined) {
     throw new BusError(
       "INVALID_ARGUMENT",
-      "BUS_ACCESS_KEY is required for HTTP transport and must be at least 16 characters",
+      "BUS_ACCESS_KEY requires BUS_AUTH_MODE=password",
     );
+  }
+  if (transport === "http" && authMode === "password" && (!accessKey || accessKey.length < 16)) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      "BUS_ACCESS_KEY is required when BUS_AUTH_MODE=password and must be at least 16 characters",
+    );
+  }
+  if (authMode === "password" && agents.some((agent) => agent.token.length === 0)) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      "BUS_AUTH_MODE=password requires every agent token to be at least 16 characters",
+    );
+  }
+
+  // 无口令模式下，没有 token 的请求使用这个身份；只有一个 agent 时自动选它。
+  const defaultAgentId = optional("BUS_DEFAULT_AGENT");
+  let defaultAgent: AgentConfig | undefined;
+  if (defaultAgentId) {
+    defaultAgent = agents.find((agent) => agent.id === defaultAgentId);
+    if (!defaultAgent) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `BUS_DEFAULT_AGENT must match one of: ${agents.map((agent) => agent.id).join(", ")}`,
+      );
+    }
+  } else if (agents.length === 1) {
+    defaultAgent = agents[0];
   }
 
   const tlsCertPath = optional("BUS_TLS_CERT");
@@ -123,11 +158,13 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
 
   return {
     transport,
+    authMode,
     host: optional("BUS_HOST") ?? "127.0.0.1",
     port: parsePort(optional("BUS_PORT") ?? optional("PORT"), 8787),
     dbPath: optional("BUS_DB_PATH") ?? "./data/bus.db",
     accessKey,
     agents,
+    defaultAgent,
     defaultTopic: optional("BUS_DEFAULT_TOPIC") ?? "general",
     tlsCertPath,
     tlsKeyPath,

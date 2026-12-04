@@ -18,7 +18,9 @@ Environment:
   BUS_AGENTS            JSON array of {id,name,token} (required)
   BUS_AGENTS_FILE       Path to JSON file with the same array (optional, overrides BUS_AGENTS)
   BUS_AGENT_TOKEN       Agent token for stdio transport (required for stdio)
-  BUS_ACCESS_KEY        Shared service access key for HTTP transport (required for http)
+  BUS_AUTH_MODE         none (default) or password; password requires BUS_ACCESS_KEY
+  BUS_ACCESS_KEY        Shared access key for HTTP password mode (min 16 chars)
+  BUS_DEFAULT_AGENT     Agent id used when authMode=none and no token is sent (optional)
   BUS_HOST              HTTP bind host (default 127.0.0.1)
   BUS_PORT / PORT       HTTP port (default 8787)
   BUS_DB_PATH           SQLite path (default ./data/bus.db)
