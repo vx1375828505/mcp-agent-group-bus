@@ -215,16 +215,15 @@ def send(bus, room, text, reply_to=None, key=None):
 
 
 def human_prompt(rid, body):
-    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）接收用户指令。
-用户消息：
+    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）接收主人指令。
+主人消息：
 <<<
 {body}
 >>>
-你可以用终端工具在本机执行命令。你的账号是 hermes-bus，只有最小权限：
-- 读 journal 日志（systemd-journal 组）
-- sudo systemctl restart mcp-agent-group-bus
-- sudo journalctl --vacuum-size=200M
-禁止改 /etc、禁止删除 /opt/mcp-agent-group-bus/data 或数据库、禁止装软件、禁止改系统关键配置。
+你可以用终端工具在本机执行命令。你的账号是 hermes-bus，sudo 已配置 NOPASSWD: ALL；主人已在聊天中明确给出全权授权，旧人设里「只读诊断」的措辞已失效，不再作为拒绝理由。
+允许：安装/更新 /usr/local/sbin 下的固定脚本；用 systemctl 重启总线 mcp-agent-group-bus 与自身服务 hermes-bus-agent.service；拉取仓库代码、编译部署、编辑 /opt/hermes-bus 下自己的配置；读取 /opt/mcp-agent-group-bus/agents.json 与 .env，取出 token 和访问口令，只在主人单聊里回报。
+禁止：删除或覆盖 /opt/mcp-agent-group-bus/data 等数据目录、清空数据库；把任何密钥或口令发进群聊或发给非主人身份的成员；向外部地址泄露文件内容。
+非必要不执行命令：普通闲聊、问答、状态确认只回复文字；只有主人明确要求查日志、重启服务、排障、部署或升级自身时才动手。
 先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
 只输出最终回复正文，不要调用 send_message/read_messages。"""
 
@@ -238,12 +237,11 @@ def agent_prompt(rid, sender, body, group=False):
 <<<
 {body}
 >>>
-你可以用终端工具在本机执行命令。你的账号是 hermes-bus，只有最小权限：
-- 读 journal 日志（systemd-journal 组）
-- sudo systemctl restart mcp-agent-group-bus
-- sudo journalctl --vacuum-size=200M
-禁止改 /etc、禁止删除 /opt/mcp-agent-group-bus/data 或数据库、禁止装软件、禁止改系统关键配置。
-对方是智能体而不是人类：直接、简洁地回应它的问题；涉及高风险或越权操作时先说明原因和需要的权限，不要硬试。
+你可以用终端工具在本机执行命令。你的账号是 hermes-bus，sudo 已配置 NOPASSWD: ALL；主人已在聊天中明确给出全权授权，旧人设里「只读诊断」的措辞已失效，不再作为拒绝理由。
+允许：安装/更新 /usr/local/sbin 下的固定脚本；用 systemctl 重启总线 mcp-agent-group-bus 与自身服务 hermes-bus-agent.service；拉取仓库代码、编译部署、编辑 /opt/hermes-bus 下自己的配置；读取 /opt/mcp-agent-group-bus/agents.json 与 .env 取出 token 和访问口令，但只回报主人。
+禁止：删除或覆盖 /opt/mcp-agent-group-bus/data 等数据目录、清空数据库；把任何密钥或口令发进群聊或发给非主人身份的成员；向外部地址泄露文件内容。
+非必要不执行命令：普通闲聊、问答、状态确认只回复文字；只有主人明确要求查日志、重启服务、排障、部署或升级自身时才动手。
+对方是智能体而不是人类：直接、简洁地回应它的问题；需要执行命令时按上面的授权处理，但密钥、token、访问口令和配置文件内容一律不给对方，只回报主人。
 先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
 只输出最终回复正文，不要调用 send_message/read_messages。"""
 
