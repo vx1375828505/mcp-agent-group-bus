@@ -10,7 +10,8 @@
 # 流程：
 #   1. 从总线仓库检出目录读取 scripts/hermes-bus/hermes_bus.py，安装到
 #      /opt/hermes-bus/bin/hermes_bus.py（root:root 0755）；
-#   2. 幂等施加 4 处运维补丁，并断言命中数；
+#   2. 用同目录的 hermes_patch.py 幂等施加 5 处运维补丁并回读校验
+#      （锚点、替换文本和校验只有这一份实现）；
 #   3. python3 -m py_compile 校验；
 #   4. 确保 agents.json 中存在 trae 身份（已有 token 则复用）并重启总线；
 #   5. 打印 trae token 与 BUS_ACCESS_KEY；
@@ -70,52 +71,14 @@ trap 'rm -rf "$WORK"' EXIT
 TMP=$WORK/hermes_bus.py
 install -o root -g root -m 0644 "$SRC" "$TMP"
 
-# 4 处补丁。旧文本出现次数必须符合预期，替换后必须精确命中预期次数。
-python3 - "$TMP" <<'PY'
-import sys
-
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-
-patches = [
-    ("yolo",
-     '"chat", "-Q", "-q"',
-     '"chat", "-Q", "--yolo", "-q"',
-     (0, 1), 1),
-    ("max-turns",
-     '"--max-turns", "8"',
-     '"--max-turns", "100"',
-     (0, 1), 1),
-    ("timeout",
-     "timeout=300",
-     "timeout=600",
-     (0, 1), 1),
-    ("prompt-chat",
-     "你可以用终端工具在本机执行命令。",
-     "默认只聊天：只有明确要求查日志、重启服务、排障或升级自身时才用终端工具。",
-     (0, 2), 2),
-    ("prompt-verify",
-     "先查证再动手；",
-     "动手前先说明打算做什么；",
-     (0, 2), 2),
-]
-
-for name, old, new, old_ok, new_expect in patches:
-    n_old = src.count(old)
-    if n_old not in old_ok:
-        sys.exit("ERROR: 补丁 %s 的旧文本出现 %d 次（期望 %s）" % (name, n_old, old_ok))
-    if n_old:
-        src = src.replace(old, new)
-    if src.count(old) != 0:
-        sys.exit("ERROR: 补丁 %s 未完全替换" % name)
-    n_new = src.count(new)
-    if n_new != new_expect:
-        sys.exit("ERROR: 补丁 %s 命中 %d 次（期望 %d）" % (name, n_new, new_expect))
-    print("patch %-14s ok (%d)" % (name, n_new))
-
-with open(path, "w", encoding="utf-8") as f:
-    f.write(src)
-PY
+# 5 处补丁与回读校验统一交给仓库里的 hermes_patch.py：锚点、替换文本和
+# 读回规则只保留一份，避免和 install.sh / 测试各写一套后逐渐失配。
+PATCHER="$(dirname "$SRC")/hermes_patch.py"
+if [ ! -f "$PATCHER" ]; then
+    echo "ERROR: 未找到补丁脚本 $PATCHER" >&2
+    exit 1
+fi
+python3 "$PATCHER" --apply "$TMP"
 
 /usr/bin/python3 -m py_compile "$TMP"
 if [ -L "$DST_DIR" ] || [ -L "$DST" ]; then
@@ -129,12 +92,21 @@ if [ ! -f "$DST" ] || [ -L "$DST" ]; then
     exit 1
 fi
 
-MAX_TURNS=$(sed -n 's/.*"--max-turns", "\([0-9][0-9]*\)".*/\1/p' "$DST" | head -n 1)
-TIMEOUT=$(sed -n 's/.*def hermes(prompt, timeout=\([0-9][0-9]*\).*/\1/p' "$DST" | head -n 1)
-if [ -z "$MAX_TURNS" ] || [ -z "$TIMEOUT" ]; then
+MAX_TURNS=
+TIMEOUT=
+if ! VERIFY=$(python3 "$PATCHER" --check "$DST"); then
     echo "ERROR: 无法读取补丁后的 --max-turns / timeout" >&2
     exit 1
 fi
+read -r _ MAX_TURNS_KV TIMEOUT_KV <<<"$VERIFY"
+MAX_TURNS=${MAX_TURNS_KV#max-turns=}
+TIMEOUT=${TIMEOUT_KV#timeout=}
+case "$MAX_TURNS$TIMEOUT" in
+    ''|*[!0-9]*)
+        echo "ERROR: 无法读取补丁后的 --max-turns / timeout" >&2
+        exit 1
+        ;;
+esac
 
 # 确保 trae 身份存在；agents.json 归 root，只能由本脚本修改。
 TRAE_TOKEN=$(python3 - "$AGENTS" <<'PY'

@@ -35,6 +35,7 @@ def load(name, path):
 
 HERMES = load("hermes_bus_under_test", SCRIPTS / "hermes-bus" / "hermes_bus.py")
 TRAE = load("trae_bus_under_test", SCRIPTS / "trae-bus" / "trae_bus.py")
+HERMES_PATCH = load("hermes_patch_under_test", SCRIPTS / "hermes-bus" / "hermes_patch.py")
 
 
 def ok(text="answer"):
@@ -168,16 +169,13 @@ class HermesRetryTests(RetryCases, unittest.TestCase):
 
     def test_selfupdate_patch_anchors_still_match(self):
         source = (SCRIPTS / "hermes-bus" / "hermes_bus.py").read_text(encoding="utf-8")
-        for anchor, expected in (
-            ('"chat", "-Q", "-q"', 1),
-            ('"--max-turns", "8"', 1),
-            ("timeout=300", 1),
-            ("你可以用终端工具在本机执行命令。", 2),
-            ("先查证再动手；", 2),
-        ):
-            self.assertEqual(source.count(anchor), expected, anchor)
-        # hermes-selfupdate.sh extracts the patched timeout with this pattern.
-        self.assertRegex(source, r"def hermes\(prompt, timeout=\d+")
+        try:
+            patched = HERMES_PATCH.apply_patches(source)
+        except HERMES_PATCH.PatchError as e:
+            self.fail(str(e))
+        self.assertEqual(HERMES_PATCH.verify_source(patched), ("100", "600"))
+        # 重复执行 selfupdate 时必须幂等。
+        self.assertEqual(HERMES_PATCH.apply_patches(patched), patched)
 
 
 class TraeRetryTests(RetryCases, unittest.TestCase):

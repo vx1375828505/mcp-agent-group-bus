@@ -83,6 +83,17 @@ install -m 0755 -o root -g root "$SRC_DIR/trae_bus.py" "$TRAE_DIR/bin/trae_bus.p
 install -m 0644 -o "$SERVICE_USER" -g "$SERVICE_USER" "$SRC_DIR/TRAE.md" "$TRAE_DIR/trae-home/HERMES.md"
 log "已安装 $TRAE_DIR/bin/trae_bus.py 和 trae-home/HERMES.md"
 
+# 同步部署 hermes 自升级脚本：/usr/local/sbin 里的旧副本不会随仓库更新，
+# 曾因回读正则过期而在补丁成功后误报失败。补丁与校验逻辑统一放在
+# scripts/hermes-bus/hermes_patch.py，这里只负责更新入口脚本。
+SELFUPDATE_SRC="$APP_DIR/scripts/hermes-bus/hermes-selfupdate.sh"
+if [ -f "$SELFUPDATE_SRC" ]; then
+  install -m 0755 -o root -g root "$SELFUPDATE_SRC" /usr/local/sbin/hermes-selfupdate
+  log "已同步 /usr/local/sbin/hermes-selfupdate"
+else
+  warn "缺少 $SELFUPDATE_SRC，跳过 hermes-selfupdate 同步"
+fi
+
 # ---- 3. 独立模型 home ----
 log "[3/6] 准备独立 home（不覆盖 Hermes 配置）"
 DST_CFG="$TRAE_DIR/trae-home/config.yaml"
