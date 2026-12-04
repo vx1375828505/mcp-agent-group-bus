@@ -69,6 +69,33 @@ async function callTool(headers: Record<string, string>, name: string, args: unk
   return payload.result.structuredContent;
 }
 
+async function callToolRaw(headers: Record<string, string>, name: string, args: unknown) {
+  const response = await rpc(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    },
+    headers,
+  );
+  expect(response.status).toBe(200);
+  const payload = (await response.json()) as {
+    result: {
+      isError?: boolean;
+      content?: Array<{ type: string; text: string }>;
+    };
+  };
+  return payload.result;
+}
+
+function seedRoom(roomId: string, members: AgentConfig[]): void {
+  const now = new Date().toISOString();
+  for (const member of members) store!.ensureContact(member.id, member.name, "agent", now);
+  store!.ensureRoom(roomId, roomId, "group", now);
+  for (const member of members) store!.addRoomMember(roomId, member.id);
+}
+
 async function startServer(overrides: Partial<BusConfig> = {}): Promise<void> {
   dir = mkdtempSync(join(tmpdir(), "bus-http-"));
   const db = openDatabase(join(dir, "bus.db"));
@@ -116,6 +143,7 @@ afterEach(async () => {
 
 describe("HTTP auth modes", () => {
   it("accepts a tokenless request in default none mode using the default agent", async () => {
+    seedRoom("main", [agentA]);
     const sent = await callTool({}, "send_message", {
       room_id: "main",
       content: "no token",
@@ -125,6 +153,7 @@ describe("HTTP auth modes", () => {
   });
 
   it("accepts a valid token in none mode and uses that identity", async () => {
+    seedRoom("main", [agentB]);
     const sent = await callTool(tokenB, "send_message", {
       room_id: "main",
       content: "from b",
@@ -229,6 +258,7 @@ describe("HTTP transport MCP", () => {
   });
 
   it("derives identity from the bearer token even if the caller sends sender_id", async () => {
+    seedRoom("main", [agentA, agentB]);
     const sent = await callTool(tokenA, "send_message", {
       room_id: "main",
       content: "hello from a",
@@ -250,6 +280,7 @@ describe("HTTP transport MCP", () => {
   });
 
   it("deduplicates a retried HTTP send by client_msg_id", async () => {
+    seedRoom("main", [agentA]);
     const first = await callTool(tokenA, "send_message", {
       room_id: "main",
       content: "retry me",
@@ -267,5 +298,101 @@ describe("HTTP transport MCP", () => {
       (first.message as { message_id: string }).message_id,
     );
     expect(store!.count("main", "general")).toBe(1);
+  });
+});
+
+describe("MCP room isolation", () => {
+  it("denies a non-member every room-scoped tool and leaks no message content", async () => {
+    seedRoom("grp_private", [agentA]);
+    const sent = await callTool(tokenA, "send_message", {
+      room_id: "grp_private",
+      content: "top secret",
+    });
+    expect((sent.message as { content: string }).content).toBe("top secret");
+
+    const attempts: Array<[string, unknown]> = [
+      ["read_messages", { room_id: "grp_private" }],
+      ["read_messages", { room_id: "grp_private", after_seq: 0, limit: 200 }],
+      ["send_message", { room_id: "grp_private", content: "intrude" }],
+      ["get_latest_id", { room_id: "grp_private" }],
+      ["list_members", { room_id: "grp_private" }],
+    ];
+    for (const [tool, args] of attempts) {
+      const result = await callToolRaw(tokenB, tool, args);
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content![0].text) as {
+        error: { code: string; message: string };
+      };
+      expect(body.error).toEqual({ code: "NOT_FOUND", message: "room not found" });
+      expect(result.content![0].text).not.toContain("top secret");
+    }
+
+    expect(store!.count("grp_private", "general")).toBe(1);
+    expect(store!.isRoomMember("grp_private", agentB.id)).toBe(false);
+  });
+
+  it("returns the same error for an existing room the caller cannot see and a missing room", async () => {
+    seedRoom("grp_private", [agentA]);
+    await callTool(tokenA, "send_message", { room_id: "grp_private", content: "hidden" });
+
+    const existing = await callToolRaw(tokenB, "read_messages", { room_id: "grp_private" });
+    const missing = await callToolRaw(tokenB, "read_messages", { room_id: "grp_missing" });
+    expect(existing.content).toEqual(missing.content);
+    expect(existing.isError).toBe(true);
+    expect(missing.isError).toBe(true);
+  });
+
+  it("keeps /api/* room lists and history consistent with the bearer identity", async () => {
+    seedRoom("grp_private", [agentA]);
+    await callTool(tokenA, "send_message", { room_id: "grp_private", content: "hidden" });
+
+    const listed = await fetch(`${baseUrl}/api/rooms`, { headers: tokenB });
+    expect(listed.status).toBe(200);
+    const listBody = (await listed.json()) as {
+      rooms: Array<{ room_id: string; last_content: string }>;
+    };
+    expect(listBody.rooms.some((room) => room.room_id === "grp_private")).toBe(false);
+    expect(JSON.stringify(listBody)).not.toContain("hidden");
+
+    const history = await fetch(`${baseUrl}/api/rooms/grp_private/messages`, {
+      headers: tokenB,
+    });
+    expect(history.status).toBe(404);
+    const historyBody = (await history.json()) as {
+      error: { code: string; message: string };
+    };
+    expect(historyBody.error).toEqual({ code: "NOT_FOUND", message: "room not found" });
+    expect(JSON.stringify(historyBody)).not.toContain("hidden");
+
+    const sender = await fetch(`${baseUrl}/api/rooms/grp_private/messages`, {
+      method: "POST",
+      headers: { ...tokenB, "content-type": "application/json" },
+      body: JSON.stringify({ content: "intrude" }),
+    });
+    expect(sender.status).toBe(404);
+    expect(store!.count("grp_private", "general")).toBe(1);
+
+    const humanView = await fetch(`${baseUrl}/api/rooms`);
+    const humanBody = (await humanView.json()) as { rooms: Array<{ room_id: string }> };
+    expect(humanBody.rooms.some((room) => room.room_id === "grp_private")).toBe(true);
+  });
+
+  it("refuses to let an agent use /api admin paths to add itself to a room", async () => {
+    seedRoom("grp_private", [agentA]);
+
+    const create = await fetch(`${baseUrl}/api/rooms`, {
+      method: "POST",
+      headers: { ...tokenB, "content-type": "application/json" },
+      body: JSON.stringify({ member_ids: [agentB.id] }),
+    });
+    expect(create.status).toBe(403);
+
+    const join = await fetch(`${baseUrl}/api/rooms/grp_private/members`, {
+      method: "POST",
+      headers: { ...tokenB, "content-type": "application/json" },
+      body: JSON.stringify({ member_ids: [agentB.id] }),
+    });
+    expect(join.status).toBe(403);
+    expect(store!.isRoomMember("grp_private", agentB.id)).toBe(false);
   });
 });

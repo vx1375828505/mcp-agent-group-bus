@@ -46,8 +46,25 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+function seedRoom(roomId: string, members: AgentConfig[]): void {
+  const now = new Date().toISOString();
+  for (const member of members) service.touchAgent(member);
+  store.ensureRoom(roomId, roomId, "group", now);
+  for (const member of members) store.addRoomMember(roomId, member.id);
+}
+
+function captureError(fn: () => unknown): BusError {
+  try {
+    fn();
+  } catch (error) {
+    return error as BusError;
+  }
+  throw new Error("expected the call to fail");
+}
+
 describe("MessageService", () => {
   it("deduplicates the same sender + client_msg_id and returns the original message", () => {
+    seedRoom("main", [agentA]);
     const first = service.sendMessage(agentA, {
       room_id: "main",
       content: "hello",
@@ -67,6 +84,7 @@ describe("MessageService", () => {
   });
 
   it("rejects reusing client_msg_id with different content", () => {
+    seedRoom("main", [agentA]);
     service.sendMessage(agentA, { room_id: "main", content: "one", client_msg_id: "client-2" });
 
     try {
@@ -83,6 +101,7 @@ describe("MessageService", () => {
   });
 
   it("orders messages by server seq, not wall clock or sender", () => {
+    seedRoom("main", [agentA, agentB]);
     const a = service.sendMessage(agentA, { room_id: "main", content: "a1" });
     const b = service.sendMessage(agentB, { room_id: "main", content: "b1" });
     const c = service.sendMessage(agentA, { room_id: "main", content: "a2" });
@@ -97,6 +116,7 @@ describe("MessageService", () => {
   });
 
   it("supports after_seq and after_message_id cursors", async () => {
+    seedRoom("main", [agentA, agentB]);
     const first = service.sendMessage(agentA, { room_id: "main", content: "first" });
     const second = service.sendMessage(agentB, { room_id: "main", content: "second" });
     const third = service.sendMessage(agentA, { room_id: "main", content: "third" });
@@ -124,6 +144,7 @@ describe("MessageService", () => {
   });
 
   it("derives sender identity from the agent, ignoring any extra sender field", () => {
+    seedRoom("main", [agentA, agentB]);
     const forged = service.sendMessage(agentA, {
       room_id: "main",
       content: "hi",
@@ -137,6 +158,7 @@ describe("MessageService", () => {
   });
 
   it("returns latest id and configured members", async () => {
+    seedRoom("main", [agentA, agentB]);
     const empty = service.getLatestId(agentA, { room_id: "main" });
     expect(empty.message_id).toBeNull();
     expect(empty.seq).toBe(0);
@@ -152,6 +174,7 @@ describe("MessageService", () => {
   });
 
   it("long-polls until a new message arrives", async () => {
+    seedRoom("main", [agentA, agentB]);
     const first = service.sendMessage(agentA, { room_id: "main", content: "anchor" });
     const pending = service.readMessages(agentB, {
       room_id: "main",
@@ -181,5 +204,86 @@ describe("MessageService", () => {
     store.updateRoomName(room.room_id, "你好");
     const listed = service.listRooms().find((item) => item.room_id === room.room_id);
     expect(listed?.name).toBe("Claude Code");
+  });
+});
+
+describe("room isolation", () => {
+  it("rejects non-members on every room-scoped operation with the same error", async () => {
+    seedRoom("grp_private", [agentA]);
+    service.sendMessage(agentA, { room_id: "grp_private", content: "secret" });
+
+    const operations = [
+      () => service.readMessages(agentB, { room_id: "grp_private" }),
+      () => service.sendMessage(agentB, { room_id: "grp_private", content: "intrude" }),
+      () => service.getLatestId(agentB, { room_id: "grp_private" }),
+      () => service.listMembers(agentB, { room_id: "grp_private" }),
+      () => service.listHistory(agentB, { room_id: "grp_private" }),
+    ];
+    for (const operation of operations) {
+      await expect(Promise.resolve().then(operation)).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        message: "room not found",
+      });
+    }
+
+    const existing = captureError(() => service.getLatestId(agentB, { room_id: "grp_private" }));
+    const missing = captureError(() => service.getLatestId(agentB, { room_id: "grp_missing" }));
+    expect(existing.code).toBe(missing.code);
+    expect(existing.message).toBe(missing.message);
+    expect(existing.httpStatus).toBe(missing.httpStatus);
+  });
+
+  it("filters room lists by membership while the human view keeps everything", () => {
+    seedRoom("grp_a", [agentA]);
+    seedRoom("grp_b", [agentB]);
+    service.sendMessage(agentA, { room_id: "grp_a", content: "only a" });
+    service.sendMessage(agentB, { room_id: "grp_b", content: "only b" });
+
+    expect(service.listRooms(agentA).map((room) => room.room_id)).toEqual(["grp_a"]);
+    expect(service.listRooms(agentB).map((room) => room.room_id)).toEqual(["grp_b"]);
+    expect(service.listRooms().map((room) => room.room_id).sort()).toEqual(["grp_a", "grp_b"]);
+    expect(service.listRooms(agentA)[0].last_content).toBe("only a");
+  });
+
+  it("does not leak another room's messages through cursor or pagination parameters", async () => {
+    seedRoom("grp_private", [agentA]);
+    const secret = service.sendMessage(agentA, {
+      room_id: "grp_private",
+      content: "top secret",
+    });
+
+    await expect(
+      service.readMessages(agentB, { room_id: "grp_private", after_seq: 0, limit: 200 }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      service.readMessages(agentB, {
+        room_id: "grp_private",
+        after_message_id: secret.message.message_id,
+        limit: 1,
+      }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      Promise.resolve().then(() =>
+        service.listHistory(agentB, {
+          room_id: "grp_private",
+          before_seq: secret.message.seq,
+          limit: 200,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("no longer auto-creates or auto-joins rooms from send_message", () => {
+    seedRoom("grp_private", [agentA]);
+
+    expect(
+      captureError(() => service.sendMessage(agentB, { room_id: "grp_private", content: "x" })).code,
+    ).toBe("NOT_FOUND");
+    expect(store.isRoomMember("grp_private", agentB.id)).toBe(false);
+
+    expect(
+      captureError(() => service.sendMessage(agentB, { room_id: "grp_new", content: "x" })).code,
+    ).toBe("NOT_FOUND");
+    expect(store.getRoom("grp_new")).toBeUndefined();
   });
 });

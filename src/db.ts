@@ -432,6 +432,13 @@ export class MessageStore {
     return this.db.prepare("SELECT * FROM rooms").all() as RoomRow[];
   }
 
+  isRoomMember(roomId: string, memberId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS present FROM room_members WHERE room_id = ? AND member_id = ?")
+      .get(roomId, memberId) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
   updateRoomName(roomId: string, name: string): void {
     this.db.prepare("UPDATE rooms SET name = ? WHERE room_id = ?").run(name, roomId);
   }

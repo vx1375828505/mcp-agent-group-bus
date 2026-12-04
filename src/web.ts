@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { isAuthorizedWeb, sessionToken } from "./auth.js";
+import { isAuthorizedWeb, safeEqual, sessionToken } from "./auth.js";
 import type { AttachmentService } from "./attachments.js";
 import { validateSlug } from "./config.js";
 import { BusError, isBusError } from "./errors.js";
@@ -12,7 +12,7 @@ import { log } from "./logger.js";
 import { HUMAN_AGENT } from "./service.js";
 import type { MessageService } from "./service.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
-import type { BusConfig, SendMessageInput } from "./types.js";
+import type { AgentConfig, BusConfig, SendMessageInput } from "./types.js";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = [resolve(MODULE_DIR, "..", "web"), resolve(MODULE_DIR, "web")].find((path) =>
@@ -88,6 +88,29 @@ function checkWebAccess(
     res.setHeader("set-cookie", sessionCookie(config, secret, secureCookies));
   }
   return true;
+}
+
+// /api/* 默认是网页（human 身份）；如果显式带了 Bearer token，则按该 agent 的身份做同样的房间校验，
+// 避免 agent 通过 /api 绕过 /mcp 的成员隔离。
+function resolveApiIdentity(req: IncomingMessage, config: BusConfig): AgentConfig {
+  const raw = req.headers.authorization;
+  const header = Array.isArray(raw) ? raw[0] : raw;
+  if (!header) return HUMAN_AGENT;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  const token = match?.[1]?.trim();
+  if (!token) {
+    throw new BusError("UNAUTHORIZED", "unauthorized", 401);
+  }
+  for (const agent of config.agents) {
+    if (safeEqual(token, agent.token)) return agent;
+  }
+  throw new BusError("UNAUTHORIZED", "unauthorized", 401);
+}
+
+function requireHuman(agent: AgentConfig): void {
+  if (agent.id !== HUMAN_ID) {
+    throw new BusError("FORBIDDEN", "forbidden", 403);
+  }
 }
 
 function sendStatic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
@@ -211,12 +234,13 @@ async function handleStream(
   config: BusConfig,
   roomId: string,
   url: URL,
+  identity: AgentConfig,
 ): Promise<void> {
   const topicId = url.searchParams.get("topic_id") ?? config.defaultTopic;
   const afterSeq = parseIntegerParam(url.searchParams.get("after_seq"), "after_seq", 0, 0, Number.MAX_SAFE_INTEGER);
 
-  // 先验证 room/topic，避免已经发出 200 再报参数错误。
-  service.getLatestId(HUMAN_AGENT, { room_id: roomId, topic_id: topicId });
+  // 先验证 room/topic 与调用者身份，避免已经发出 200 再报参数错误。
+  service.getLatestId(identity, { room_id: roomId, topic_id: topicId });
 
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
@@ -236,7 +260,7 @@ async function handleStream(
 
   try {
     while (!closed && !res.writableEnded) {
-      const page = await service.readMessages(HUMAN_AGENT, {
+      const page = await service.readMessages(identity, {
         room_id: roomId,
         topic_id: topicId,
         after_seq: cursor,
@@ -314,9 +338,15 @@ async function handleApi(
 
   if (!checkWebAccess(req, res, config, secret, secureCookies)) return true;
 
-  service.touchHuman();
+  const identity = resolveApiIdentity(req, config);
+  if (identity.id === HUMAN_ID) {
+    service.touchHuman();
+  } else {
+    service.touchAgent(identity);
+  }
 
   if (pathname === "/api/contacts") {
+    requireHuman(identity);
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
@@ -328,6 +358,7 @@ async function handleApi(
 
   const contactMatch = /^\/api\/contacts\/([^/]+)$/.exec(pathname);
   if (contactMatch) {
+    requireHuman(identity);
     if (req.method !== "PATCH") {
       res.writeHead(405, { allow: "PATCH" });
       res.end();
@@ -351,10 +382,11 @@ async function handleApi(
 
   if (pathname === "/api/rooms") {
     if (req.method === "GET") {
-      writeJson(res, 200, { rooms: service.listRooms() });
+      writeJson(res, 200, { rooms: service.listRooms(identity) });
       return true;
     }
     if (req.method === "POST") {
+      requireHuman(identity);
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;
@@ -397,6 +429,10 @@ async function handleApi(
     const id = decodeURIComponent(attachmentMatch[1]);
     const row = attachments.find(id);
     if (!row) throw new BusError("NOT_FOUND", "attachment not found", 404);
+    if (!service.canAccessRoom(identity, row.room_id)) {
+      // 与不存在的附件返回同一个错误，避免泄露其他房间的附件是否存在。
+      throw new BusError("NOT_FOUND", "attachment not found", 404);
+    }
     const kind = attachmentMatch[2] ? "thumb" : "stored";
     const file = attachments.filePath(row, kind);
     let stat;
@@ -438,7 +474,7 @@ async function handleApi(
       res.end();
       return true;
     }
-    await handleStream(req, res, service, config, roomId, url);
+    await handleStream(req, res, service, config, roomId, url, identity);
     return true;
   }
 
@@ -448,11 +484,13 @@ async function handleApi(
       res.end();
       return true;
     }
+    service.assertRoomAccess(identity, roomId);
     await handleUpload(req, res, config, attachments, roomId);
     return true;
   }
 
   if (action === "members") {
+    requireHuman(identity);
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -492,7 +530,7 @@ async function handleApi(
       writeJson(
         res,
         200,
-        service.listHistory({
+        service.listHistory(identity, {
           room_id: roomId,
           topic_id: topicId,
           before_seq: beforeSeq,
@@ -531,7 +569,9 @@ async function handleApi(
         client_msg_id: clientMsgId,
         attachments: attachmentIds,
       };
-      const sent = service.sendHumanMessage(input);
+      const sent = identity.id === HUMAN_ID
+        ? service.sendHumanMessage(input)
+        : service.sendMessage(identity, input);
       writeJson(res, sent.deduplicated ? 200 : 201, sent);
       return true;
     }

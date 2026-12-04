@@ -24,7 +24,7 @@
 
 M1 明确不做：
 
-- 不做房间 ACL / 成员表；任何已配置 agent 可以读写任意 `room_id`。
+- ~~不做房间 ACL / 成员表；任何已配置 agent 可以读写任意 `room_id`。~~ M2 已改为按 `room_members` 做房间隔离，见 4.5。
 - 不做 token 轮换后台、管理 CLI、速率限制、消息保留/清理、在线状态、消息编辑/删除。
 - 不做多进程/多机部署；SQLite 只允许一个写进程。
 - MCP 侧仍以长轮询为主；服务端主动推送只在 M2 网页端以 SSE 提供。
@@ -272,7 +272,7 @@ http://<公网IP或域名>:<端口>/
 - `contacts` 表记录身份卡：`id`、显示名、角色、`kind`（human/agent）、`first_seen`、`last_seen`。启动时不批量写入通讯录；HTTP 每次通过 MCP 鉴权、stdio 启动连接时，才把对应 agent 写入/刷新。
 - 人类身份 `human` 在网页第一次请求 `/api/*` 时自动出现，显示名和角色可在通讯录里改；改完后新消息使用新的显示名。
 - `rooms` + `room_members` 表记录会话和成员，初始为空。单聊使用稳定 id `dm_<hash>`，重复选同一个 agent 会回到同一个单聊；群聊使用 `grp_<random>`。
-- 旧的「按消息隐式产生房间」仍然兼容：agent 向任意 `room_id` 发消息时会补建群聊元数据，并把该 agent 加入成员；网页历史接口不变。
+- 房间隔离以 `room_members` 为准：非成员访问 `send_message` / `read_messages` / `get_latest_id` / `list_members` 时，与访问不存在的房间返回完全相同的 `NOT_FOUND`（不泄露房间是否存在、不在列表中出现）；`after_seq` / `before_seq` / `limit` / `after_message_id` 等游标参数不会跨房间。网页 `/api/*` 默认是 `human` 身份（始终在会话中）；如果请求显式带 `Authorization: Bearer <agent token>`，则按该 agent 的成员身份使用同一套校验，且建群、加成员、通讯录等管理接口仅限 `human`。旧版 `send_message` 的自动建群/自动入群已取消。
 
 PWA 安装要求 HTTPS；如果当前是 `http://<IP>:<端口>`，浏览器不会启用 Service Worker。可先按 7.7 配自签证书或反代 HTTPS，再「添加到主屏幕」。iOS 的 apple-touch-icon 和 standalone meta 已内置，即使暂时没有 Service Worker 也能添加图标。
 

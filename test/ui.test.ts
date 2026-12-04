@@ -115,6 +115,13 @@ async function stopServer(): Promise<void> {
   dir = "";
 }
 
+function seedRoom(roomId: string, members: AgentConfig[]): void {
+  const now = new Date().toISOString();
+  for (const member of members) store!.ensureContact(member.id, member.name, "agent", now);
+  store!.ensureRoom(roomId, roomId, "group", now);
+  for (const member of members) store!.addRoomMember(roomId, member.id);
+}
+
 class SseReader {
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private decoder = new TextDecoder();
@@ -244,7 +251,8 @@ describe("web page", () => {
     expect(html).toContain("apple-mobile-web-app-capable");
   });
 
-  it("paginates history with before_seq and exposes both human and agent senders", async () => {    for (let index = 1; index <= 5; index += 1) {
+  it("paginates history with before_seq and exposes both human and agent senders", async () => {    seedRoom("main", [agentA]);
+    for (let index = 1; index <= 5; index += 1) {
       service!.sendMessage(agentA, { room_id: "main", content: `agent-${index}` });
     }
     const human = await postJson("/api/rooms/main/messages", {
@@ -292,6 +300,7 @@ describe("web page", () => {
   });
 
   it("backfills missed messages when reconnecting with a cursor", async () => {
+    seedRoom("main", [agentA]);
     service!.sendMessage(agentA, { room_id: "main", content: "one" });
     service!.sendMessage(agentA, { room_id: "main", content: "two" });
     const first = await openStream(0);
@@ -489,6 +498,7 @@ describe("attachments", () => {
   });
 
   it("accepts a server-local image path through the MCP send_message tool", async () => {
+    seedRoom("main", [agentA]);
     const photo = await makePhoto(800, 600);
     const filePath = join(dir, "local.jpg");
     writeFileSync(filePath, photo);

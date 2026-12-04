@@ -104,6 +104,11 @@ function asId(value: string | undefined, field: string): string | undefined {
   return value;
 }
 
+// 非成员和不存在的房间返回完全相同的错误，避免调用方用报错差异探测房间是否存在。
+function roomNotFound(): BusError {
+  return new BusError("NOT_FOUND", "room not found", 404);
+}
+
 export class MessageService {
   private readonly store: MessageStore;
   private readonly config: BusConfig;
@@ -115,15 +120,31 @@ export class MessageService {
     this.attachments = attachments;
   }
 
-  async prepareAttachments(roomId: string, refs: string[] | undefined): Promise<string[]> {
+  // 人类（网页鉴权后的身份）始终是每个会话的成员；agent 必须显式存在于 room_members。
+  canAccessRoom(agent: AgentConfig, roomId: string): boolean {
+    if (agent.id === HUMAN_ID) return true;
+    return this.store.getRoom(roomId) !== undefined && this.store.isRoomMember(roomId, agent.id);
+  }
+
+  assertRoomAccess(agent: AgentConfig, roomId: string): void {
+    if (!this.canAccessRoom(agent, roomId)) throw roomNotFound();
+  }
+
+  async prepareAttachments(
+    agent: AgentConfig,
+    roomId: string,
+    refs: string[] | undefined,
+  ): Promise<string[]> {
+    const validRoom = validateSlug(roomId, "room_id");
     if (!refs || refs.length === 0) return [];
+    // 先做成员校验，避免非成员用 attachment id / 文件路径探测房间内的附件。
+    this.assertRoomAccess(agent, validRoom);
     if (!this.attachments) {
       throw new BusError("INVALID_ARGUMENT", "attachments are not enabled on this server");
     }
     if (refs.length > MAX_ATTACHMENTS) {
       throw new BusError("INVALID_ARGUMENT", `at most ${MAX_ATTACHMENTS} attachments per message`);
     }
-    const validRoom = validateSlug(roomId, "room_id");
     return this.attachments.resolveRefs(validRoom, refs);
   }
 
@@ -319,13 +340,9 @@ export class MessageService {
     return this.store.getContact(sender.id)?.name || sender.name;
   }
 
-  private ensureRoomForSender(roomId: string, sender: AgentConfig, now: string): void {
-    const room = this.store.getRoom(roomId);
-    if (!room) {
+  private ensureRoomForSender(roomId: string, now: string): void {
+    if (!this.store.getRoom(roomId)) {
       this.store.ensureRoom(roomId, roomId, "group", now);
-    }
-    if (sender.id !== HUMAN_ID && room?.kind !== "single") {
-      this.store.addRoomMember(roomId, sender.id);
     }
   }
 
@@ -388,6 +405,7 @@ export class MessageService {
     topic_state: TopicState;
   } {
     const roomId = validateSlug(input.room_id, "room_id");
+    this.assertRoomAccess(sender, roomId);
     const topicId = asTopic(input.topic_id, this.config.defaultTopic);
     const content = input.content ?? "";
     const attachmentIds = [...new Set(input.attachments ?? [])];
@@ -455,7 +473,7 @@ export class MessageService {
 
     const now = new Date().toISOString();
     const senderName = this.ensureSenderContact(sender, now);
-    this.ensureRoomForSender(roomId, sender, now);
+    this.ensureRoomForSender(roomId, now);
 
     const { row, deduplicated } = this.store.insert({
       messageId: `msg_${uuidv7()}`,
@@ -551,8 +569,8 @@ export class MessageService {
     waited_ms: number;
     topic_state: TopicState;
   }> {
-    void agent;
     const roomId = validateSlug(input.room_id, "room_id");
+    this.assertRoomAccess(agent, roomId);
     const topicId = asTopic(input.topic_id, this.config.defaultTopic);
     const limit = asLimit(input.limit);
     const waitSeconds = asWaitSeconds(input.wait_seconds);
@@ -596,8 +614,9 @@ export class MessageService {
     };
   }
 
-  listHistory(input: ListHistoryInput): HistoryPage {
+  listHistory(agent: AgentConfig, input: ListHistoryInput): HistoryPage {
     const roomId = validateSlug(input.room_id, "room_id");
+    this.assertRoomAccess(agent, roomId);
     const topicId = asTopic(input.topic_id, this.config.defaultTopic);
     const limit = asLimit(input.limit);
     const beforeSeq = asBeforeSeq(input.before_seq);
@@ -615,13 +634,14 @@ export class MessageService {
     };
   }
 
-  listRooms(): RoomSummary[] {
+  listRooms(agent: AgentConfig = HUMAN_AGENT): RoomSummary[] {
     const meta = new Map(this.store.listRoomMeta().map((row) => [row.room_id, row]));
     const result = new Map<string, RoomSummary>();
     const withMessages = new Set<string>();
     const key = (roomId: string, topicId: string): string => `${roomId}\u0000${topicId}`;
 
     for (const row of this.store.listRooms()) {
+      if (!this.canAccessRoom(agent, row.room_id)) continue;
       const info = meta.get(row.room_id);
       const state = this.topicState(row.room_id, row.topic_id);
       const members = this.roomMembers(row.room_id);
@@ -652,6 +672,7 @@ export class MessageService {
 
     for (const info of meta.values()) {
       if (withMessages.has(info.room_id)) continue;
+      if (!this.canAccessRoom(agent, info.room_id)) continue;
       const mapKey = key(info.room_id, this.config.defaultTopic);
       result.set(mapKey, this.buildRoomSummary(info));
     }
@@ -666,8 +687,8 @@ export class MessageService {
     seq: number;
     created_at: string | null;
   } {
-    void agent;
     const roomId = validateSlug(input.room_id, "room_id");
+    this.assertRoomAccess(agent, roomId);
     const topicId = asTopic(input.topic_id, this.config.defaultTopic);
     const latest = this.store.getLatest(roomId, topicId);
     return {
@@ -691,6 +712,7 @@ export class MessageService {
     }>;
   } {
     const roomId = validateSlug(input.room_id, "room_id");
+    this.assertRoomAccess(agent, roomId);
     return {
       room_id: roomId,
       self: { id: agent.id, name: agent.name },

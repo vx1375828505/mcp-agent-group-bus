@@ -88,7 +88,11 @@ export function registerTools(
     },
     async (args) => {
       try {
-        const attachmentIds = await service.prepareAttachments(args.room_id, args.attachments);
+        const attachmentIds = await service.prepareAttachments(
+          agent,
+          args.room_id,
+          args.attachments,
+        );
         return ok(
           service.sendMessage(agent, {
             ...args,
