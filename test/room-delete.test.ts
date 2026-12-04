@@ -156,7 +156,7 @@ afterEach(async () => {
 });
 
 describe("room soft delete", () => {
-  it("hides a deleted room from every list while keeping its messages, and restores it", async () => {
+  it("hides a deleted room from every web list while keeping server data", async () => {
     const sent = await sendHuman("project", "keep me");
 
     const deleted = await postJson("/api/rooms/project/delete", {});
@@ -173,17 +173,34 @@ describe("room soft delete", () => {
     expect(marker.deleted_by).toBe("human");
     expect(store!.isRoomDeleted("project")).toBe(true);
 
+    // 普通列表和归档列表都不再返回该房间。
     expect((await listRooms()).rooms.map((room) => room.room_id)).not.toContain("project");
     expect(
       (await listRooms("/api/rooms?archived=1")).rooms.map((room) => room.room_id),
     ).not.toContain("project");
 
+    // 网页不提供任何回到已删除会话的入口。
+    const html = await (await api("/")).text();
+    for (const id of ["deletedBtn", "deletedDialog", "deletedList", "deletedClose"]) {
+      expect(html).not.toContain(`id="${id}"`);
+    }
+    expect(html).not.toContain(">已删除<");
+    expect(html).toContain("无法在网页恢复");
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).not.toContain("/api/rooms/deleted");
+    expect(script).not.toContain("/restore");
+    expect(script).not.toContain("deletedBtn");
+    expect(script).not.toContain("deletedDialog");
+
+    // 服务器数据仍然保留：消息可查、数据库记录仍在。
     const history = await api("/api/rooms/project/messages");
     expect(history.status).toBe(200);
     const page = (await history.json()) as { messages: Array<{ content: string }> };
     expect(page.messages.map((message) => message.content)).toEqual(["keep me"]);
     expect(count("SELECT COUNT(*) AS count FROM messages WHERE room_id = ?", "project")).toBe(1);
+    expect(count("SELECT COUNT(*) AS count FROM rooms WHERE room_id = ?", "project")).toBe(1);
 
+    // 运维清单仍能看到候选。
     const candidates = await listDeleted();
     expect(candidates.rooms).toHaveLength(1);
     const candidate = candidates.rooms[0];
@@ -201,6 +218,12 @@ describe("room soft delete", () => {
     expect((await again.json()) as { deleted_at: string }).toMatchObject({
       deleted_at: marker.deleted_at,
     });
+  });
+
+  it("keeps the restore endpoint for ops but exposes no web entry", async () => {
+    await sendHuman("project", "keep me");
+    expect((await postJson("/api/rooms/project/delete", {})).status).toBe(200);
+    expect(store!.isRoomDeleted("project")).toBe(true);
 
     const restored = await postJson("/api/rooms/project/restore", {});
     expect(restored.status).toBe(200);

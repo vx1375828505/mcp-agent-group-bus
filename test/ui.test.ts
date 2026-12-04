@@ -272,17 +272,19 @@ describe("web page", () => {
       "roomMenuDelete",
       "deleteDialog",
       "deleteConfirm",
-      "deletedBtn",
-      "deletedDialog",
-      "deletedList",
     ]) {
       expect(html).toContain(`id="${id}"`);
+    }
+    for (const id of ["deletedBtn", "deletedDialog", "deletedList", "deletedClose"]) {
+      expect(html).not.toContain(`id="${id}"`);
     }
     expect(html).toContain("归档只是从列表里收起，不会删除服务器上的聊天记录");
     expect(html).toContain("归档会话");
     expect(html).toContain("取消归档");
     expect(html).toContain("删除会话");
     expect(html).toContain("已归档");
+    expect(html).not.toContain(">已删除<");
+    expect(html).toContain("删除后此会话将从界面彻底消失，无法在网页恢复，服务器数据待运维清理。");
 
     const script = await (await api("/ui/app.js")).text();
     expect(script).toContain("roomMenuArchive");
@@ -291,8 +293,10 @@ describe("web page", () => {
     expect(script).toContain("/archive");
     expect(script).toContain("/unarchive");
     expect(script).toContain("/delete");
-    expect(script).toContain("/restore");
-    expect(script).toContain("/api/rooms/deleted");
+    expect(script).not.toContain("/restore");
+    expect(script).not.toContain("/api/rooms/deleted");
+    expect(script).not.toContain("deletedBtn");
+    expect(script).not.toContain("deletedDialog");
     expect(script).toContain("?archived=1");
     expect(script).toContain("contextmenu");
     expect(script).toContain("pointerdown");

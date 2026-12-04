@@ -776,7 +776,7 @@ export class MessageService {
     const key = (roomId: string, topicId: string): string => `${roomId}\u0000${topicId}`;
 
     for (const row of this.store.listRooms()) {
-      // 删除优先于归档：待清理的会话不出现在任何列表里，只能从「已删除」恢复。
+      // 删除优先于归档：待清理的会话不出现在任何网页列表里，网页也不提供恢复入口。
       if (deletedIds.has(row.room_id)) continue;
       if (archivedIds.has(row.room_id) !== wantArchived) continue;
       if (!this.canAccessRoom(agent, row.room_id)) continue;
@@ -841,6 +841,8 @@ export class MessageService {
 
   /**
    * 软删除：只标记待清理，不删除消息、附件或成员关系。
+   * 网页删除后该会话从所有网页列表彻底消失，网页不提供恢复入口；
+   * 数据保留在服务器上，由运维按保留期清理，restore 仅供运维/命令行使用。
    * deleted_at 只记录第一次删除的时间，重复删除不会重置运维的保留期。
    */
   deleteRoom(roomId: string): {

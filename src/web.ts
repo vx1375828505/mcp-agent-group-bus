@@ -641,7 +641,7 @@ async function handleApi(
     return true;
   }
 
-  // 清理候选清单只给人类看：包含删除时间、删除人和占用估算，不能暴露给 agent。
+  // 清理候选清单只给运维/命令行使用，网页不调用也不展示；包含删除时间、删除人和占用估算，不能暴露给 agent。
   if (pathname === "/api/rooms/deleted") {
     requireHuman(identity);
     if (req.method !== "GET") {
@@ -732,6 +732,7 @@ async function handleApi(
     return true;
   }
 
+  // 网页只调用 delete；restore 保留给运维/命令行手动恢复，网页不提供入口。
   if (action === "delete" || action === "restore") {
     requireHuman(identity);
     if (req.method !== "POST") {
