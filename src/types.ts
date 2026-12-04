@@ -166,6 +166,17 @@ export type TopicState = {
   max_messages_per_turn: number;
 };
 
+export type DeletedRoomSummary = {
+  room_id: string;
+  name: string;
+  deleted_at: string;
+  deleted_by: string;
+  last_message_at: string | null;
+  message_count: number;
+  attachment_count: number;
+  estimated_bytes: number;
+};
+
 export type RoomSummary = {
   room_id: string;
   topic_id: string;

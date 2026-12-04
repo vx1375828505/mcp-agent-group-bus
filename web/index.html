@@ -38,6 +38,7 @@
         <span class="mode-badge" id="modeBadge">连接中</span>
         <span class="foot-actions">
           <button class="link-btn" id="archivedBtn" type="button">已归档</button>
+          <button class="link-btn" id="deletedBtn" type="button">已删除</button>
           <button class="link-btn" id="authBtn" type="button" hidden>口令</button>
         </span>
       </div>
@@ -251,6 +252,30 @@
     </div>
   </div>
 
+  <div class="dialog-backdrop" id="deleteDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="deleteTitle">
+      <h2 id="deleteTitle">删除会话？</h2>
+      <p class="dialog-desc" id="deleteDesc">删除只会把它标记为待清理，不会删除服务器上的消息和附件文件，之后由运维在保留期后统一清理；清理前可以随时在「已删除」里恢复。</p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="deleteCancel" type="button">取消</button>
+        <button class="btn danger" id="deleteConfirm" type="button">删除会话</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="deletedDialog" hidden>
+    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="deletedTitle">
+      <div class="dialog-head">
+        <h2 id="deletedTitle">已删除</h2>
+        <button class="icon-btn" id="deletedClose" type="button" aria-label="关闭已删除">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <p class="dialog-hint">已删除的会话不再出现在会话列表；服务器上的消息和附件尚未删除，由运维按保留期清理。清理前可以恢复。</p>
+      <div class="archived-list" id="deletedList"></div>
+    </div>
+  </div>
+
   <div class="lightbox" id="lightbox" hidden>
     <button class="lightbox-close" id="lightboxClose" type="button" aria-label="关闭大图">×</button>
     <img id="lightboxImg" alt="图片大图">
@@ -261,6 +286,7 @@
   <div class="room-menu" id="roomMenu" role="menu" aria-label="会话操作" hidden>
     <button class="room-menu-item" id="roomMenuArchive" type="button" role="menuitem">归档会话</button>
     <button class="room-menu-item" id="roomMenuUnarchive" type="button" role="menuitem" hidden>取消归档</button>
+    <button class="room-menu-item" id="roomMenuDelete" type="button" role="menuitem">删除会话</button>
   </div>
 </body>
 </html>

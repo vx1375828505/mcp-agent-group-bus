@@ -641,6 +641,18 @@ async function handleApi(
     return true;
   }
 
+  // 清理候选清单只给人类看：包含删除时间、删除人和占用估算，不能暴露给 agent。
+  if (pathname === "/api/rooms/deleted") {
+    requireHuman(identity);
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    writeJson(res, 200, { rooms: service.listDeletedRooms() });
+    return true;
+  }
+
   const attachmentMatch = /^\/api\/attachments\/([^/]+)(\/thumb)?$/.exec(pathname);
   if (attachmentMatch) {
     if (!attachments) {
@@ -680,7 +692,7 @@ async function handleApi(
     return true;
   }
 
-  const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(messages|stream|attachments|members|archive|unarchive))?$/.exec(pathname);
+  const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(messages|stream|attachments|members|archive|unarchive|delete|restore))?$/.exec(pathname);
   if (!roomMatch) {
     writeJson(res, 404, { error: { code: "NOT_FOUND", message: "not found" } });
     return true;
@@ -716,6 +728,21 @@ async function handleApi(
       action === "archive"
         ? service.archiveRoom(roomId)
         : service.unarchiveRoom(roomId),
+    );
+    return true;
+  }
+
+  if (action === "delete" || action === "restore") {
+    requireHuman(identity);
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    writeJson(
+      res,
+      200,
+      action === "delete" ? service.deleteRoom(roomId) : service.restoreRoom(roomId),
     );
     return true;
   }

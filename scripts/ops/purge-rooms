@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""按保留期清理“软删除”的会话，零第三方依赖。
+
+安全须知：**必须先 dry-run 并把输出给人看过，得到明确同意后才能加 --apply。**
+默认就是 dry-run，只打印将要删除的会话、消息、附件和估算占用，不会改动任何数据。
+
+流程：
+  1. 读取总线 `GET /api/rooms/deleted`，得到待清理候选；
+  2. 按 `--older-than`（默认 30d）和 `--room` 过滤；
+  3. dry-run 打印清单；加 `--apply` 时才真正删除：
+     消息、附件文件、成员关系、归档/删除记录和房间本身。
+
+示例：
+  # 默认 dry-run，看看 30 天前删除的会话
+  scripts/ops/purge-rooms --older-than 30d
+
+  # 只检查某个房间
+  scripts/ops/purge-rooms --room grp_abc123 --older-than 0d
+
+  # 人工确认后真正执行
+  scripts/ops/purge-rooms --older-than 30d --apply
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DEFAULT_BUS_URL = os.environ.get("BUS_URL", "http://127.0.0.1:8787")
+DEFAULT_DB = os.environ.get("BUS_DB_PATH", "./data/bus.db")
+DEFAULT_ATTACHMENTS = os.environ.get("BUS_ATTACHMENT_DIR", "./data/attachments")
+DEFAULT_OLDER_THAN = "30d"
+
+
+def parse_duration(text: str) -> timedelta:
+    raw = (text or "").strip().lower()
+    if not raw:
+        raise argparse.ArgumentTypeError("duration cannot be empty")
+    unit = raw[-1]
+    value_text = raw[:-1] if unit in ("d", "h", "m", "s") else raw
+    unit = unit if unit in ("d", "h", "m", "s") else "d"
+    try:
+        value = float(value_text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid duration: {text}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("duration cannot be negative")
+    return timedelta(
+        days=value if unit == "d" else 0,
+        hours=value if unit == "h" else 0,
+        minutes=value if unit == "m" else 0,
+        seconds=value if unit == "s" else 0,
+    )
+
+
+def parse_timestamp(value: str) -> datetime:
+    if not value:
+        raise ValueError("empty timestamp")
+    normalized = value.replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def fetch_deleted(base_url: str, access_key: str | None) -> list[dict]:
+    url = base_url.rstrip("/") + "/api/rooms/deleted"
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    if access_key:
+        request.add_header("X-Bus-Access-Key", access_key)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise SystemExit(
+                "读取 /api/rooms/deleted 返回 401：口令模式下请用 --access-key "
+                "或环境变量 BUS_ACCESS_KEY 提供口令。"
+            ) from exc
+        raise SystemExit(f"读取 /api/rooms/deleted 失败：HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"无法连接总线 {url}：{exc.reason}") from exc
+    rooms = payload.get("rooms")
+    if not isinstance(rooms, list):
+        raise SystemExit("接口返回格式不正确：缺少 rooms 数组。")
+    return rooms
+
+
+def human_bytes(value: float) -> str:
+    size = float(value or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def select_rooms(rooms: list[dict], cutoff: datetime, only_room: str | None) -> list[dict]:
+    selected = []
+    for room in rooms:
+        if only_room and room.get("room_id") != only_room:
+            continue
+        try:
+            deleted_at = parse_timestamp(str(room.get("deleted_at") or ""))
+        except ValueError:
+            print(
+                f"跳过无法解析删除时间的会话 {room.get('room_id')}: {room.get('deleted_at')!r}",
+                file=sys.stderr,
+            )
+            continue
+        if deleted_at <= cutoff:
+            selected.append(room)
+    return selected
+
+
+def attachment_files(conn: sqlite3.Connection, root: Path, room_id: str) -> list[Path]:
+    rows = conn.execute(
+        "SELECT path, thumbnail_path, original_path FROM attachments WHERE room_id = ?",
+        (room_id,),
+    ).fetchall()
+    files: list[Path] = []
+    for row in rows:
+        for relative in row:
+            if not relative:
+                continue
+            candidate = (root / relative).resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                print(f"跳过越界附件路径：{relative}", file=sys.stderr)
+                continue
+            files.append(candidate)
+    return files
+
+
+def purge_room(conn: sqlite3.Connection, root: Path, room_id: str) -> dict:
+    files = attachment_files(conn, root, room_id)
+    deleted_files = 0
+    for file in files:
+        try:
+            if file.is_file():
+                file.unlink()
+                deleted_files += 1
+        except OSError as exc:
+            print(f"删除附件失败 {file}: {exc}", file=sys.stderr)
+
+    message_count = conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE room_id = ?", (room_id,)
+    ).fetchone()[0]
+    attachment_count = conn.execute(
+        "SELECT COUNT(*) FROM attachments WHERE room_id = ?", (room_id,)
+    ).fetchone()[0]
+
+    with conn:
+        conn.execute(
+            "DELETE FROM push_deliveries WHERE message_id IN "
+            "(SELECT message_id FROM messages WHERE room_id = ?)",
+            (room_id,),
+        )
+        conn.execute(
+            "DELETE FROM message_attachments WHERE message_id IN "
+            "(SELECT message_id FROM messages WHERE room_id = ?)",
+            (room_id,),
+        )
+        conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
+        conn.execute("DELETE FROM attachments WHERE room_id = ?", (room_id,))
+        conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
+        conn.execute("DELETE FROM room_archives WHERE room_id = ?", (room_id,))
+        conn.execute("DELETE FROM room_deletions WHERE room_id = ?", (room_id,))
+        conn.execute("DELETE FROM rooms WHERE room_id = ?", (room_id,))
+
+    return {
+        "messages": message_count,
+        "attachments": attachment_count,
+        "files": deleted_files,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="清理软删除的会话（默认 dry-run，只打印不删除）",
+    )
+    parser.add_argument(
+        "--bus-url",
+        default=DEFAULT_BUS_URL,
+        help=f"总线地址，默认 {DEFAULT_BUS_URL}（也可用 BUS_URL）",
+    )
+    parser.add_argument(
+        "--access-key",
+        default=os.environ.get("BUS_ACCESS_KEY"),
+        help="口令模式下的访问口令（也可用 BUS_ACCESS_KEY）",
+    )
+    parser.add_argument(
+        "--db",
+        default=DEFAULT_DB,
+        help=f"SQLite 数据库路径，默认 {DEFAULT_DB}（也可用 BUS_DB_PATH）",
+    )
+    parser.add_argument(
+        "--attachments",
+        default=DEFAULT_ATTACHMENTS,
+        help=f"附件目录，默认 {DEFAULT_ATTACHMENTS}（也可用 BUS_ATTACHMENT_DIR）",
+    )
+    parser.add_argument(
+        "--older-than",
+        type=parse_duration,
+        default=parse_duration(DEFAULT_OLDER_THAN),
+        metavar="30d",
+        help=f"只清理删除超过该时长的会话，默认 {DEFAULT_OLDER_THAN}",
+    )
+    parser.add_argument(
+        "--room",
+        default=None,
+        help="只处理指定 room_id（仍需满足 --older-than）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只打印计划（默认行为；可显式写出）",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="真正执行删除；务必先 dry-run 给人看过",
+    )
+    args = parser.parse_args()
+
+    apply_changes = args.apply and not args.dry_run
+    cutoff = datetime.now(timezone.utc) - args.older_than
+    rooms = select_rooms(
+        fetch_deleted(args.bus_url, args.access_key),
+        cutoff,
+        args.room,
+    )
+
+    mode = "APPLY（真正删除）" if apply_changes else "DRY RUN（不会删除任何数据）"
+    print(f"模式：{mode}")
+    print(f"保留期：{args.older_than}；截止删除时间：{cutoff.isoformat()}")
+    print(f"匹配会话：{len(rooms)} 个")
+    if not rooms:
+        print("没有符合条件的会话，结束。")
+        return 0
+
+    total_messages = sum(int(room.get("message_count") or 0) for room in rooms)
+    total_attachments = sum(int(room.get("attachment_count") or 0) for room in rooms)
+    total_bytes = sum(int(room.get("estimated_bytes") or 0) for room in rooms)
+    print(
+        f"合计：{total_messages} 条消息，{total_attachments} 个附件，"
+        f"估算占用 {human_bytes(total_bytes)}"
+    )
+    for room in rooms:
+        print(
+            f"- {room.get('room_id')} | {room.get('name') or '(未命名)'}\n"
+            f"    删除于 {room.get('deleted_at')}，操作者 {room.get('deleted_by') or 'unknown'}；"
+            f"消息 {int(room.get('message_count') or 0)} 条，"
+            f"附件 {int(room.get('attachment_count') or 0)} 个，"
+            f"估算 {human_bytes(int(room.get('estimated_bytes') or 0))}"
+        )
+
+    if not apply_changes:
+        print("\n这是 dry-run。请把上面的清单给人类确认，之后再运行 --apply。")
+        return 0
+
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        raise SystemExit(f"数据库不存在：{db_path}")
+    root = Path(args.attachments).resolve()
+    conn = sqlite3.connect(str(db_path), timeout=15)
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        for room in rooms:
+            room_id = str(room.get("room_id"))
+            result = purge_room(conn, root, room_id)
+            print(
+                f"已清理 {room_id}：消息 {result['messages']} 条，"
+                f"附件 {result['attachments']} 个，文件 {result['files']} 个"
+            )
+    finally:
+        conn.close()
+    print("清理完成。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

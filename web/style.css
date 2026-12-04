@@ -476,6 +476,15 @@ button { cursor: pointer; }
 }
 .room-menu-item:hover { background: var(--panel-2); }
 #roomMenuUnarchive { color: var(--accent); }
+#roomMenuDelete { color: var(--danger); }
+.deleted-restore {
+  flex: none; min-width: 52px; min-height: 44px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel-2); color: var(--accent);
+  font-size: 13px; cursor: pointer;
+}
+.deleted-restore:hover { border-color: var(--accent); }
+.deleted-restore:disabled { opacity: .5; cursor: default; }
 
 .archived-list {
   display: flex; flex-direction: column; gap: 2px; margin-top: 10px;

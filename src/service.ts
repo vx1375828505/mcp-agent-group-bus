@@ -13,6 +13,7 @@ import type {
   Contact,
   ContactKind,
   CreateRoomInput,
+  DeletedRoomSummary,
   GetLatestIdInput,
   HistoryPage,
   ListHistoryInput,
@@ -768,12 +769,15 @@ export class MessageService {
   ): RoomSummary[] {
     const meta = new Map(this.store.listRoomMeta().map((row) => [row.room_id, row]));
     const archivedIds = this.store.listArchivedRoomIds();
+    const deletedIds = this.store.listDeletedRoomIds();
     const wantArchived = options.archived === true;
     const result = new Map<string, RoomSummary>();
     const withMessages = new Set<string>();
     const key = (roomId: string, topicId: string): string => `${roomId}\u0000${topicId}`;
 
     for (const row of this.store.listRooms()) {
+      // 删除优先于归档：待清理的会话不出现在任何列表里，只能从「已删除」恢复。
+      if (deletedIds.has(row.room_id)) continue;
       if (archivedIds.has(row.room_id) !== wantArchived) continue;
       if (!this.canAccessRoom(agent, row.room_id)) continue;
       const info = meta.get(row.room_id);
@@ -806,6 +810,7 @@ export class MessageService {
 
     for (const info of meta.values()) {
       if (withMessages.has(info.room_id)) continue;
+      if (deletedIds.has(info.room_id)) continue;
       if (archivedIds.has(info.room_id) !== wantArchived) continue;
       if (!this.canAccessRoom(agent, info.room_id)) continue;
       const mapKey = key(info.room_id, this.config.defaultTopic);
@@ -832,6 +837,45 @@ export class MessageService {
     this.assertRoomExists(validRoom);
     this.store.unarchiveRoom(validRoom);
     return { room_id: validRoom, archived: false };
+  }
+
+  /**
+   * 软删除：只标记待清理，不删除消息、附件或成员关系。
+   * deleted_at 只记录第一次删除的时间，重复删除不会重置运维的保留期。
+   */
+  deleteRoom(roomId: string): {
+    room_id: string;
+    deleted: true;
+    deleted_at: string;
+    deleted_by: string;
+  } {
+    const validRoom = validateSlug(roomId, "room_id");
+    this.assertRoomExists(validRoom);
+    const marker = this.store.deleteRoom(validRoom, HUMAN_ID, new Date().toISOString());
+    return {
+      room_id: validRoom,
+      deleted: true,
+      deleted_at: marker.deleted_at,
+      deleted_by: marker.deleted_by,
+    };
+  }
+
+  restoreRoom(roomId: string): { room_id: string; deleted: false } {
+    const validRoom = validateSlug(roomId, "room_id");
+    this.assertRoomExists(validRoom);
+    this.store.restoreRoom(validRoom);
+    return { room_id: validRoom, deleted: false };
+  }
+
+  listDeletedRooms(): DeletedRoomSummary[] {
+    return this.store.listDeletedRooms().map((row) => {
+      const room = this.store.getRoom(row.room_id);
+      const members = this.roomMembers(row.room_id);
+      const name = room?.kind === "single" && members.length > 0
+        ? members[0].name
+        : row.name;
+      return { ...row, name };
+    });
   }
 
   private assertRoomExists(roomId: string): void {

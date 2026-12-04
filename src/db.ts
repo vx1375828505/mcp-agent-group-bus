@@ -66,6 +66,17 @@ export type RoomRow = {
   created_at: string;
 };
 
+export type DeletedRoomRow = {
+  room_id: string;
+  name: string;
+  deleted_at: string;
+  deleted_by: string;
+  last_message_at: string | null;
+  message_count: number;
+  attachment_count: number;
+  estimated_bytes: number;
+};
+
 export type RoomMemberRow = {
   room_id: string;
   member_id: string;
@@ -183,6 +194,17 @@ CREATE TABLE IF NOT EXISTS room_archives (
 
 CREATE INDEX IF NOT EXISTS idx_room_archives_at
   ON room_archives (archived_at);
+
+-- 会话软删除：只标记“待清理”，不动 messages / attachments。
+-- 归档只影响列表分组；删除会让会话从所有列表消失，并由运维脚本按保留期清理。
+CREATE TABLE IF NOT EXISTS room_deletions (
+  room_id    TEXT PRIMARY KEY,
+  deleted_at TEXT NOT NULL,
+  deleted_by TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_deletions_at
+  ON room_deletions (deleted_at);
 
 CREATE TABLE IF NOT EXISTS push_deliveries (
   message_id TEXT NOT NULL,
@@ -515,6 +537,73 @@ export class MessageStore {
   unarchiveRoom(roomId: string): boolean {
     const result = this.db.prepare("DELETE FROM room_archives WHERE room_id = ?").run(roomId);
     return result.changes > 0;
+  }
+
+  listDeletedRoomIds(): Set<string> {
+    const rows = this.db
+      .prepare("SELECT room_id FROM room_deletions")
+      .all() as Array<{ room_id: string }>;
+    return new Set(rows.map((row) => row.room_id));
+  }
+
+  isRoomDeleted(roomId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS present FROM room_deletions WHERE room_id = ?")
+      .get(roomId) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
+  /**
+   * 软删除一个房间：只写标记，保留消息与附件，等待运维按保留期清理。
+   * 重复调用不会覆盖第一次的删除时间，避免把清理倒计时重新拨回 30 天。
+   */
+  deleteRoom(roomId: string, deletedBy: string, deletedAt: string): {
+    deleted_at: string;
+    deleted_by: string;
+  } {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO room_deletions (room_id, deleted_at, deleted_by)
+         VALUES (?, ?, ?)`,
+      )
+      .run(roomId, deletedAt, deletedBy);
+    return this.db
+      .prepare("SELECT deleted_at, deleted_by FROM room_deletions WHERE room_id = ?")
+      .get(roomId) as { deleted_at: string; deleted_by: string };
+  }
+
+  restoreRoom(roomId: string): boolean {
+    const result = this.db.prepare("DELETE FROM room_deletions WHERE room_id = ?").run(roomId);
+    return result.changes > 0;
+  }
+
+  /**
+   * 清理候选清单：按删除时间倒序，带最后消息时间、消息/附件数量与估算占用。
+   * 估算占用 = 消息正文字节数 + 已存附件字节数；缩略图和文件系统块开销未计入，
+   * 因此这是偏保守的下界，不是精确磁盘占用。
+   */
+  listDeletedRooms(): DeletedRoomRow[] {
+    return this.db
+      .prepare(
+        `SELECT d.room_id,
+                COALESCE(r.name, d.room_id) AS name,
+                d.deleted_at,
+                d.deleted_by,
+                (SELECT MAX(m.created_at) FROM messages m
+                  WHERE m.room_id = d.room_id) AS last_message_at,
+                (SELECT COUNT(*) FROM messages m
+                  WHERE m.room_id = d.room_id) AS message_count,
+                (SELECT COUNT(*) FROM attachments a
+                  WHERE a.room_id = d.room_id) AS attachment_count,
+                COALESCE((SELECT SUM(LENGTH(CAST(m.content AS BLOB))) FROM messages m
+                  WHERE m.room_id = d.room_id), 0)
+                + COALESCE((SELECT SUM(a.size) FROM attachments a
+                  WHERE a.room_id = d.room_id), 0) AS estimated_bytes
+         FROM room_deletions d
+         LEFT JOIN rooms r ON r.room_id = d.room_id
+         ORDER BY d.deleted_at DESC, d.room_id ASC`,
+      )
+      .all() as DeletedRoomRow[];
   }
 
   isRoomMember(roomId: string, memberId: string): boolean {

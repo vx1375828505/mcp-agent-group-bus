@@ -370,7 +370,7 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
         })()`,
       );
       expect(openedMenu.text).toContain("归档会话");
-      expect(openedMenu.text).not.toContain("删除会话");
+      expect(openedMenu.text).toContain("删除会话");
       expect(openedMenu.left).toBeGreaterThanOrEqual(0);
       expect(openedMenu.right).toBeLessThanOrEqual(320.5);
       expect(openedMenu.top).toBeGreaterThanOrEqual(0);

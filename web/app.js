@@ -10,6 +10,7 @@
     roomMenu: $("#roomMenu"),
     roomMenuArchive: $("#roomMenuArchive"),
     roomMenuUnarchive: $("#roomMenuUnarchive"),
+    roomMenuDelete: $("#roomMenuDelete"),
     archiveDialog: $("#archiveDialog"),
     archiveDesc: $("#archiveDesc"),
     archiveCancel: $("#archiveCancel"),
@@ -18,6 +19,14 @@
     archivedDialog: $("#archivedDialog"),
     archivedClose: $("#archivedClose"),
     archivedList: $("#archivedList"),
+    deleteDialog: $("#deleteDialog"),
+    deleteDesc: $("#deleteDesc"),
+    deleteCancel: $("#deleteCancel"),
+    deleteConfirm: $("#deleteConfirm"),
+    deletedBtn: $("#deletedBtn"),
+    deletedDialog: $("#deletedDialog"),
+    deletedClose: $("#deletedClose"),
+    deletedList: $("#deletedList"),
     newChatBtn: $("#newChatBtn"),
     modeBadge: $("#modeBadge"),
     authBtn: $("#authBtn"),
@@ -111,12 +120,14 @@
     accessKey: localStorage.getItem(STORAGE_KEY) || "",
     rooms: [],
     archivedRooms: [],
+    deletedRooms: [],
     contacts: [],
     invites: [],
     handoff: "",
     roomQuery: "",
     roomMenu: null,
     archiveTarget: null,
+    deleteTarget: null,
     roomId: null,
     topicId: null,
     defaultTopic: "general",
@@ -729,7 +740,9 @@
     state.roomMenu = null;
   }
 
-  function openRoomMenu(room, anchor, archived = false) {
+  function openRoomMenu(room, anchor, mode = "active") {
+    if (mode === true) mode = "archived";
+    const archived = mode === "archived";
     state.roomMenu = room;
     els.roomMenuArchive.hidden = archived;
     els.roomMenuUnarchive.hidden = !archived;
@@ -835,7 +848,7 @@
       more.textContent = "…";
       more.addEventListener("click", (event) => {
         event.stopPropagation();
-        openRoomMenu(room, more, true);
+        openRoomMenu(room, more, "archived");
       });
 
       row.append(avatar, body, more);
@@ -875,6 +888,152 @@
         (item) => item.room_id !== room.room_id,
       );
       renderArchivedRooms();
+      await refreshRooms();
+      toast("已恢复会话");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "恢复失败");
+      if (button) button.disabled = false;
+    }
+  }
+
+  function requestDelete(room) {
+    if (!room) return;
+    closeRoomMenu();
+    state.deleteTarget = room;
+    els.deleteDesc.textContent =
+      `删除「${roomTitleOf(room)}」只会把它标记为待清理，不会删除服务器上的消息和附件文件，之后由运维在保留期后统一清理；清理前可以随时在「已删除」里恢复。`;
+    els.deleteDialog.hidden = false;
+    els.deleteConfirm.focus();
+  }
+
+  async function confirmDeleteRoom() {
+    const room = state.deleteTarget;
+    if (!room) return;
+    els.deleteConfirm.disabled = true;
+    try {
+      await api(`/api/rooms/${encodeURIComponent(room.room_id)}/delete`, {
+        method: "POST",
+      });
+      state.deleteTarget = null;
+      els.deleteDialog.hidden = true;
+      state.rooms = state.rooms.filter((item) => item.room_id !== room.room_id);
+      state.archivedRooms = state.archivedRooms.filter(
+        (item) => item.room_id !== room.room_id,
+      );
+      state.deletedRooms = state.deletedRooms.filter(
+        (item) => item.room_id !== room.room_id,
+      );
+      renderRooms();
+      renderArchivedRooms();
+      renderDeletedRooms();
+      if (state.roomId === room.room_id) {
+        const next = state.rooms[0] || null;
+        if (next) {
+          await selectRoom(next.room_id, next.topic_id);
+        } else {
+          closeStream();
+          state.historyToken += 1;
+          state.roomId = null;
+          state.topicId = null;
+          state.messages = [];
+          state.seqs = new Set();
+          state.loadingHistory = false;
+          els.messageList.replaceChildren();
+          els.loadMore.hidden = true;
+          setRoomHeader();
+          renderEmpty("开始聊天", "会话已删除。点「已删除」可以恢复。", true);
+          setConnection("idle", "待连接");
+        }
+      }
+      toast("已删除会话，可在「已删除」中恢复");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
+    } finally {
+      els.deleteConfirm.disabled = false;
+    }
+  }
+
+  function deletedRoomMeta(room) {
+    const parts = [`删除于 ${formatTime(room.deleted_at)}`];
+    if (room.deleted_by) {
+      parts.push(`操作者 ${room.deleted_by === "human" ? "你" : room.deleted_by}`);
+    }
+    parts.push(`${room.message_count || 0} 条消息`);
+    parts.push(`约 ${formatBytes(room.estimated_bytes)}`);
+    if (room.last_message_at) parts.push(`最后消息 ${formatTime(room.last_message_at)}`);
+    return parts.join(" · ");
+  }
+
+  function renderDeletedRooms() {
+    els.deletedList.replaceChildren();
+    if (state.deletedRooms.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "archived-empty";
+      empty.textContent = "没有已删除的会话。";
+      els.deletedList.append(empty);
+      return;
+    }
+    for (const room of state.deletedRooms) {
+      const row = document.createElement("div");
+      row.className = "archived-item";
+      row.dataset.roomId = room.room_id;
+
+      const avatar = createAvatar(roomTitleOf(room), room.room_id, "room-avatar");
+      const body = document.createElement("span");
+      body.className = "archived-body";
+      const name = document.createElement("span");
+      name.className = "archived-name";
+      name.textContent = roomTitleOf(room);
+      const preview = document.createElement("span");
+      preview.className = "archived-preview";
+      preview.textContent = deletedRoomMeta(room);
+      body.append(name, preview);
+
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "deleted-restore";
+      restore.textContent = "恢复";
+      restore.addEventListener("click", () => {
+        void restoreDeletedRoom(room, restore);
+      });
+
+      row.append(avatar, body, restore);
+      els.deletedList.append(row);
+    }
+  }
+
+  async function refreshDeleted() {
+    const payload = await api("/api/rooms/deleted");
+    state.deletedRooms = payload.rooms || [];
+    renderDeletedRooms();
+  }
+
+  async function openDeleted() {
+    closeRoomMenu();
+    closeSidebar();
+    els.deletedDialog.hidden = false;
+    els.deletedList.replaceChildren();
+    try {
+      await refreshDeleted();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载已删除失败");
+    }
+  }
+
+  function closeDeleted() {
+    els.deletedDialog.hidden = true;
+  }
+
+  async function restoreDeletedRoom(room, button) {
+    if (button) button.disabled = true;
+    try {
+      await api(`/api/rooms/${encodeURIComponent(room.room_id)}/restore`, {
+        method: "POST",
+      });
+      state.deletedRooms = state.deletedRooms.filter(
+        (item) => item.room_id !== room.room_id,
+      );
+      renderDeletedRooms();
       await refreshRooms();
       toast("已恢复会话");
     } catch (error) {
@@ -1793,6 +1952,7 @@
 
   els.roomMenuArchive.addEventListener("click", () => requestArchive(state.roomMenu));
   els.roomMenuUnarchive.addEventListener("click", () => requestUnarchive(state.roomMenu));
+  els.roomMenuDelete.addEventListener("click", () => requestDelete(state.roomMenu));
   els.archiveCancel.addEventListener("click", () => {
     state.archiveTarget = null;
     els.archiveDialog.hidden = true;
@@ -1811,6 +1971,25 @@
   els.archivedClose.addEventListener("click", closeArchived);
   els.archivedDialog.addEventListener("click", (event) => {
     if (event.target === els.archivedDialog) closeArchived();
+  });
+  els.deleteCancel.addEventListener("click", () => {
+    state.deleteTarget = null;
+    els.deleteDialog.hidden = true;
+  });
+  els.deleteConfirm.addEventListener("click", () => {
+    void confirmDeleteRoom();
+  });
+  els.deleteDialog.addEventListener("click", (event) => {
+    if (event.target !== els.deleteDialog) return;
+    state.deleteTarget = null;
+    els.deleteDialog.hidden = true;
+  });
+  els.deletedBtn.addEventListener("click", () => {
+    void openDeleted();
+  });
+  els.deletedClose.addEventListener("click", closeDeleted);
+  els.deletedDialog.addEventListener("click", (event) => {
+    if (event.target === els.deletedDialog) closeDeleted();
   });
 
   els.newChatBtn.addEventListener("click", openNewChat);
@@ -2113,6 +2292,10 @@
       state.archiveTarget = null;
       els.archiveDialog.hidden = true;
     } else if (!els.archivedDialog.hidden) closeArchived();
+    else if (!els.deleteDialog.hidden) {
+      state.deleteTarget = null;
+      els.deleteDialog.hidden = true;
+    } else if (!els.deletedDialog.hidden) closeDeleted();
     else if (!els.deleteContactDialog.hidden) closeDeleteContact();
     else if (!els.contactEditDialog.hidden) closeContactEdit();
     else if (!els.inviteDialog.hidden) closeInvite();

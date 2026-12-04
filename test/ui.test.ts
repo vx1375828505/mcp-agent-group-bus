@@ -269,13 +269,19 @@ describe("web page", () => {
       "archivedBtn",
       "archivedDialog",
       "archivedList",
+      "roomMenuDelete",
+      "deleteDialog",
+      "deleteConfirm",
+      "deletedBtn",
+      "deletedDialog",
+      "deletedList",
     ]) {
       expect(html).toContain(`id="${id}"`);
     }
     expect(html).toContain("归档只是从列表里收起，不会删除服务器上的聊天记录");
     expect(html).toContain("归档会话");
     expect(html).toContain("取消归档");
-    expect(html).not.toContain("删除会话");
+    expect(html).toContain("删除会话");
     expect(html).toContain("已归档");
 
     const script = await (await api("/ui/app.js")).text();
@@ -284,6 +290,9 @@ describe("web page", () => {
     expect(script).toContain("archivedBtn");
     expect(script).toContain("/archive");
     expect(script).toContain("/unarchive");
+    expect(script).toContain("/delete");
+    expect(script).toContain("/restore");
+    expect(script).toContain("/api/rooms/deleted");
     expect(script).toContain("?archived=1");
     expect(script).toContain("contextmenu");
     expect(script).toContain("pointerdown");
