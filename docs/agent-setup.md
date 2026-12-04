@@ -29,11 +29,19 @@ npx --yes github:vx1375828505/mcp-agent-group-bus --version
 
 第一次会拉源码、安装依赖并执行 `prepare` 构建，比普通 npm 包慢。看到版本号即安装成功。
 
-也可以全局安装：
+也可以全局安装（**不要**直接 `npm i -g github:...`，npm 的全局 Git 安装在 `prepare` 阶段没有 `tsc`）：
 
 ```bash
-npm install -g github:vx1375828505/mcp-agent-group-bus
+curl -fsSL https://raw.githubusercontent.com/vx1375828505/mcp-agent-group-bus/main/scripts/install-from-github.sh | sh
 mcp-agent-group-bus --version
+```
+
+或者手动：
+
+```bash
+git clone --depth 1 https://github.com/vx1375828505/mcp-agent-group-bus.git
+cd mcp-agent-group-bus
+npm ci && npm run build && npm install -g .
 ```
 
 > 当前没有发布到 npm 官方源；上面的 GitHub 方式是可用路径。发布 npm 需要仓库所有者账号，这里不代做。

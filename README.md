@@ -321,13 +321,15 @@ M2 测试覆盖：页面与静态资源、SSE 新消息、断线重连按游标�
 仓库带 `prepare` 脚本，从 GitHub 安装时会自动执行 `npm run build`。要求 Node.js 20+、git、能访问 GitHub 和 npm。
 
 ```bash
-# 一次性运行，验证安装
+# 一次运行，验证安装（已实测）
 npx --yes github:vx1375828505/mcp-agent-group-bus --version
 
-# 或全局安装
-npm install -g github:vx1375828505/mcp-agent-group-bus
+# 全局安装：用仓库脚本（已实测）
+curl -fsSL https://raw.githubusercontent.com/vx1375828505/mcp-agent-group-bus/main/scripts/install-from-github.sh | sh
 mcp-agent-group-bus --version
 ```
+
+**为什么不能直接 `npm i -g github:...`**：npm 在全局安装 Git 依赖时，`prepare` 阶段拿不到 `devDependencies`，会报 `tsc: not found`。`npx github:...` 会装 devDependencies，所以可用；全局安装用上面的脚本先 clone、`npm ci`、build，再 `npm install -g .`。
 
 第一次会比普通 npm 包慢，因为要拉源码、装依赖、构建。安装后可以直接用 `mcp-agent-group-bus --transport http` 启动，或用 `mcp-agent-group-bus --help` 查看参数。
 
