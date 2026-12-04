@@ -1,0 +1,5 @@
+# Hermes 自升级脚本的 sudoers 片段。
+# 安装到 /etc/sudoers.d/hermes-selfupdate（root:root 0440），或追加到
+# /etc/sudoers.d/hermes-bus。末尾的 "" 表示只允许不带任何参数执行；
+# 去掉它会导致 sudo 放行任意参数。
+hermes-bus ALL=(root) NOPASSWD: /usr/local/sbin/hermes-selfupdate ""
