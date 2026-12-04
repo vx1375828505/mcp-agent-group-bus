@@ -1,0 +1,153 @@
+import { readFileSync } from "node:fs";
+import { BusError } from "./errors.js";
+import type { AgentConfig, BusConfig, TransportKind } from "./types.js";
+
+const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+function required(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) {
+    throw new BusError("INVALID_ARGUMENT", `missing required environment variable ${name}`);
+  }
+  return value;
+}
+
+function optional(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value ? value : undefined;
+}
+
+function parsePort(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new BusError("INVALID_ARGUMENT", "BUS_PORT/PORT must be an integer between 1 and 65535");
+  }
+  return value;
+}
+
+export function validateSlug(value: string, field: string): string {
+  if (!SLUG.test(value)) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `${field} must match ${SLUG.source}`,
+    );
+  }
+  return value;
+}
+
+function parseAgents(raw: string): AgentConfig[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new BusError("INVALID_ARGUMENT", "BUS_AGENTS must be valid JSON");
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new BusError("INVALID_ARGUMENT", "BUS_AGENTS must be a non-empty JSON array");
+  }
+  if (parsed.length > 100) {
+    throw new BusError("INVALID_ARGUMENT", "BUS_AGENTS supports at most 100 agents in M1");
+  }
+
+  const seenIds = new Set<string>();
+  const seenTokens = new Set<string>();
+  return parsed.map((entry, index) => {
+    if (!entry || typeof entry !== "object") {
+      throw new BusError("INVALID_ARGUMENT", `BUS_AGENTS[${index}] must be an object`);
+    }
+    const item = entry as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const token = typeof item.token === "string" ? item.token.trim() : "";
+
+    validateSlug(id, `BUS_AGENTS[${index}].id`);
+    if (!name || name.length > 64) {
+      throw new BusError("INVALID_ARGUMENT", `BUS_AGENTS[${index}].name must be 1-64 characters`);
+    }
+    if (token.length < 16) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `BUS_AGENTS[${index}].token must be at least 16 characters`,
+      );
+    }
+    if (seenIds.has(id)) {
+      throw new BusError("INVALID_ARGUMENT", `duplicate agent id: ${id}`);
+    }
+    if (seenTokens.has(token)) {
+      throw new BusError("INVALID_ARGUMENT", `duplicate agent token for id: ${id}`);
+    }
+    seenIds.add(id);
+    seenTokens.add(token);
+    return { id, name, token };
+  });
+}
+
+function loadAgents(): AgentConfig[] {
+  const file = optional("BUS_AGENTS_FILE");
+  if (file) {
+    let raw: string;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      throw new BusError("INVALID_ARGUMENT", `cannot read BUS_AGENTS_FILE: ${file}`);
+    }
+    return parseAgents(raw);
+  }
+  return parseAgents(required("BUS_AGENTS"));
+}
+
+export function loadConfig(transportOverride?: TransportKind): BusConfig {
+  const transport = transportOverride ?? (process.env.BUS_TRANSPORT as TransportKind) ?? "stdio";
+  if (transport !== "stdio" && transport !== "http") {
+    throw new BusError("INVALID_ARGUMENT", "transport must be stdio or http");
+  }
+
+  const agents = loadAgents();
+  const accessKey = optional("BUS_ACCESS_KEY");
+  if (transport === "http" && (!accessKey || accessKey.length < 16)) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      "BUS_ACCESS_KEY is required for HTTP transport and must be at least 16 characters",
+    );
+  }
+
+  const tlsCertPath = optional("BUS_TLS_CERT");
+  const tlsKeyPath = optional("BUS_TLS_KEY");
+  if (Boolean(tlsCertPath) !== Boolean(tlsKeyPath)) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      "BUS_TLS_CERT and BUS_TLS_KEY must be provided together",
+    );
+  }
+
+  return {
+    transport,
+    host: optional("BUS_HOST") ?? "127.0.0.1",
+    port: parsePort(optional("BUS_PORT") ?? optional("PORT"), 8787),
+    dbPath: optional("BUS_DB_PATH") ?? "./data/bus.db",
+    accessKey,
+    agents,
+    defaultTopic: optional("BUS_DEFAULT_TOPIC") ?? "general",
+    tlsCertPath,
+    tlsKeyPath,
+    maxBodyBytes: 1024 * 1024,
+  };
+}
+
+export function findAgentByToken(agents: AgentConfig[], token: string | undefined): AgentConfig | undefined {
+  if (!token) return undefined;
+  return agents.find((agent) => agent.token === token);
+}
+
+export function requireStdioAgent(config: BusConfig): AgentConfig {
+  const token = process.env.BUS_AGENT_TOKEN?.trim();
+  if (!token) {
+    throw new BusError("UNAUTHORIZED", "BUS_AGENT_TOKEN is required for stdio transport", 401);
+  }
+  const agent = findAgentByToken(config.agents, token);
+  if (!agent) {
+    throw new BusError("UNAUTHORIZED", "unknown BUS_AGENT_TOKEN", 401);
+  }
+  return agent;
+}

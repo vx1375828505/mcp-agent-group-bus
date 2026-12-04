@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+certs/
+coverage/
+.env
+.env.*
+!.env.example
+agents.json
+*.pem
+*.key
+*.db
+*.db-shm
+*.db-wal
+*.log
+.DS_Store

@@ -1,0 +1,31 @@
+services:
+  bus:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mcp-agent-group-bus:0.1.0
+    container_name: mcp-bus
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # 容器内固定监听 8787；宿主机端口由 BUS_PUBLISH_PORT 控制
+      BUS_HOST: 0.0.0.0
+      BUS_PORT: "8787"
+      BUS_DB_PATH: /app/data/bus.db
+    ports:
+      - "${BUS_PUBLISH_PORT:-8787}:8787"
+    volumes:
+      - ./data:/app/data
+      - ./certs:/app/certs:ro
+    # 2C2G 单机：给容器设硬上限，避免 Node 峰值把系统拖进 OOM
+    mem_limit: 256m
+    memswap_limit: 512m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
