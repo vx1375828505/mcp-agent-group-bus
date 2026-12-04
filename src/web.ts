@@ -129,8 +129,8 @@ function buildAiHandoff(
   const token = invite.token;
   const name = invite.name || "your-agent";
   const roomLine = roomId
-    ? `【房间】${roomId}（人类先把你拉进这个房间）`
-    : "【房间】未指定（人类拉你进房间后脚本自动发现）";
+    ? `【房间】${roomId}（注册后自动建好的 human↔你的单聊，已在其中）`
+    : "【房间】未指定（脚本会通过 /api/me/rooms 自动发现你的房间）";
   const accessLine = accessKey
     ? `access-key：${accessKey}`
     : "access-key：无（no-auth 模式，不用带）";
@@ -454,10 +454,14 @@ async function handleApi(
     });
     // 立即进通讯录，人类才能在网页里把新成员拉进房间。
     service.touchAgent(result.agent);
+    // 注册成功即建立 human↔该成员的单聊，网页刷新会话列表就能看到并直接开聊；
+    // 只建这一个单聊，不自动加入任何群，保持房间隔离。
+    const directRoom = service.ensureDirectRoom(result.agent);
     writeJson(res, 201, {
       agent_id: result.agent.id,
       name: result.agent.name,
       token: result.agent.token,
+      room_id: directRoom.room_id,
       mcp_url: `${origin}/mcp`,
       ...(config.authMode === "password" && config.accessKey
         ? { access_key: config.accessKey }
@@ -509,6 +513,23 @@ async function handleApi(
     service.touchAgent(identity);
   }
 
+  // 只给持有 Bearer token 的成员：返回它自己可见、未删除的会话。
+  // 桥启动时据此发现“我被拉进了哪些房间”，不需要人工抄 room_id。
+  if (pathname === "/api/me/rooms") {
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    if (!req.headers.authorization) {
+      throw new BusError("UNAUTHORIZED", "unauthorized", 401);
+    }
+    const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
+    const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
+    writeJson(res, 200, { rooms: service.listRooms(identity, { archived }) });
+    return true;
+  }
+
   if (pathname === "/api/invites") {
     requireHuman(identity);
     if (req.method === "GET") {
@@ -531,12 +552,15 @@ async function handleApi(
       const roomId = asOptionalString(body.room_id, "room_id");
       if (roomId) validateSlug(roomId, "room_id");
       const accessKey = config.authMode === "password" ? config.accessKey : undefined;
+      // 没有显式指定房间时，默认填注册后自动建立的单聊：它的 agent id 已在
+      // 生成邀请码时预留，所以 room_id 在 enroll 前后保持一致，命令可直接跑。
+      const handoffRoomId = roomId ?? invite.room_id;
       writeJson(res, 201, {
         invite: {
           ...invitePayload(origin, invite),
           mcp_url: `${origin}/mcp`,
           ...(accessKey ? { access_key: accessKey } : {}),
-          ai_handoff: buildAiHandoff(origin, invite, accessKey, roomId),
+          ai_handoff: buildAiHandoff(origin, invite, accessKey, handoffRoomId),
         },
       });
       return true;

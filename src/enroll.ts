@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { renameSync, statSync, writeFileSync } from "node:fs";
 import { BusError } from "./errors.js";
+import { directRoomId } from "./service.js";
 import { HUMAN_ID } from "./types.js";
 import type { AgentConfig, BusConfig } from "./types.js";
 
@@ -24,6 +25,9 @@ export type PublicInvite = {
   // 生成邀请码时就固定好的成员 token：网页可以把它直接写进接入说明，
   // 接收方用邀请码 enroll 后拿到的也是同一个 token（重启/重建后仍然有效）。
   token: string;
+  // 注册后自动建立的 human↔该成员单聊。agent id 在生成邀请码时就已预留，
+  // 因此这里的 room_id 与 enroll 返回、网页接入说明里的完全一致。
+  room_id: string;
   created_at: string;
   expires_at: string;
   status: InviteStatus;
@@ -36,6 +40,7 @@ type InviteRecord = {
   code: string;
   name: string;
   token: string;
+  agentId: string;
   createdAt: number;
   expiresAt: number;
   usedAt: number | null;
@@ -148,11 +153,16 @@ export class EnrollmentService {
       Math.max(options.ttlMs ?? DEFAULT_INVITE_HOURS * 60 * 60 * 1000, MIN_INVITE_MS),
       MAX_INVITE_MS,
     );
+    const name = typeof options.name === "string"
+      ? options.name.trim().slice(0, MAX_NAME_LENGTH)
+      : "";
     const record: InviteRecord = {
       id: `inv_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
       code: randomInviteCode(),
-      name: typeof options.name === "string" ? options.name.trim().slice(0, MAX_NAME_LENGTH) : "",
+      name,
       token: randomBytes(24).toString("hex"),
+      // 预留 agent id，让网页在 enroll 之前就能把房间 ID 写进接入说明。
+      agentId: this.allocateId(name),
       createdAt,
       expiresAt: createdAt + ttl,
       usedAt: null,
@@ -205,8 +215,15 @@ export class EnrollmentService {
 
     const name = this.allocateName(normalizeName(input.name));
 
+    // 优先使用生成邀请码时预留的 id：网页接入说明里的房间由此推导，不能到注册时再变。
+    // 只有当预留 id 已被外部写入的 agent 占用时才重新分配。
+    const reservedId = record.agentId;
     const agent: AgentConfig = {
-      id: this.allocateId(name),
+      id:
+        reservedId && reservedId !== HUMAN_ID &&
+        !this.config.agents.some((item) => item.id === reservedId)
+          ? reservedId
+          : this.allocateId(name),
       name,
       token: record.token,
     };
@@ -290,17 +307,31 @@ export class EnrollmentService {
     // 纯数字或空的 slug（例如「豆包2号」只剩 "2"）不适合作为 id，退回随机 id。
     const usableBase = base && /[a-z]/.test(base) ? base : "";
     let candidate = usableBase || `agent-${randomBytes(3).toString("hex")}`;
-    if (!SLUG.test(candidate) || candidate === HUMAN_ID) {
+    if (!SLUG.test(candidate) || this.agentIdTaken(candidate)) {
       candidate = `agent-${randomBytes(3).toString("hex")}`;
     }
-    while (
-      candidate === HUMAN_ID ||
-      this.config.agents.some((agent) => agent.id === candidate)
-    ) {
+    while (this.agentIdTaken(candidate)) {
       const prefix = (usableBase || "agent").slice(0, 28);
       candidate = `${prefix}-${randomBytes(3).toString("hex")}`;
     }
     return candidate;
+  }
+
+  // 已接入的 agent 与尚未使用的邀请码预留 id 都不能重复，避免两个待用邀请码
+  // 指向同一个单聊房间。
+  private agentIdTaken(id: string): boolean {
+    if (id === HUMAN_ID) return true;
+    if (this.config.agents.some((agent) => agent.id === id)) return true;
+    for (const record of this.invites.values()) {
+      if (
+        record.usedAt === null &&
+        record.revokedAt === null &&
+        record.agentId === id
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private checkRateLimit(key: string): void {
@@ -372,6 +403,7 @@ export class EnrollmentService {
       invite_code: record.code,
       name: record.name,
       token: record.token,
+      room_id: directRoomId(record.agentId),
       created_at: new Date(record.createdAt).toISOString(),
       expires_at: new Date(record.expiresAt).toISOString(),
       status,

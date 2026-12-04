@@ -440,15 +440,19 @@ export class MessageStore {
       this.db.prepare("DELETE FROM push_deliveries WHERE agent_id = ?").run(id);
       this.db.prepare("DELETE FROM contacts WHERE id = ?").run(id);
       const deleteArchive = this.db.prepare("DELETE FROM room_archives WHERE room_id = ?");
+      // human 是每个会话隐含的参与者，可能显式写在 room_members 里（自动单聊）；
+      // 判断“空房间”时只数真实 agent，否则删掉成员后会留下只有 human 的僵尸单聊。
       const deleteEmptyRoom = this.db.prepare(
         `DELETE FROM rooms
           WHERE room_id = ?
-            AND NOT EXISTS (SELECT 1 FROM room_members WHERE room_id = ?)
+            AND NOT EXISTS (
+              SELECT 1 FROM room_members WHERE room_id = ? AND member_id <> ?
+            )
             AND NOT EXISTS (SELECT 1 FROM messages WHERE room_id = ?)`,
       );
       for (const row of rows) {
         deleteArchive.run(row.room_id);
-        deleteEmptyRoom.run(row.room_id, row.room_id, row.room_id);
+        deleteEmptyRoom.run(row.room_id, row.room_id, HUMAN_ID, row.room_id);
       }
       return rows.map((row) => row.room_id);
     });

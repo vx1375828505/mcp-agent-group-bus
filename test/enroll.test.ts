@@ -140,6 +140,7 @@ async function createInvite(
       mcp_url: string;
       ai_handoff: string;
       token: string;
+      room_id: string;
       access_key?: string;
     };
   };
@@ -153,6 +154,22 @@ async function enroll(inviteCode: string, name: string) {
 function readAgentsFile(): Array<Record<string, unknown>> {
   return JSON.parse(readFileSync(agentsFile, "utf8")) as Array<Record<string, unknown>>;
 }
+
+function roomMemberIds(roomId: string): string[] {
+  const rows = store!.raw
+    .prepare("SELECT member_id FROM room_members WHERE room_id = ? ORDER BY position")
+    .all(roomId) as Array<{ member_id: string }>;
+  return rows.map((row) => row.member_id);
+}
+
+type EnrolledAgent = {
+  agent_id: string;
+  name: string;
+  token: string;
+  room_id: string;
+  mcp_url: string;
+  access_key?: string;
+};
 
 // 必须异步执行：vitest 的 HTTP 服务就在本进程里，spawnSync 会阻塞事件循环导致请求无法返回。
 function runJoin(
@@ -262,6 +279,78 @@ describe("invite lifecycle over HTTP", () => {
     };
     // 网页提前写进说明的 token 必须与 enroll 返回的一致，沙箱重建后仍然可用。
     expect(enrolled.token).toBe(invite.token);
+  });
+
+  it("creates exactly one human↔agent direct chat and returns its room_id", async () => {
+    const invite = await createInvite("Direct Agent");
+    const response = await enroll(invite.invite_code, "Direct Agent");
+    expect(response.status).toBe(201);
+    const agent = (await response.json()) as EnrolledAgent;
+
+    expect(agent.room_id).toMatch(/^dm_[0-9a-f]{16}$/);
+    const rooms = (await (await fetch(`${baseUrl}/api/rooms`)).json()) as {
+      rooms: Array<{ room_id: string; name: string; kind: string }>;
+    };
+    expect(rooms.rooms).toHaveLength(1);
+    expect(rooms.rooms[0]).toMatchObject({
+      room_id: agent.room_id,
+      name: "Direct Agent",
+      kind: "single",
+    });
+
+    // 双方都写入 room_members：人类与 agent。
+    expect(new Set(roomMemberIds(agent.room_id))).toEqual(new Set(["human", agent.agent_id]));
+    expect(store!.isRoomMember(agent.room_id, "human")).toBe(true);
+    expect(store!.isRoomMember(agent.room_id, agent.agent_id)).toBe(true);
+    // 房间类型仍是现有单聊的 single（room_id 前缀 dm_），不能变成群聊。
+    expect(store!.getRoom(agent.room_id)?.kind).toBe("single");
+  });
+
+  it("does not add a new member to any existing group", async () => {
+    const group = await postJson("/api/rooms", { name: "", member_ids: [] });
+    expect(group.status).toBe(201);
+    const groupId = ((await group.json()) as { room: { room_id: string } }).room.room_id;
+
+    const invite = await createInvite("Isolated Agent");
+    const agent = (await (await enroll(invite.invite_code, "Isolated Agent")).json()) as EnrolledAgent;
+
+    expect(store!.isRoomMember(groupId, agent.agent_id)).toBe(false);
+    expect(roomMemberIds(groupId)).toEqual([]);
+    // 只有自动单聊，没有额外的群。
+    const groups = store!.raw
+      .prepare("SELECT COUNT(*) AS count FROM rooms WHERE kind = 'group'")
+      .get() as { count: number };
+    expect(groups.count).toBe(1); // 人类手建的那个空群
+    expect(agent.room_id).not.toBe(groupId);
+  });
+
+  it("returns only the caller's rooms from /api/me/rooms", async () => {
+    const first = await createInvite("Me One");
+    const mine = (await (await enroll(first.invite_code, "Me One")).json()) as EnrolledAgent;
+    const second = await createInvite("Me Two");
+    const other = (await (await enroll(second.invite_code, "Me Two")).json()) as EnrolledAgent;
+
+    const unauthorized = await fetch(`${baseUrl}/api/me/rooms`);
+    expect(unauthorized.status).toBe(401);
+
+    const listed = await fetch(`${baseUrl}/api/me/rooms`, {
+      headers: { authorization: `Bearer ${mine.token}` },
+    });
+    expect(listed.status).toBe(200);
+    const rooms = (await listed.json()) as { rooms: Array<{ room_id: string }> };
+    expect(rooms.rooms.map((room) => room.room_id)).toEqual([mine.room_id]);
+    expect(rooms.rooms.some((room) => room.room_id === other.room_id)).toBe(false);
+  });
+
+  it("defaults the handoff room to the direct chat that enroll returns", async () => {
+    const invite = await createInvite("Handoff Agent");
+    expect(invite.ai_handoff).toContain(`【房间】${invite.room_id}`);
+    const agent = (await (await enroll(invite.invite_code, "Handoff Agent")).json()) as EnrolledAgent;
+    // 生成邀请码时预留的 agent id 与房间 id 必须和 enroll 完全一致。
+    expect(agent.room_id).toBe(invite.room_id);
+    expect(invite.ai_handoff).toContain(`【房间】${agent.room_id}`);
+    expect(invite.ai_handoff.match(new RegExp(`--rooms ${agent.room_id}`, "g"))).toHaveLength(2);
+    expect(invite.ai_handoff).not.toContain(`--room ${agent.room_id}`);
   });
 
   it("enrolls once, persists the agent, and its token is immediately usable", async () => {

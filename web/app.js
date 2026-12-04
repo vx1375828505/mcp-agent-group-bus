@@ -1941,13 +1941,11 @@
     }
     els.enrollCreate.disabled = true;
     try {
-      const room = currentRoom();
       const payload = await api("/api/invites", {
         method: "POST",
         body: {
           name,
           expires_in_hours: Number(els.enrollTtl.value),
-          ...(room ? { room_id: room.room_id } : {}),
         },
       });
       const invite = payload && payload.invite;
@@ -2246,6 +2244,8 @@
     if (document.hidden || !state.ready) return;
     if (!els.authDialog.hidden) return;
     if (state.authMode === "password" && !state.accessKey) return;
+    // 新成员注册后会自动生成单聊，会话列表需要轮询才能自动出现，不必手动刷新页面。
+    void refreshRooms();
     void refreshContacts();
   }, 20000);
 

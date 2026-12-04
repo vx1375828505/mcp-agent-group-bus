@@ -32,7 +32,7 @@ curl -fsSL http://HOST:8787/sandbox-bridge/bus_bridge.py \\
 --bus-url     总线根地址，例如 http://127.0.0.1:8787（也可用 BUS_URL）
 --token       你的成员 token（也可用 BUS_TOKEN）
 --access-key  服务级口令，口令模式必填（也可用 BUS_ACCESS_KEY）
---rooms       逗号/空格分隔的房间 ID；省略时自动发现你有权访问的房间
+--rooms       逗号/空格分隔的房间 ID；省略时用 /api/me/rooms 自动发现你有权访问的房间
 --inbox       追加写入的 Markdown 文件，默认 ./bus_inbox.md
 --state       游标与状态文件，默认与 inbox 同目录的 bus_bridge_state.json
 --interval    常驻模式拉取间隔（秒），默认 5
@@ -46,6 +46,8 @@ curl -fsSL http://HOST:8787/sandbox-bridge/bus_bridge.py \\
 - 新消息按服务端 seq 去重；状态文件记录每个房间的 last_seq 与 last_message_id。
 - 某个房间第一次运行时回填最近 50 条，之后只拉游标之后的新消息。
 - 自己的消息不写入 inbox，避免回声。
+- 未传 --rooms 时常驻模式先查 /api/me/rooms；一个房间都没有时每 30 秒重查，
+  出现后自动开始监听，不退出。
 - 常驻模式遇到网络或鉴权错误只打印人话提示并退避重试，不退出。
 """
 
@@ -70,6 +72,10 @@ MENTION_CONTINUATION = re.compile(r"^[A-Za-z0-9_]$")
 
 class BridgeError(Exception):
     """带人话消息的失败；CLI 打印后退出，常驻模式打印后重试。"""
+
+
+class NoRoomsError(BridgeError):
+    """还没有任何可访问房间；常驻模式会每 30 秒重查，而不是退出。"""
 
 
 def say(message):
@@ -242,7 +248,8 @@ class Bridge(object):
         return result
 
     def available_rooms(self):
-        data = self.api_get("/api/rooms")
+        # /api/me/rooms 只返回这个 token 自己可见的房间，避免桥看到别人的会话。
+        data = self.api_get("/api/me/rooms")
         rooms = []
         seen = set()
         for row in data.get("rooms") or []:
@@ -286,8 +293,8 @@ class Bridge(object):
             return rooms, catalog
         rooms = list(catalog.values())
         if not rooms:
-            raise BridgeError(
-                "没有可访问的房间。先让人类在网页把你拉进房间，或用 --rooms 指定房间 ID。"
+            raise NoRoomsError(
+                "还没有可访问的房间。等人类在网页把你拉进房间，或用 --rooms 指定房间 ID。"
             )
         return rooms, catalog
 
@@ -543,6 +550,14 @@ def run_loop(args, bridge):
         try:
             rooms, catalog = bridge.resolve_rooms(wanted)
             break
+        except NoRoomsError as exc:
+            # 新成员刚注册时可能还没被拉进任何房间：每 30 秒重查一次，出现后自动开始。
+            say("%s 30 秒后重查（不会退出）。" % exc)
+            try:
+                time.sleep(30)
+            except KeyboardInterrupt:
+                say("已停止。")
+                return 0
         except BridgeError as exc:
             say("连接失败：%s，%d 秒后重试（不会退出）。" % (exc, max(5, int(bridge.interval))))
             try:

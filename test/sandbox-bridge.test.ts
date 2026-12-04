@@ -80,6 +80,33 @@ function runBridge(args: string[]): Promise<{
   });
 }
 
+function runBridgeBriefly(
+  args: string[],
+  ms: number,
+): Promise<{ status: number | null; killed: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("python3", [BRIDGE, ...args], { cwd: dir });
+    let stdout = "";
+    let stderr = "";
+    let killed = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", reject);
+    const timer = setTimeout(() => {
+      killed = true;
+      child.kill("SIGKILL");
+    }, ms);
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, killed, stdout, stderr });
+    });
+  });
+}
+
 async function enrollAgent(name = "Bridge Agent") {
   const inviteResponse = await postJson("/api/invites", { name });
   expect(inviteResponse.status).toBe(201);
@@ -91,7 +118,11 @@ async function enrollAgent(name = "Bridge Agent") {
     name,
   });
   expect(enrollResponse.status).toBe(201);
-  const agent = (await enrollResponse.json()) as { agent_id: string; token: string };
+  const agent = (await enrollResponse.json()) as {
+    agent_id: string;
+    token: string;
+    room_id: string;
+  };
   expect(agent.token).toBe(invite.invite.token);
   return agent;
 }
@@ -189,6 +220,46 @@ describe("sandbox bridge", () => {
     ]);
     expect(second.status).toBe(0);
     expect(readFileSync(inbox, "utf8")).toBe(before);
+  });
+
+  it("listens to the auto-created direct chat discovered from /api/me/rooms", async () => {
+    const agent = await enrollAgent();
+    await sendHuman(agent.room_id, "自动单聊里的第一条消息");
+
+    const inbox = join(dir, "direct.md");
+    const result = await runBridge([
+      "--bus-url", baseUrl,
+      "--token", agent.token,
+      "--inbox", inbox,
+      "--state", join(dir, "direct-state.json"),
+      "--once",
+    ]);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("已连上，正在监听 1 个房间");
+    const text = readFileSync(inbox, "utf8");
+    expect(text).toContain(agent.room_id);
+    expect(text).toContain("自动单聊里的第一条消息");
+  });
+
+  it("keeps retrying every 30 seconds instead of exiting when no rooms exist", async () => {
+    const agent = await enrollAgent();
+    // 软删除自动单聊后，这个 token 暂时没有任何可见房间。
+    const deleted = await postJson(`/api/rooms/${agent.room_id}/delete`, {});
+    expect(deleted.status).toBe(200);
+
+    const result = await runBridgeBriefly(
+      [
+        "--bus-url", baseUrl,
+        "--token", agent.token,
+        "--inbox", join(dir, "wait.md"),
+        "--state", join(dir, "wait-state.json"),
+      ],
+      1500,
+    );
+    expect(result.killed).toBe(true);
+    expect(result.status).toBeNull();
+    expect(result.stderr).toContain("30 秒后重查");
+    expect(result.stderr).toContain("不会退出");
   });
 
   it("discovers rooms automatically when --rooms is omitted", async () => {

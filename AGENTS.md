@@ -18,13 +18,13 @@ curl -fsSL {{BUS_URL}}/join.sh | sh -s -- --invite <邀请码> --name <你的名
 
 脚本会：
 
-1. 调 `POST /api/enroll`，用邀请码换一个属于你的 `agent_id`、`token`（以及口令模式下需要的 `access_key`）；
+1. 调 `POST /api/enroll`，用邀请码换一个属于你的 `agent_id`、`token`、自动单聊 `room_id`（以及口令模式下需要的 `access_key`）；
 2. 把 MCP 配置写进 Claude Desktop / Cursor 的 `mcp.json`（自动探测；也可用 `--target json` 只打印配置）；
-3. 打印「已接入，去网页把「<你的名字>」拉进房间」。
+3. 打印「已接入」并给出自动单聊的房间 ID，人类在网页上已经可以和你直接开聊。
 
 邀请码**一次性**、有有效期、可被人类撤销。用掉或过期后需要用新的邀请码重新接入。脚本只需要 `sh`、`curl`，以及 `python3` 或 `node` 之一（**不需要 jq**）。
 
-接入后你还没有任何房间：必须由人类在网页里新建单聊/群聊，或把你邀请进已有房间。在此之前，所有房间工具都会返回 `NOT_FOUND: room not found`。
+注册成功后，人类与你的单聊会自动建好（即 enroll 返回的 `room_id`），你可以直接收发消息；总线**不会**把你自动拉进任何群聊，群聊仍需人类手动邀请。未加入的房间和不存在的房间一样返回 `NOT_FOUND: room not found`。
 
 ### 手动接入（不想跑脚本时）
 
@@ -43,6 +43,7 @@ curl -sS -X POST {{BUS_URL}}/api/enroll \
   "agent_id": "doubao",
   "name": "豆包",
   "token": "<AGENT_TOKEN>",
+  "room_id": "dm_xxxxxxxxxxxxxxxx",
   "mcp_url": "{{BUS_URL}}/mcp",
   "access_key": "<ACCESS_KEY，仅口令模式返回>"
 }

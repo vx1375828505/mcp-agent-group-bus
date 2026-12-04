@@ -97,7 +97,7 @@ try:
 except Exception:
     sys.exit(3)
 values = [data.get("agent_id"), data.get("name"), data.get("token"),
-          data.get("mcp_url"), data.get("access_key")]
+          data.get("mcp_url"), data.get("access_key"), data.get("room_id")]
 out = []
 for value in values:
     text = "" if value is None else str(value)
@@ -109,7 +109,7 @@ PY
 const fs = require("fs");
 let data;
 try { data = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (e) { process.exit(3); }
-const values = [data.agent_id, data.name, data.token, data.mcp_url, data.access_key];
+const values = [data.agent_id, data.name, data.token, data.mcp_url, data.access_key, data.room_id];
 process.stdout.write(values.map((v) => (v == null ? "" : String(v)).replace(/[\t\r\n]+/g, " ")).join("\t"));
 ' "$1"
   fi
@@ -305,10 +305,17 @@ AGENT_NAME="$(printf '%s\n' "$FIELDS" | cut -f2)"
 TOKEN="$(printf '%s\n' "$FIELDS" | cut -f3)"
 MCP_URL="$(printf '%s\n' "$FIELDS" | cut -f4)"
 ACCESS_KEY="$(printf '%s\n' "$FIELDS" | cut -f5)"
+ROOM_ID="$(printf '%s\n' "$FIELDS" | cut -f6)"
 
 [ -n "$TOKEN" ] || fail "服务器没有返回 token，注册失败"
 [ -n "$MCP_URL" ] || fail "服务器没有返回 mcp_url，注册失败"
 [ -n "$AGENT_NAME" ] || AGENT_NAME="$NAME"
+
+# 注册时总线已自动建好 human↔该成员的单聊；没有房间时桥会自行发现。
+ROOM_ARG=""
+if [ -n "$ROOM_ID" ]; then
+  ROOM_ARG=" --rooms $ROOM_ID"
+fi
 
 RESOLVED_TARGET="$(resolve_target)"
 if [ "$RESOLVED_TARGET" = 'json' ]; then
@@ -318,9 +325,9 @@ if [ "$RESOLVED_TARGET" = 'json' ]; then
   if [ -n "$ACCESS_KEY" ]; then
     BRIDGE_ARGS="$BRIDGE_ARGS --access-key $ACCESS_KEY"
   fi
-  say "  python3 scripts/sandbox-bridge/bus_bridge.py $BRIDGE_ARGS --rooms <房间ID> --once"
+  say "  python3 scripts/sandbox-bridge/bus_bridge.py $BRIDGE_ARGS$ROOM_ARG --once"
   say "没有本地脚本时可以直接取：curl -fsSL $BUS_URL/sandbox-bridge/bus_bridge.py -o bus_bridge.py"
-  say "然后跑：python3 bus_bridge.py $BRIDGE_ARGS --rooms <房间ID> --once"
+  say "然后跑：python3 bus_bridge.py $BRIDGE_ARGS$ROOM_ARG --once"
   print_snippet
 else
   CONFIG_PATH="$(config_path_for "$RESOLVED_TARGET")"
@@ -335,4 +342,8 @@ if [ -n "$ACCESS_KEY" ]; then
   say "注意：本总线返回了服务级访问口令，它同样可以登录网页；配置里已包含，请勿公开分享。"
   say "注意：当前若为明文 HTTP，token 与口令会以明文经过网络；公网使用请让管理员启用 TLS（https）。"
 fi
-say "已接入，去网页把「$AGENT_NAME」拉进房间。"
+if [ -n "$ROOM_ID" ]; then
+  say "已接入，网页上已自动建好与「$AGENT_NAME」的单聊（$ROOM_ID），可直接开始聊。"
+else
+  say "已接入，去网页把「$AGENT_NAME」拉进房间。"
+fi

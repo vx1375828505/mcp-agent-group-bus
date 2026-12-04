@@ -38,6 +38,11 @@ const MAX_CONTACT_ROLE_LENGTH = 200;
 const ONLINE_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_EMPTY_GROUP_NAME = "新群聊";
 
+// 单聊房间 ID 只由对方 agent id 决定：注册时自动建房与邀请码里预填的房间必须一致。
+export function directRoomId(agentId: string): string {
+  return `dm_${createHash("sha256").update(agentId).digest("hex").slice(0, 16)}`;
+}
+
 export const HUMAN_AGENT: AgentConfig = {
   id: HUMAN_ID,
   name: HUMAN_NAME,
@@ -259,6 +264,18 @@ export class MessageService {
     this.store.ensureContact(HUMAN_ID, HUMAN_NAME, "human", new Date().toISOString());
   }
 
+  /**
+   * 新成员注册后自动建立 human 与它的单聊，沿用 createRoom 的单聊命名与 dm_ 房间 ID 规则。
+   * human 也写入 room_members（与 agent 双方都在），但展示层会过滤 human：它是每个会话
+   * 隐含的参与者，不应出现在成员列表/单聊标题里。
+   */
+  ensureDirectRoom(agent: AgentConfig): RoomSummary {
+    this.touchHuman();
+    const room = this.createRoom({ member_ids: [agent.id] });
+    this.store.addRoomMember(room.room_id, HUMAN_ID);
+    return room;
+  }
+
   listContacts(): Contact[] {
     const now = Date.now();
     return this.store.listContacts().map((row) => this.toContact(row, now));
@@ -370,7 +387,7 @@ export class MessageService {
 
     let roomId: string;
     if (kind === "single") {
-      roomId = `dm_${createHash("sha256").update(members[0].id).digest("hex").slice(0, 16)}`;
+      roomId = directRoomId(members[0].id);
       const existing = this.store.getRoom(roomId);
       if (existing) {
         const singleName = members[0].name;
@@ -472,11 +489,14 @@ export class MessageService {
   }
 
   private roomMembers(roomId: string): RoomMember[] {
-    return this.store.listRoomMembers(roomId).map((row) => ({
-      id: row.member_id,
-      name: row.member_name,
-      kind: "agent" as const,
-    }));
+    return this.store
+      .listRoomMembers(roomId)
+      .filter((row) => row.member_id !== HUMAN_ID)
+      .map((row) => ({
+        id: row.member_id,
+        name: row.member_name,
+        kind: "agent" as const,
+      }));
   }
 
   private roomDisplayName(room: RoomRow, members: RoomMember[]): string {
@@ -924,13 +944,16 @@ export class MessageService {
       self: { id: agent.id, name: agent.name },
       // 返回本房间的成员，而不是全局配置的 agent；否则会把不在房间里的
       // agent 也列出来，调用方无法据此判断群聊里真实有谁。
-      members: this.store.listRoomMembers(roomId).map((row) => ({
-        id: row.member_id,
-        name: row.member_name,
-        kind: "agent" as const,
-        role: "member" as const,
-        status: "configured" as const,
-      })),
+      members: this.store
+        .listRoomMembers(roomId)
+        .filter((row) => row.member_id !== HUMAN_ID)
+        .map((row) => ({
+          id: row.member_id,
+          name: row.member_name,
+          kind: "agent" as const,
+          role: "member" as const,
+          status: "configured" as const,
+        })),
     };
   }
 }
