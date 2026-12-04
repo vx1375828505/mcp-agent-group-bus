@@ -64,7 +64,9 @@
     enrollCreate: $("#enrollCreate"),
     enrollError: $("#enrollError"),
     enrollResult: $("#enrollResult"),
+    enrollCode: $("#enrollCode"),
     enrollMeta: $("#enrollMeta"),
+    copyInviteCode: $("#copyInviteCode"),
     inviteList: $("#inviteList"),
     copyAiPrompt: $("#copyAiPrompt"),
     aiPrompt: $("#aiPrompt"),
@@ -1932,9 +1934,9 @@
     event.preventDefault();
     const name = els.enrollName.value.trim();
     els.enrollError.hidden = true;
+    els.enrollError.textContent = "";
     if (!name) {
-      els.enrollError.hidden = false;
-      els.enrollError.textContent = "请先填写 Agent 名字";
+      showEnrollError("请先填写 Agent 名字");
       return;
     }
     els.enrollCreate.disabled = true;
@@ -1948,24 +1950,56 @@
           ...(room ? { room_id: room.room_id } : {}),
         },
       });
-      const invite = payload.invite;
-      els.enrollMeta.textContent = `邀请码 ${invite.invite_code} · ${formatTime(invite.expires_at)} 过期 · 一次性`;
+      const invite = payload && payload.invite;
+      if (!invite || !invite.invite_code) {
+        throw new Error("服务没有返回邀请码，请重试");
+      }
+      els.enrollCode.textContent = invite.invite_code;
+      els.enrollMeta.textContent = `有效期至 ${formatTime(invite.expires_at)} · 一次性`;
       els.enrollResult.hidden = false;
       state.handoff = invite.ai_handoff || "";
       els.aiPrompt.textContent = state.handoff;
       els.aiPrompt.hidden = true;
       els.enrollName.value = "";
-      state.invites = [invite, ...state.invites];
+      state.invites = [
+        invite,
+        ...state.invites.filter((item) => item && item.invite_id !== invite.invite_id),
+      ];
       renderInvites();
-      toast("邀请码已生成，把命令发给对方");
+      toast("邀请码已生成，可复制发给对方");
+      requestAnimationFrame(() => {
+        if (els.enrollResult.hidden) return;
+        els.enrollResult.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
     } catch (error) {
-      if (error.status !== 401) {
-        els.enrollError.hidden = false;
-        els.enrollError.textContent = error.message || "生成邀请码失败";
-      }
+      // 失败时清掉旧结果，避免把上一次的邀请码误当成刚生成的那个。
+      els.enrollResult.hidden = true;
+      els.enrollCode.textContent = "";
+      els.enrollMeta.textContent = "";
+      state.handoff = "";
+      els.aiPrompt.textContent = "";
+      els.aiPrompt.hidden = true;
+      showEnrollError(
+        error && error.status === 401
+          ? "口令不正确或已失效，请重新输入口令"
+          : error && error.message
+            ? error.message
+            : "生成邀请码失败",
+      );
     } finally {
       els.enrollCreate.disabled = false;
     }
+  });
+
+  function showEnrollError(message) {
+    els.enrollError.hidden = false;
+    els.enrollError.textContent = message;
+    els.enrollError.scrollIntoView({ block: "nearest" });
+  }
+
+  els.copyInviteCode.addEventListener("click", () => {
+    const code = els.enrollCode.textContent.trim();
+    if (code) void copyText(code, "邀请码已复制");
   });
 
   els.copyAiPrompt.addEventListener("click", async () => {
