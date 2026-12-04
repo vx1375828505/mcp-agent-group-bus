@@ -156,6 +156,14 @@ BUS_BURST_LIMIT=5
 BUS_BURST_COOLDOWN_MS=10000
 BUS_MAX_ROUNDS=20
 
+# 主动推送：新消息落库后按 agents.json 里登记的 callback_url / callback_socket
+# 异步投递；失败指数退避，超时短，不阻塞发送方。
+BUS_PUSH_ENABLED=true
+BUS_PUSH_TIMEOUT_MS=2500
+BUS_PUSH_MAX_ATTEMPTS=4
+BUS_PUSH_BASE_DELAY_MS=500
+BUS_PUSH_MAX_DELAY_MS=8000
+
 # 鉴权：口令模式（多人或公网访问时必须）
 BUS_AUTH_MODE=password
 BUS_ACCESS_KEY=$ACCESS_KEY

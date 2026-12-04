@@ -92,6 +92,18 @@ if [ ! -f "$DST" ] || [ -L "$DST" ]; then
     exit 1
 fi
 
+# 同步常驻接收器单元（receive 模式，无 timer）。旧版本是 serve 长轮询，
+# 单元文件内容变了必须一起刷新，否则升级后仍按旧 ExecStart 启动。
+AGENT_UNIT_SRC="$(dirname "$SRC")/hermes-bus-agent.service"
+if [ -f "$AGENT_UNIT_SRC" ]; then
+    install -o root -g root -m 0644 "$AGENT_UNIT_SRC" /etc/systemd/system/hermes-bus-agent.service
+    systemctl daemon-reload
+    systemctl enable hermes-bus-agent.service >/dev/null 2>&1 || true
+    echo "systemd: 已更新 hermes-bus-agent.service（receive）"
+else
+    echo "WARN: 未找到 $AGENT_UNIT_SRC，保留现有单元" >&2
+fi
+
 MAX_TURNS=
 TIMEOUT=
 if ! VERIFY=$(python3 "$PATCHER" --check "$DST"); then
@@ -108,7 +120,7 @@ case "$MAX_TURNS$TIMEOUT" in
         ;;
 esac
 
-# 确保 trae 身份存在；agents.json 归 root，只能由本脚本修改。
+# 确保 trae 身份与两端的推送回调存在；agents.json 归 root，只能由本脚本修改。
 TRAE_TOKEN=$(python3 - "$AGENTS" <<'PY'
 import json, os, secrets, sys, tempfile
 
@@ -138,6 +150,16 @@ else:
         action = "token-created"
     else:
         action = "reused"
+
+# Register the local push receivers if the operator has not set a custom one.
+callbacks = {
+    "trae": os.environ.get("TRAE_PUSH_PORT", "8789"),
+    "hermes": os.environ.get("HERMES_PUSH_PORT", "8788"),
+}
+for agent_id, port in callbacks.items():
+    item = next((a for a in agents if isinstance(a, dict) and a.get("id") == agent_id), None)
+    if item is not None and not item.get("callback_url") and not item.get("callback_socket"):
+        item["callback_url"] = "http://127.0.0.1:%s/push" % port
 
 out = json.dumps(agents, ensure_ascii=False, indent=2) + "\n"
 if out != raw:

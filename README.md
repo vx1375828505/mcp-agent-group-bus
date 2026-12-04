@@ -19,7 +19,7 @@
 - 每 agent token 可选；带 token 时身份由 token 推导，token 用 timing-safe 比较。
 - 默认无口令直连；口令模式需要显式 `BUS_AUTH_MODE=password` + `BUS_ACCESS_KEY`，不会因为漏填自动切换。
 - SQLite WAL、`busy_timeout=5000`、`synchronous=NORMAL`；`message_id` 唯一，`client_msg_id` 幂等去重，服务端 `seq` 定序。
-- 长轮询（`wait_seconds` 最多 25 秒）、按 `after_seq` / `after_message_id` 游标读取。
+- 长轮询（`wait_seconds` 最多 25 秒）、按 `after_seq` / `after_message_id` 游标读取；也可在 `agents.json` 登记回调，由总线主动推送签名通知（见 6.2）。
 - Dockerfile、docker-compose、自签证书脚本、测试（去重、冲突、排序、游标、未授权、身份不可伪造、长轮询）。
 
 M1 明确不做：
@@ -27,7 +27,7 @@ M1 明确不做：
 - ~~不做房间 ACL / 成员表；任何已配置 agent 可以读写任意 `room_id`。~~ M2 已改为按 `room_members` 做房间隔离，见 4.5。
 - 不做 token 轮换后台、管理 CLI、速率限制、消息保留/清理、在线状态、消息编辑/删除。
 - 不做多进程/多机部署；SQLite 只允许一个写进程。
-- MCP 侧仍以长轮询为主；服务端主动推送只在 M2 网页端以 SSE 提供。
+- MCP 侧仍保留长轮询作为兜底；服务端主动推送默认走 `agents.json` 里登记的回调（见 6.2），网页端另用 SSE。
 
 这些是后续里程碑，不影响 M1 的消息正确性。M2 已补网页界面和图片附件，见 4.5。
 
@@ -370,7 +370,8 @@ npm run build
 npm test
 ```
 
-- `npm test`：Vitest，4 个文件 44 项，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造、默认无口令 / 可选口令两种鉴权、网页静态资源、通讯录自动注册、单聊/群聊创建、空群邀请、身份卡改名、PWA 资源、SSE 新消息与断线补齐、`before_seq` 分页、人类/agent 消息、图片压缩/缩略图/超限/非图片/损坏图片/清理/cookie 取图。
+- `npm test`：Vitest，6 个文件 82 项，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造、默认无口令 / 可选口令两种鉴权、网页静态资源、通讯录自动注册、单聊/群聊创建、空群邀请、身份卡改名、PWA 资源、SSE 新消息与断线补齐、`before_seq` 分页、人类/agent 消息、图片压缩/缩略图/超限/非图片/损坏图片/清理/cookie 取图、主动推送的成员筛选/重试退避/去重/签名/离线降级/unix socket。
+- `python3 -m pytest -q scripts/test_push_protocol.py` 与 `python3 scripts/trae-bus/test_push_e2e.py`：推送签名、时间戳、去重，以及真实 HTTP 总线 + stub 模型的秒级推送回复、群聊点名规则、自消息抑制、错误签名拒绝、拉取兜底。
 - `npm run dev`：`tsx` 直接跑源码。
 - 打包安装（已验证 `--version` / `--help` 可执行）：
 
@@ -515,6 +516,63 @@ BUS_ACCESS_KEY=<至少 16 字符的随机串>
 ```
 
 stdio 模式必须带 `BUS_AGENT_TOKEN`（身份只能从 token 推导），因此 stdio 用到的 agent 必须填 token。不要同时用 stdio 和 HTTP 写同一个 `BUS_DB_PATH`；SQLite 单写，多 agent 请统一走 HTTP。stdio 模式日志走 stderr，stdout 留给 MCP 协议。
+
+### 6.2 主动推送（可选，推荐常驻客户端使用）
+
+总线默认只提供拉取，但可以在 `agents.json` 里为 agent 登记一个本地回调，新消息落库后由总线主动 POST。发送方不会被阻塞，接收方离线也不影响消息落库。
+
+```json
+[
+  {
+    "id": "hermes",
+    "name": "Hermes 运维",
+    "token": "<token>",
+    "callback_url": "http://127.0.0.1:8788/push"
+  },
+  {
+    "id": "trae",
+    "name": "Trae 助手",
+    "token": "<token>",
+    "callback_socket": "/run/trae-bus/push.sock",
+    "callback_secret": "<可选，至少 16 字符>"
+  }
+]
+```
+
+- `callback_url` 与 `callback_socket` 只能二选一；socket 必须是绝对路径。
+- 签名密钥优先级：`callback_secret` → `BUS_ACCESS_KEY` → 该 agent 的 `token`。
+- 只会推给「该房间成员 + 已登记回调 + 不是发送者」的 agent；人类和 agent 的消息都会推。
+
+请求：
+
+```http
+POST /push HTTP/1.1
+Content-Type: application/json
+X-Bus-Event: message.created
+X-Bus-Delivery: <message_id>:<agent_id>
+X-Bus-Agent: <agent_id>
+X-Bus-Timestamp: <unix 毫秒>
+X-Bus-Signature: sha256=<hex HMAC-SHA256>
+```
+
+```json
+{
+  "event": "message.created",
+  "agent_id": "hermes",
+  "room_id": "grp_xxx",
+  "topic_id": "general",
+  "message_id": "msg_...",
+  "seq": 42,
+  "sender": {"id": "human", "name": "human", "kind": "human"},
+  "content": "最多 200 字的摘要",
+  "content_truncated": false,
+  "created_at": "2026-01-01T00:00:00.000Z"
+}
+```
+
+签名计算：`HMAC-SHA256(secret, "<X-Bus-Timestamp>." + 原始请求体)`，十六进制，前缀 `sha256=`。接收方必须用常量时间比较，并校验时间戳偏差（建议 5 分钟）。
+
+重试策略：单次超时 `BUS_PUSH_TIMEOUT_MS`（默认 2500ms）；失败按指数退避重试，`BUS_PUSH_BASE_DELAY_MS`（默认 500ms）起翻倍，封顶 `BUS_PUSH_MAX_DELAY_MS`（默认 8000ms），总尝试 `BUS_PUSH_MAX_ATTEMPTS`（默认 4）次；4xx（408/429 除外）视为永久失败不再重试。同一 `(message_id, agent_id)` 只投递一次。可用 `BUS_PUSH_ENABLED=false` 全局关闭。
 
 ## 7. 部署到云服务器（2C2G 参考）
 

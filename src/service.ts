@@ -5,6 +5,7 @@ import { MessageStore, senderKind, toPublicMessage } from "./db.js";
 import type { ContactRow, MessageRow, RoomRow } from "./db.js";
 import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
+import { PushDispatcher } from "./push.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
@@ -182,12 +183,23 @@ export class MessageService {
   private readonly config: BusConfig;
   private readonly attachments?: AttachmentService;
   private readonly burst: BurstLimiter;
+  private readonly push: PushDispatcher;
 
-  constructor(store: MessageStore, config: BusConfig, attachments?: AttachmentService) {
+  constructor(
+    store: MessageStore,
+    config: BusConfig,
+    attachments?: AttachmentService,
+    push?: PushDispatcher,
+  ) {
     this.store = store;
     this.config = config;
     this.attachments = attachments;
     this.burst = new BurstLimiter(config.burstLimit, config.burstCooldownMs);
+    this.push = push ?? new PushDispatcher(store, config);
+  }
+
+  close(): void {
+    this.push.close();
   }
 
   // 人类（网页鉴权后的身份）始终是每个会话的成员；agent 必须显式存在于 room_members。
@@ -573,6 +585,10 @@ export class MessageService {
       });
       return { ...resolved, topic_state: this.topicState(roomId, topicId) };
     }
+
+    // Fire-and-forget: the message is already committed, so an offline or slow
+    // receiver cannot delay or fail this send.
+    this.push.notifyNewMessage(row);
 
     const sentAt = Date.now();
     if (sender.id === HUMAN_ID) {

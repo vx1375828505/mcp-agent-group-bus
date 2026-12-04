@@ -2,6 +2,12 @@ export type AgentConfig = {
   id: string;
   name: string;
   token: string;
+  /** Local HTTP endpoint that receives message.created notifications. */
+  callbackUrl?: string;
+  /** Unix domain socket path that receives the same notifications. */
+  callbackSocket?: string;
+  /** Optional per-agent shared secret; falls back to the bus access key / token. */
+  callbackSecret?: string;
 };
 
 export const HUMAN_ID = "human";
@@ -49,6 +55,11 @@ export type BusConfig = {
   attachmentKeepOriginal: boolean;
   publicBaseUrl?: string;
   maxBodyBytes: number;
+  pushEnabled: boolean;
+  pushTimeoutMs: number;
+  pushMaxAttempts: number;
+  pushBaseDelayMs: number;
+  pushMaxDelayMs: number;
 };
 
 export type PublicMessage = {

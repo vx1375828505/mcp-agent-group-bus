@@ -1,0 +1,27 @@
+[Unit]
+Description=Trae bus push receiver (resident)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=trae-bus
+Group=trae-bus
+Environment=TRAE_BUS_HOME=/opt/trae-bus
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /opt/trae-bus/bin/trae_bus.py receive
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+Nice=10
+CPUQuota=50%
+MemoryHigh=512M
+MemoryMax=768M
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/trae-bus
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

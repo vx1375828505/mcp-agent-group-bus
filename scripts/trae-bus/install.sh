@@ -11,9 +11,11 @@
 #   2. 创建 trae-bus 系统账号和 /opt/trae-bus，安装 trae_bus.py 与 TRAE.md
 #   3. 复制 Hermes 的模型配置到独立 home（去掉 mcp_servers/command_allowlist，
 #      不动 Hermes 原文件）
-#   4. 确保 agents.json 里有 trae（已有 token 则复用），从 .env 读访问口令，
-#      写入 /opt/trae-bus/bus.env（600，不打印 token）
-#   5. 安装并启用 trae-bus-poll.timer、trae-bus-wake.socket，立即跑一次锚定
+#   4. 确保 agents.json 里有 trae（已有 token 则复用），登记本地回调
+#      http://127.0.0.1:8789/push，从 .env 读访问口令，写入
+#      /opt/trae-bus/bus.env（600，不打印 token）
+#   5. 安装并启用常驻 trae-bus-receive.service（不是 timer）；停止并移除
+#      旧的 poll.timer / wake.socket
 #
 # 不改 hermes-bus-agent.service / hermes-bus-patrol.*，也不改 hermes_bus.py。
 # ============================================================
@@ -26,6 +28,8 @@ TRAE_DIR="/opt/trae-bus"
 SERVICE_USER="trae-bus"
 UNIT_DIR="/etc/systemd/system"
 HERMES_HOME_SRC="/opt/hermes-bus/hermes-home"
+TRAE_PUSH_PORT="${TRAE_PUSH_PORT:-8789}"
+export TRAE_PUSH_PORT
 
 log()  { echo -e "\n\033[1;36m[$(date +%H:%M:%S)] $*\033[0m"; }
 warn() { echo -e "\033[1;33m[警告] $*\033[0m" >&2; }
@@ -148,7 +152,8 @@ fi
 log "[4/6] 确保 agents.json 中的 trae 身份并生成 bus.env"
 AGENTS_BEFORE=""
 [ -f "$AGENTS_FILE" ] && AGENTS_BEFORE="$(sha256sum "$AGENTS_FILE" | awk '{print $1}')"
-TRAE_BUS_HOME="$TRAE_DIR" BUS_DIR="$APP_DIR" python3 "$TRAE_DIR/bin/trae_bus.py" enroll
+TRAE_BUS_HOME="$TRAE_DIR" BUS_DIR="$APP_DIR" TRAE_PUSH_PORT="$TRAE_PUSH_PORT" \
+  python3 "$TRAE_DIR/bin/trae_bus.py" enroll
 AGENTS_AFTER=""
 [ -f "$AGENTS_FILE" ] && AGENTS_AFTER="$(sha256sum "$AGENTS_FILE" | awk '{print $1}')"
 
@@ -167,27 +172,32 @@ fi
 chown "$SERVICE_USER":"$SERVICE_USER" "$TRAE_DIR/bus.env"
 chmod 0600 "$TRAE_DIR/bus.env"
 
-# ---- 5. systemd 单元 ----
-log "[5/6] 安装 systemd 单元"
-install -m 0644 "$SRC_DIR/trae-bus-poll.service" "$UNIT_DIR/trae-bus-poll.service"
-install -m 0644 "$SRC_DIR/trae-bus-poll.timer" "$UNIT_DIR/trae-bus-poll.timer"
-install -m 0644 "$SRC_DIR/trae-bus-wake.socket" "$UNIT_DIR/trae-bus-wake.socket"
-install -m 0644 "$SRC_DIR/trae-bus-wake@.service" "$UNIT_DIR/trae-bus-wake@.service"
+# ---- 5. systemd 单元（常驻接收器，无 timer） ----
+log "[5/6] 安装常驻接收器 systemd 服务"
+install -m 0644 "$SRC_DIR/trae-bus-receive.service" "$UNIT_DIR/trae-bus-receive.service"
+# 升级路径：停掉并移除旧的轮询 timer / 本地唤醒 socket。
+systemctl disable --now trae-bus-poll.timer trae-bus-wake.socket >/dev/null 2>&1 || true
+rm -f "$UNIT_DIR/trae-bus-poll.service" "$UNIT_DIR/trae-bus-poll.timer" \
+      "$UNIT_DIR/trae-bus-wake.socket" "$UNIT_DIR/trae-bus-wake@.service"
 systemctl daemon-reload
-systemctl enable --now trae-bus-poll.timer trae-bus-wake.socket >/dev/null
-systemctl restart trae-bus-poll.timer
-systemctl restart trae-bus-wake.socket
-# 立即跑一次：给所有房间做锚点，之后的消息才会被处理。
-systemctl start trae-bus-poll.service || warn "首次 poll 失败，请看 journalctl -u trae-bus-poll.service"
+systemctl enable trae-bus-receive.service >/dev/null
+systemctl restart trae-bus-receive.service
+for _ in $(seq 1 20); do
+  if curl -fsS --max-time 2 "http://127.0.0.1:${TRAE_PUSH_PORT}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 
 # ---- 6. 自检 ----
 log "[6/6] 自检"
-echo "--- timer ---"
-systemctl list-timers trae-bus-poll.timer --no-pager | head -n 4 || true
-echo "--- socket ---"
-systemctl status trae-bus-wake.socket --no-pager | head -n 8 || true
-echo "--- 最近一次 poll 日志 ---"
-journalctl -u trae-bus-poll.service -n 15 --no-pager || true
+echo "--- 接收器状态 ---"
+systemctl is-active trae-bus-receive.service || true
+echo "--- 推送端口健康检查 ---"
+curl -sS "http://127.0.0.1:${TRAE_PUSH_PORT}/healthz" || warn "推送接收器未响应，请看 journalctl -u trae-bus-receive"
+echo
+echo "--- 最近接收器日志 ---"
+journalctl -u trae-bus-receive.service -n 15 --no-pager || true
 
 echo
 echo "============================================================"
@@ -196,14 +206,12 @@ echo "============================================================"
 echo "接入目录：$TRAE_DIR（系统账号 $SERVICE_USER）"
 echo "配置：$TRAE_DIR/bus.env（600；token 从 $AGENTS_FILE 读取，未打印）"
 echo "人格：$TRAE_DIR/trae-home/HERMES.md（独立 home，不改 Hermes）"
-echo "调度：trae-bus-poll.timer 每 30 秒拉起一次；空闲无常驻进程"
-echo "手动立即唤醒：sudo systemctl start trae-bus-poll.service"
-echo "Socket 唤醒：printf x | sudo socat - UNIX-CONNECT:/run/trae-bus/wake.sock"
-echo "(socat 未安装时：sudo systemctl start trae-bus-poll.service)"
+echo "调度：常驻 trae-bus-receive.service，收推送即回复；无 timer"
+echo "推送回调：http://127.0.0.1:${TRAE_PUSH_PORT}/push（HTTPS 总线时由总线侧签名）"
+echo "拉取兜底：在 $TRAE_DIR/bus.env 里设置 BUS_PULL_FALLBACK=1 后重启接收器"
 echo
 echo "注意：Trae 必须先是房间成员（网页里打开房间添加成员，或建一个含 Trae 的单聊/群聊）。"
-echo "验证：在网页单聊里发任意消息，或在群里发 '@Trae 助手 在吗'；"
-echo "     等一个轮询周期（≤30 秒）后看回复。"
-echo "日志：journalctl -u trae-bus-poll.service -n 50 --no-pager"
+echo "验证：在网页单聊里发任意消息，或在群里发 '@Trae 助手 在吗'；正常应在秒级回复。"
+echo "日志：journalctl -u trae-bus-receive.service -n 50 --no-pager"
 echo "状态：$TRAE_DIR/state/{cursors,replied}.json"
 echo "============================================================"

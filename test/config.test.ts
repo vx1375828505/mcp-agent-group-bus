@@ -124,3 +124,87 @@ describe("burst rate limit configuration", () => {
     expect(() => loadConfig("http")).toThrow(BusError);
   });
 });
+
+describe("push callback configuration", () => {
+  it("parses a callback URL and keeps it on the agent", () => {
+    vi.stubEnv(
+      "BUS_AGENTS",
+      JSON.stringify([
+        {
+          id: "agent-a",
+          name: "Agent A",
+          token: "token-agent-a-000001",
+          callback_url: "http://127.0.0.1:8788/push",
+        },
+      ]),
+    );
+    const config = loadConfig("http");
+    expect(config.agents[0].callbackUrl).toBe("http://127.0.0.1:8788/push");
+    expect(config.pushEnabled).toBe(true);
+    expect(config.pushTimeoutMs).toBe(2500);
+    expect(config.pushMaxAttempts).toBe(4);
+  });
+
+  it("parses a unix socket callback and a per-agent secret", () => {
+    vi.stubEnv(
+      "BUS_AGENTS",
+      JSON.stringify([
+        {
+          id: "agent-a",
+          name: "Agent A",
+          token: "token-agent-a-000001",
+          callback_socket: "/run/agent-a/push.sock",
+          callback_secret: "agent-secret-0123456789",
+        },
+      ]),
+    );
+    const config = loadConfig("http");
+    expect(config.agents[0].callbackSocket).toBe("/run/agent-a/push.sock");
+    expect(config.agents[0].callbackSecret).toBe("agent-secret-0123456789");
+  });
+
+  it("rejects both callback_url and callback_socket on the same agent", () => {
+    vi.stubEnv(
+      "BUS_AGENTS",
+      JSON.stringify([
+        {
+          id: "agent-a",
+          name: "Agent A",
+          token: "token-agent-a-000001",
+          callback_url: "http://127.0.0.1:8788/push",
+          callback_socket: "/run/agent-a/push.sock",
+        },
+      ]),
+    );
+    expect(() => loadConfig("http")).toThrow(BusError);
+  });
+
+  it("rejects a callback that has no usable signing secret", () => {
+    vi.stubEnv(
+      "BUS_AGENTS",
+      JSON.stringify([
+        {
+          id: "agent-a",
+          name: "Agent A",
+          token: "",
+          callback_url: "http://127.0.0.1:8788/push",
+        },
+      ]),
+    );
+    expect(() => loadConfig("http")).toThrow(BusError);
+  });
+
+  it("reads push retry tuning from environment variables", () => {
+    vi.stubEnv("BUS_PUSH_ENABLED", "false");
+    vi.stubEnv("BUS_PUSH_TIMEOUT_MS", "1500");
+    vi.stubEnv("BUS_PUSH_MAX_ATTEMPTS", "3");
+    vi.stubEnv("BUS_PUSH_BASE_DELAY_MS", "100");
+    vi.stubEnv("BUS_PUSH_MAX_DELAY_MS", "1000");
+    const config = loadConfig("http");
+    expect(config.pushEnabled).toBe(false);
+    expect(config.pushTimeoutMs).toBe(1500);
+    expect(config.pushMaxAttempts).toBe(3);
+    expect(config.pushBaseDelayMs).toBe(100);
+    expect(config.pushMaxDelayMs).toBe(1000);
+  });
+});

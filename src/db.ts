@@ -83,6 +83,16 @@ export type ContactRow = {
   last_seen: string;
 };
 
+export type PushDeliveryRow = {
+  message_id: string;
+  agent_id: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export function senderKind(senderId: string): SenderKind {
   return senderId === HUMAN_ID ? "human" : "agent";
 }
@@ -163,6 +173,20 @@ CREATE TABLE IF NOT EXISTS room_members (
   position  INTEGER NOT NULL,
   PRIMARY KEY (room_id, member_id)
 );
+
+CREATE TABLE IF NOT EXISTS push_deliveries (
+  message_id TEXT NOT NULL,
+  agent_id   TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (message_id, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_deliveries_status
+  ON push_deliveries (status, updated_at);
 `;
 
 export function openDatabase(filePath: string): Database.Database {
@@ -539,6 +563,58 @@ export class MessageStore {
       }
       throw new BusError("INTERNAL", "failed to persist message", 500);
     }
+  }
+
+  /**
+   * Reserve one (message_id, agent_id) delivery slot. Returns false when the
+   * pair already exists, which is what keeps the same message from being
+   * pushed twice to the same agent.
+   */
+  claimPushDelivery(messageId: string, agentId: string, now: string): boolean {
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO push_deliveries
+           (message_id, agent_id, status, attempts, last_error, created_at, updated_at)
+         VALUES (?, ?, 'pending', 0, NULL, ?, ?)`,
+      )
+      .run(messageId, agentId, now, now);
+    return result.changes > 0;
+  }
+
+  recordPushAttempt(messageId: string, agentId: string, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE push_deliveries
+            SET attempts = attempts + 1, updated_at = ?
+          WHERE message_id = ? AND agent_id = ?`,
+      )
+      .run(now, messageId, agentId);
+  }
+
+  markPushDelivered(messageId: string, agentId: string, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE push_deliveries
+            SET status = 'delivered', last_error = NULL, updated_at = ?
+          WHERE message_id = ? AND agent_id = ?`,
+      )
+      .run(now, messageId, agentId);
+  }
+
+  markPushFailed(messageId: string, agentId: string, error: string, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE push_deliveries
+            SET status = 'failed', last_error = ?, updated_at = ?
+          WHERE message_id = ? AND agent_id = ?`,
+      )
+      .run(error.slice(0, 500), now, messageId, agentId);
+  }
+
+  getPushDelivery(messageId: string, agentId: string): PushDeliveryRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM push_deliveries WHERE message_id = ? AND agent_id = ?")
+      .get(messageId, agentId) as PushDeliveryRow | undefined;
   }
 
   insertAttachment(row: AttachmentRow): void {

@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """Trae <-> mcp-agent-group-bus listener (stdlib only).
 
-The bus is pull-only: an agent learns about new messages by issuing an HTTP
-long-poll.  That means systemd socket activation cannot wake this process when
-a message arrives -- nothing connects *to* Trae.  Instead systemd starts
-``poll`` on a timer (and, optionally, from a local wake socket); one invocation
-long-polls for a short while, answers what it can, then exits.  No process is
-left running while the room is quiet.
+The bus pushes: when a message is persisted it POSTs a signed notification to
+every room member that registered a callback.  ``receive`` runs a tiny HTTP
+server that verifies those pushes and replies immediately through the normal
+MCP ``send_message`` tool.  Pulling is still available as a fallback
+(``poll``/``serve`` and ``BUS_PULL_FALLBACK=1``), but the installed service is
+the resident receiver, not a timer.
 
 modes:
-  enroll  ensure the `trae` agent exists in agents.json, write bus.env with the
-          token from agents.json and the access key from the bus .env, and
-          refresh the contact card.  Hermes' files and units are not touched.
+  enroll  ensure the `trae` agent exists in agents.json (including its push
+          callback), write bus.env with the token from agents.json and the
+          access key from the bus .env, and refresh the contact card.  Hermes'
+          files and units are not touched.
+  receive resident push receiver: verifies signed callbacks, answers eligible
+          messages, persists state.  This is what the systemd unit runs.
   poll    one long-poll pass over every room this agent is a member of, reply
-          to eligible messages, persist state, exit.
-  serve   loop ``poll`` forever.  Manual debugging only; the installed units
-          never run this mode.
+          to eligible messages, persist state, exit.  Fallback/manual use.
+  serve   loop ``poll`` forever.  Fallback/manual use.
 """
 import argparse
 import email.utils
 import fcntl
 import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import random
@@ -29,9 +33,11 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 BASE = Path(os.environ.get("TRAE_BUS_HOME", "/opt/trae-bus"))
@@ -42,6 +48,14 @@ CURSOR = STATE / "cursors.json"
 REPLIED = STATE / "replied.json"
 LOGF = STATE / "agent.log"
 LOCKF = STATE / "poll.lock"
+
+# Concurrent room workers share the JSON state files; this guards read/modify/write.
+STATE_LOCK = threading.Lock()
+ROOM_LOCKS = {}
+ROOM_LOCKS_GUARD = threading.Lock()
+PUSH_MAX_BYTES = 64 * 1024
+PUSH_MAX_SKEW_MS = 5 * 60 * 1000
+PROCESS_STARTED_AT = time.time()
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 NAME_SPLIT = re.compile(r"[\s,，、/|·:：;；()（）\[\]【】<>《》\"'“”‘’]+")
@@ -87,6 +101,13 @@ def load_env():
         "TRAE_MODEL_TIMEOUT",
         "TRAE_MAX_TURNS",
         "TRAE_MENTION_ALIASES",
+        "BUS_PUSH_BIND",
+        "BUS_PUSH_PORT",
+        "BUS_PUSH_PATH",
+        "BUS_PUSH_SECRET",
+        "BUS_PULL_FALLBACK",
+        "BUS_PULL_INTERVAL",
+        "BUS_CATCHUP_ON_START",
     ):
         if os.environ.get(k):
             env[k] = os.environ[k]
@@ -281,6 +302,130 @@ def wj(path, value):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def has_cursor(rid):
+    with STATE_LOCK:
+        return rid in rj(CURSOR, {})
+
+
+def get_cursor(rid):
+    with STATE_LOCK:
+        try:
+            return int(rj(CURSOR, {}).get(rid, 0) or 0)
+        except Exception:
+            return 0
+
+
+def set_cursor(rid, seq):
+    with STATE_LOCK:
+        data = rj(CURSOR, {})
+        data[rid] = int(seq)
+        wj(CURSOR, data)
+
+
+def room_lock(rid):
+    with ROOM_LOCKS_GUARD:
+        lock = ROOM_LOCKS.get(rid)
+        if lock is None:
+            lock = threading.Lock()
+            ROOM_LOCKS[rid] = lock
+        return lock
+
+
+def push_secret(env):
+    """Per-agent secret first, then the bus access key, then the agent token."""
+    return (env.get("BUS_PUSH_SECRET") or env.get("BUS_ACCESS_KEY")
+            or env.get("BUS_TOKEN") or "").strip()
+
+
+def push_path(env):
+    return (env.get("BUS_PUSH_PATH") or "/push").strip() or "/push"
+
+
+def created_since_start(value, slack=2.0):
+    """True when a pushed message was created after this process started.
+
+    Startup anchors a fresh room at the current tail; if a message lands in
+    that tiny window the push must still rewind the cursor and answer it.
+    """
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return False
+    return ts >= PROCESS_STARTED_AT - slack
+
+
+def sign_push(secret, timestamp, body):
+    mac = hmac.new(secret.encode("utf-8"),
+                   ("%s." % timestamp).encode("utf-8") + body, hashlib.sha256)
+    return "sha256=" + mac.hexdigest()
+
+
+def verify_push(secret, timestamp, signature, body):
+    """Constant-time HMAC check plus a bounded clock-skew window."""
+    if not secret or not timestamp or not signature:
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    if abs(time.time() * 1000 - ts) > PUSH_MAX_SKEW_MS:
+        return False
+    sig = signature.strip()
+    if sig.startswith("sha256="):
+        sig = sig[7:]
+    return hmac.compare_digest(sign_push(secret, timestamp, body)[7:], sig)
+
+
+class SeenCache:
+    """Bounded in-memory dedupe so a replayed push never triggers a second turn."""
+
+    def __init__(self, ttl=3600.0, limit=10000):
+        self.ttl = ttl
+        self.limit = limit
+        self.items = {}
+        self.lock = threading.Lock()
+
+    def _prune(self, now):
+        if len(self.items) >= self.limit:
+            cutoff = now - self.ttl
+            for item, seen in list(self.items.items()):
+                if seen < cutoff:
+                    self.items.pop(item, None)
+            while len(self.items) >= self.limit:
+                self.items.pop(next(iter(self.items)))
+
+    def first(self, key):
+        now = time.time()
+        with self.lock:
+            if key in self.items:
+                return False
+            self._prune(now)
+            self.items[key] = now
+            return True
+
+    def contains(self, key):
+        with self.lock:
+            return key in self.items
+
+    def add(self, key):
+        if not key:
+            return
+        now = time.time()
+        with self.lock:
+            self._prune(now)
+            self.items[key] = now
+
+
+PROCESSED = SeenCache()
+
+
+def advance(rid, nxt, msgs):
+    """Record the messages we are done with, then move the room cursor."""
+    for m in msgs:
+        PROCESSED.add(m.get("message_id"))
+    set_cursor(rid, nxt)
 
 
 def http(url, payload=None, headers=None, method=None, timeout=30):
@@ -554,50 +699,48 @@ def build_prompt(rid, room, peer, body):
 
 
 def replied_ids():
-    data = rj(REPLIED, {})
+    with STATE_LOCK:
+        data = rj(REPLIED, {})
     return set(i for i in (data.get("ids") or []) if isinstance(i, str))
 
 
 def remember_replies(message_ids):
-    data = rj(REPLIED, {})
-    ids = [i for i in (data.get("ids") or []) if isinstance(i, str) and i]
-    for message_id in message_ids:
-        if message_id and message_id not in ids:
-            ids.append(message_id)
-    wj(REPLIED, {"ids": ids[-5000:]})
+    with STATE_LOCK:
+        data = rj(REPLIED, {})
+        ids = [i for i in (data.get("ids") or []) if isinstance(i, str) and i]
+        for message_id in message_ids:
+            if message_id and message_id not in ids:
+                ids.append(message_id)
+        wj(REPLIED, {"ids": ids[-5000:]})
 
 
-def poll_once(env):
-    bus = Bus(env)
+def process_room(env, bus, rid, room, wait=None):
+    """Read and answer one room once. Serialized per room across all modes.
+
+    Returns the number of replies (0 or 1). On the first sight of a room the
+    cursor is anchored at the current tail so history is never replayed; push
+    workers pre-anchor at (pushed seq - 1) so their very first message is read.
+    """
     self_id = env["BUS_AGENT_ID"]
-    wait = as_int(env, "TRAE_WAIT_SECONDS", 5, 0, 25)
+    if wait is None:
+        wait = as_int(env, "TRAE_WAIT_SECONDS", 5, 0, 25)
     extra_aliases = env.get("TRAE_MENTION_ALIASES", "")
 
-    rooms = my_rooms(bus)
-    if not rooms:
-        log("no room with %s; nothing to do" % self_id)
-        return 0
-
-    cursors = rj(CURSOR, {})
-    replied = replied_ids()
-    replies = 0
-
-    for room in rooms:
-        rid = room["room_id"]
-        if rid not in cursors:
+    with room_lock(rid):
+        if not has_cursor(rid):
             # Never replay a room's history on first sight; anchor at the
             # current tail.  Messages that arrive afterwards are handled.
             latest = bus.call("get_latest_id", {"room_id": rid}).get("seq") or 0
-            cursors[rid] = int(latest)
-            wj(CURSOR, cursors)
+            set_cursor(rid, int(latest))
             log("anchor %s seq=%s" % (rid, latest))
-            continue
+            return 0
 
+        cursor = get_cursor(rid)
         res = bus.call(
             "read_messages",
             {
                 "room_id": rid,
-                "after_seq": int(cursors[rid]),
+                "after_seq": cursor,
                 "limit": 50,
                 "wait_seconds": wait,
             },
@@ -605,17 +748,16 @@ def poll_once(env):
         )
         msgs = res.get("messages") or []
         if not msgs:
-            continue
+            return 0
         nxt = max(int(m.get("seq") or 0) for m in msgs)
 
         # Own messages are never answered; this also prevents a restart or a
         # cursor rollback from making us talk to ourselves.
         others = [m for m in msgs if (m.get("sender") or {}).get("id") != self_id]
         if not others:
-            cursors[rid] = nxt
-            wj(CURSOR, cursors)
+            advance(rid, nxt, msgs)
             log("only own messages in %s; skip seq<=%s" % (rid, nxt))
-            continue
+            return 0
 
         # Whether a message is eligible to be answered is decided by mention
         # rules for every sender kind alike.  The bus owns the consecutive
@@ -633,6 +775,7 @@ def poll_once(env):
         else:
             candidates = others
 
+        replied = replied_ids()
         fresh = []
         seen = set()
         for m in candidates:
@@ -644,10 +787,9 @@ def poll_once(env):
             seen.add(message_id)
             fresh.append(m)
         if not fresh:
-            cursors[rid] = nxt
-            wj(CURSOR, cursors)
+            advance(rid, nxt, msgs)
             log("nothing eligible in %s; skip seq<=%s" % (rid, nxt))
-            continue
+            return 0
 
         trigger = fresh[-1]
         sender = trigger.get("sender") or {}
@@ -672,22 +814,274 @@ def poll_once(env):
                 # The bus itself stopped us; advancing the cursor avoids a
                 # retry every timer tick.  A cooldown or human message resumes.
                 log("bus capped send %s seq=%s: %s" % (rid, trigger.get("seq"), text[:200]))
-                cursors[rid] = nxt
-                wj(CURSOR, cursors)
-                continue
+                advance(rid, nxt, msgs)
+                return 0
             else:
                 log("send failed %s seq=%s: %s" % (rid, trigger.get("seq"), e))
-                return 1
+                return 0
 
         ids = [m.get("message_id") for m in fresh if m.get("message_id")]
         remember_replies(ids)
-        replied.update(ids)
-        cursors[rid] = nxt
-        wj(CURSOR, cursors)
-        replies += 1
+        advance(rid, nxt, msgs)
         log("replied %s seq=%s kind=%s" % (rid, trigger.get("seq"), sender_kind))
+        return 1
 
+
+def poll_once(env):
+    bus = Bus(env)
+    rooms = my_rooms(bus)
+    if not rooms:
+        log("no room with %s; nothing to do" % env["BUS_AGENT_ID"])
+        return 0
+    replies = 0
+    for room in rooms:
+        replies += process_room(env, bus, room["room_id"], room)
     return replies
+
+
+def find_room(bus, rid):
+    for room in my_rooms(bus):
+        if room.get("room_id") == rid:
+            return room
+    return None
+
+
+class PushWorker(threading.Thread):
+    """One worker per room; signals are coalesced while a turn is running."""
+
+    def __init__(self, env, rid):
+        super().__init__(name="push-%s" % rid, daemon=True)
+        self.env = env
+        self.rid = rid
+        self.event = threading.Event()
+        self.guard = threading.Lock()
+        self.pending_seq = None
+        self.pending_created = None
+        self.pending_message_id = None
+
+    def signal(self, seq=None, created_at=None, message_id=None):
+        if seq is not None:
+            with self.guard:
+                self.pending_seq = max(self.pending_seq or 0, int(seq))
+                if created_at:
+                    self.pending_created = created_at
+                if message_id:
+                    self.pending_message_id = message_id
+        self.event.set()
+
+    def run(self):
+        bus = Bus(self.env)
+        log("push worker start %s" % self.rid)
+        while True:
+            self.event.wait()
+            self.event.clear()
+            # A short debounce lets a burst arrive in one read.
+            time.sleep(0.05)
+            with self.guard:
+                seq, created, message_id = self.pending_seq, self.pending_created, self.pending_message_id
+                self.pending_seq = self.pending_created = self.pending_message_id = None
+            try:
+                if message_id and PROCESSED.contains(message_id):
+                    # Already handled by another path (startup catch-up/poll).
+                    continue
+                if seq is not None and not has_cursor(self.rid):
+                    # First notification for a room: read exactly this message.
+                    set_cursor(self.rid, max(0, int(seq) - 1))
+                elif (seq is not None and get_cursor(self.rid) >= int(seq)
+                      and created_since_start(created)):
+                    # Message landed while startup was anchoring the room.
+                    set_cursor(self.rid, max(0, int(seq) - 1))
+                room = find_room(bus, self.rid)
+                if room is None:
+                    log("push for %s but room is not visible; skip" % self.rid)
+                    continue
+                process_room(self.env, bus, self.rid, room, wait=0)
+            except urllib.error.HTTPError as e:
+                log("push http %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:200]))
+                time.sleep(1)
+            except Exception as e:
+                log("push room %s error: %s" % (self.rid, e))
+                time.sleep(1)
+
+
+class PushHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, env, on_push):
+        self.env = env
+        self.push_path = push_path(env)
+        self.secret = push_secret(env)
+        self.on_push = on_push
+        super().__init__(address, PushHandler)
+
+
+class PushHandler(BaseHTTPRequestHandler):
+    server_version = "trae-bus-push/1.0"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _json(self, code, payload):
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/healthz", "/health"):
+            self._json(200, {"ok": True, "agent": self.server.env.get("BUS_AGENT_ID")})
+        else:
+            self._json(404, {"error": "not_found"})
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != self.server.push_path:
+            self._json(404, {"error": "not_found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > PUSH_MAX_BYTES:
+            self._json(413, {"error": "bad_length"})
+            return
+        body = self.rfile.read(length)
+        timestamp = self.headers.get("X-Bus-Timestamp", "")
+        signature = self.headers.get("X-Bus-Signature", "")
+        if not verify_push(self.server.secret, timestamp, signature, body):
+            log("push rejected: bad signature from %s" % (self.client_address[0],))
+            self._json(401, {"error": "bad_signature"})
+            return
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            self._json(400, {"error": "bad_json"})
+            return
+        if (not isinstance(payload, dict)
+                or payload.get("event") != "message.created"
+                or not payload.get("room_id")
+                or not payload.get("message_id")):
+            self._json(400, {"error": "bad_payload"})
+            return
+        # Acknowledge first, then wake the room worker.
+        self._json(202, {"ok": True})
+        try:
+            self.server.on_push(payload)
+        except Exception as e:
+            log("push dispatch error: %s" % e)
+
+
+class PushReceiver:
+    def __init__(self, env):
+        self.env = env
+        self.seen = SeenCache()
+        self.workers = {}
+        self.guard = threading.Lock()
+
+    def worker(self, rid):
+        with self.guard:
+            worker = self.workers.get(rid)
+            if worker is None or not worker.is_alive():
+                worker = PushWorker(self.env, rid)
+                worker.start()
+                self.workers[rid] = worker
+            return worker
+
+    def on_push(self, payload):
+        rid = str(payload.get("room_id") or "")
+        message_id = str(payload.get("message_id") or "")
+        sender = payload.get("sender") or {}
+        if not rid or not message_id:
+            return
+        if sender.get("id") == self.env["BUS_AGENT_ID"]:
+            return
+        if not self.seen.first(message_id):
+            log("push duplicate %s; ignore" % message_id)
+            return
+        seq = payload.get("seq")
+        try:
+            seq = int(seq) if seq is not None else None
+        except (TypeError, ValueError):
+            seq = None
+        log("push %s room=%s seq=%s" % (message_id, rid, seq))
+        self.worker(rid).signal(seq, payload.get("created_at"), message_id)
+
+
+def fallback_loop(env):
+    interval = cfg_int(env, "BUS_PULL_INTERVAL", 60, 5, 3600)
+    while True:
+        try:
+            poll_once(env)
+        except urllib.error.HTTPError as e:
+            log("fallback http %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:200]))
+        except Exception as e:
+            log("fallback poll error: %s" % e)
+        time.sleep(interval)
+
+
+def receive(env):
+    bus = Bus(env)
+    bind = (env.get("BUS_PUSH_BIND") or "127.0.0.1").strip()
+    port = as_int(env, "BUS_PUSH_PORT", 8789, 1, 65535)
+    if not push_secret(env):
+        log("WARNING: no push secret (BUS_PUSH_SECRET/BUS_ACCESS_KEY/BUS_TOKEN); "
+            "every push will be rejected")
+
+    # Anchor rooms that have never been seen before so a fresh install never
+    # answers historical messages, then catch up rooms that already have one.
+    try:
+        rooms = my_rooms(bus)
+    except Exception as e:
+        log("initial room discovery failed: %s" % e)
+        rooms = []
+    for room in rooms:
+        rid = room["room_id"]
+        if has_cursor(rid):
+            continue
+        try:
+            latest = bus.call("get_latest_id", {"room_id": rid}).get("seq") or 0
+            set_cursor(rid, int(latest))
+            log("anchor %s seq=%s" % (rid, latest))
+        except Exception as e:
+            log("anchor %s failed: %s" % (rid, e))
+
+    receiver = PushReceiver(env)
+    server = PushHTTPServer((bind, port), env, receiver.on_push)
+    path = push_path(env)
+    log("push receiver listening on http://%s:%s%s agent=%s"
+        % (bind, port, path, env["BUS_AGENT_ID"]))
+
+    if env.get("BUS_PULL_FALLBACK", "0").strip() == "1":
+        interval = cfg_int(env, "BUS_PULL_INTERVAL", 60, 5, 3600)
+        threading.Thread(target=fallback_loop, args=(env,),
+                         name="pull-fallback", daemon=True).start()
+        log("pull fallback enabled every %ss" % interval)
+
+    if env.get("BUS_CATCHUP_ON_START", "1").strip() != "0":
+        def catchup():
+            for room in rooms:
+                try:
+                    process_room(env, bus, room["room_id"], room, wait=0)
+                except Exception as e:
+                    log("catchup %s failed: %s" % (room["room_id"], e))
+
+        # Serve pushes immediately; catch-up shares the per-room locks.
+        threading.Thread(target=catchup, name="catchup", daemon=True).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+    return 0
 
 
 def enroll():
@@ -726,6 +1120,15 @@ def enroll():
             print("trae token 缺失或过短，已重新生成")
         else:
             print("trae 已存在，复用原 token（不轮换）")
+
+    push_port = os.environ.get("TRAE_PUSH_PORT", "8789")
+    push_url = os.environ.get("TRAE_PUSH_URL", "http://127.0.0.1:%s/push" % push_port)
+    if os.environ.get("TRAE_PUSH_URL"):
+        entry.pop("callback_socket", None)
+        entry["callback_url"] = push_url
+    elif not entry.get("callback_url") and not entry.get("callback_socket"):
+        entry["callback_url"] = push_url
+    print("push 回调：%s" % entry.get("callback_url"))
 
     out = json.dumps(agents, ensure_ascii=False, indent=2) + "\n"
     if out != original:
@@ -772,6 +1175,11 @@ def enroll():
             "BUS_SERVICE=mcp-agent-group-bus",
             "BUS_HEALTH_URL=%s/healthz" % bus_url,
             "TRAE_WAIT_SECONDS=5",
+            "BUS_PUSH_BIND=127.0.0.1",
+            "BUS_PUSH_PORT=%s" % push_port,
+            "BUS_PUSH_PATH=/push",
+            "BUS_PULL_FALLBACK=0",
+            "BUS_PULL_INTERVAL=60",
         ]
     )
     BUS_ENV.parent.mkdir(parents=True, exist_ok=True)
@@ -814,7 +1222,7 @@ def acquire_lock():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["enroll", "poll", "serve"])
+    ap.add_argument("mode", choices=["enroll", "receive", "poll", "serve"])
     a = ap.parse_args()
     if a.mode == "enroll":
         return enroll()
@@ -826,9 +1234,13 @@ def main():
 
     lock = acquire_lock()
     if lock is None:
-        log("another trae poll is running; skip")
+        log("another trae listener is running; skip")
         return 0
     try:
+        if a.mode == "receive":
+            log("receive start url=%s agent=%s"
+                % (env["BUS_URL"], env["BUS_AGENT_ID"]))
+            return receive(env)
         if a.mode == "serve":
             log("serve start url=%s agent=%s" % (env["BUS_URL"], env["BUS_AGENT_ID"]))
             while True:

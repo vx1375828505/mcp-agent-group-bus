@@ -59,6 +59,38 @@ export function validateSlug(value: string, field: string): string {
   return value;
 }
 
+function parseCallbackUrl(raw: unknown, index: number): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string") {
+    throw new BusError("INVALID_ARGUMENT", `BUS_AGENTS[${index}].callback_url must be a string`);
+  }
+  const value = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new BusError("INVALID_ARGUMENT", `BUS_AGENTS[${index}].callback_url is not a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `BUS_AGENTS[${index}].callback_url must use http or https`,
+    );
+  }
+  return parsed.toString();
+}
+
+function parseCallbackSocket(raw: unknown, index: number): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !raw.trim().startsWith("/")) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `BUS_AGENTS[${index}].callback_socket must be an absolute unix socket path`,
+    );
+  }
+  return raw.trim();
+}
+
 function parseAgents(raw: string): AgentConfig[] {
   let parsed: unknown;
   try {
@@ -83,6 +115,10 @@ function parseAgents(raw: string): AgentConfig[] {
     const id = typeof item.id === "string" ? item.id.trim() : "";
     const name = typeof item.name === "string" ? item.name.trim() : "";
     const token = typeof item.token === "string" ? item.token.trim() : "";
+    const callbackUrl = parseCallbackUrl(item.callback_url, index);
+    const callbackSocket = parseCallbackSocket(item.callback_socket, index);
+    const callbackSecret =
+      typeof item.callback_secret === "string" ? item.callback_secret.trim() : "";
 
     validateSlug(id, `BUS_AGENTS[${index}].id`);
     if (id === HUMAN_ID) {
@@ -97,6 +133,18 @@ function parseAgents(raw: string): AgentConfig[] {
         `BUS_AGENTS[${index}].token must be empty or at least 16 characters`,
       );
     }
+    if (callbackUrl && callbackSocket) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `BUS_AGENTS[${index}] must set only one of callback_url or callback_socket`,
+      );
+    }
+    if (callbackSecret && callbackSecret.length < 16) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `BUS_AGENTS[${index}].callback_secret must be empty or at least 16 characters`,
+      );
+    }
     if (seenIds.has(id)) {
       throw new BusError("INVALID_ARGUMENT", `duplicate agent id: ${id}`);
     }
@@ -105,7 +153,14 @@ function parseAgents(raw: string): AgentConfig[] {
     }
     seenIds.add(id);
     if (token) seenTokens.add(token);
-    return { id, name, token };
+    return {
+      id,
+      name,
+      token,
+      ...(callbackUrl ? { callbackUrl } : {}),
+      ...(callbackSocket ? { callbackSocket } : {}),
+      ...(callbackSecret ? { callbackSecret } : {}),
+    };
   });
 }
 
@@ -155,6 +210,14 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     throw new BusError(
       "INVALID_ARGUMENT",
       "BUS_AUTH_MODE=password requires every agent token to be at least 16 characters",
+    );
+  }
+  for (const agent of agents) {
+    if (!agent.callbackUrl && !agent.callbackSocket) continue;
+    if (agent.callbackSecret || accessKey || agent.token.length >= 16) continue;
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `agent ${agent.id} registers a callback but has no signing secret: set callback_secret, BUS_ACCESS_KEY or a token of at least 16 characters`,
     );
   }
 
@@ -231,6 +294,35 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     ),
     publicBaseUrl: optional("BUS_PUBLIC_BASE_URL")?.replace(/\/+$/, ""),
     maxBodyBytes: 1024 * 1024,
+    pushEnabled: parseBoolean("BUS_PUSH_ENABLED", optional("BUS_PUSH_ENABLED"), true),
+    pushTimeoutMs: parseInteger(
+      "BUS_PUSH_TIMEOUT_MS",
+      optional("BUS_PUSH_TIMEOUT_MS"),
+      2_500,
+      200,
+      10_000,
+    ),
+    pushMaxAttempts: parseInteger(
+      "BUS_PUSH_MAX_ATTEMPTS",
+      optional("BUS_PUSH_MAX_ATTEMPTS"),
+      4,
+      1,
+      10,
+    ),
+    pushBaseDelayMs: parseInteger(
+      "BUS_PUSH_BASE_DELAY_MS",
+      optional("BUS_PUSH_BASE_DELAY_MS"),
+      500,
+      10,
+      60_000,
+    ),
+    pushMaxDelayMs: parseInteger(
+      "BUS_PUSH_MAX_DELAY_MS",
+      optional("BUS_PUSH_MAX_DELAY_MS"),
+      8_000,
+      50,
+      600_000,
+    ),
   };
 }
 

@@ -35,6 +35,15 @@ Environment:
   BUS_ATTACHMENT_RETENTION_DAYS  Cleanup retention (default 30)
   BUS_ATTACHMENT_KEEP_ORIGINAL   Keep original images (default false)
   BUS_PUBLIC_BASE_URL   Public origin used in attachment URLs (optional)
+  BUS_PUSH_ENABLED      Enable callback pushes (default true)
+  BUS_PUSH_TIMEOUT_MS   Per-attempt callback timeout (default 2500)
+  BUS_PUSH_MAX_ATTEMPTS Total attempts per delivery (default 4)
+  BUS_PUSH_BASE_DELAY_MS  First retry delay (default 500, doubles each retry)
+  BUS_PUSH_MAX_DELAY_MS   Retry delay cap (default 8000)
+
+Agent callback (agents.json):
+  callback_url / callback_socket   Local HTTP endpoint or unix socket path
+  callback_secret                  Optional signing secret (defaults to BUS_ACCESS_KEY, then token)
 
 HTTP headers:
   Authorization: Bearer <agent token>
@@ -142,6 +151,11 @@ async function main(): Promise<void> {
 
   const shutdown = (server?: Server) => {
     const done = () => {
+      try {
+        service.close();
+      } catch {
+        // ignore push dispatcher close errors during shutdown
+      }
       try {
         store.close();
       } catch {

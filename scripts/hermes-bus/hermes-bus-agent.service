@@ -1,5 +1,5 @@
 [Unit]
-Description=Hermes bus member listener (1:1)
+Description=Hermes bus push receiver (resident)
 After=network-online.target
 Wants=network-online.target
 
@@ -10,7 +10,7 @@ Group=hermes-bus
 Environment=HERMES_BUS_HOME=/opt/hermes-bus
 Environment=HERMES_HOME=/opt/hermes-bus/hermes-home
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 /opt/hermes-bus/bin/hermes_bus.py serve
+ExecStart=/usr/bin/python3 /opt/hermes-bus/bin/hermes_bus.py receive
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
