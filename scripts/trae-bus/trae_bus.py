@@ -18,10 +18,12 @@ modes:
           never run this mode.
 """
 import argparse
+import email.utils
 import fcntl
 import hashlib
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -102,6 +104,201 @@ def as_int(env, key, default, low, high):
     except ValueError:
         return default
     return max(low, min(high, value))
+
+
+# ---------------------------------------------------------------------------
+# Model-call resilience
+#
+# The model provider can answer HTTP 429 or 5xx, or the network can drop a
+# connection.  Retry those with jittered backoff (honouring Retry-After when
+# present) and fail fast on permanent 4xx errors.  A process-local throttle is
+# available as an opt-in switch; it is off by default so it never slows a
+# normal conversation.
+# ---------------------------------------------------------------------------
+
+MODEL_PREFIX = "TRAE_MODEL"
+MODEL_STATUS_RE = re.compile(
+    r'(?:\bhttp(?:/\d(?:\.\d)?)?\b|\bstatus(?:_code)?\b|["\']status["\'])'
+    r"\D{0,12}([1-5]\d{2})\b",
+    re.I,
+)
+BARE_429_RE = re.compile(r"(?<![\w.])429(?![\w.])")
+BARE_5XX_RE = re.compile(r"(?<![\w.])(5\d{2})(?![\w.])")
+SERVER_ERROR_TEXT = (
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "server error",
+    "temporarily unavailable",
+    "overloaded",
+)
+RETRY_AFTER_MS_RE = re.compile(r'"?retry[_-]?after[_-]?ms"?\s*[:=]\s*(\d+)', re.I)
+RETRY_AFTER_SEC_RE = re.compile(
+    r'"?retry[_-]?after(?:[_-]?(?:seconds|secs|s))?"?\s*[:=]\s*(\d+(?:\.\d+)?)', re.I
+)
+RETRY_AFTER_DATE_RE = re.compile(
+    r"retry[\s_-]*after\s*[:=]?\s*([A-Z][a-z]{2},\s*\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}[^\n]*)",
+    re.I,
+)
+NETWORK_ERRORS = (
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "remote end closed",
+    "remote disconnected",
+    "broken pipe",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "getaddrinfo failed",
+    "nodename nor servname",
+    "operation timed out",
+    "read timed out",
+    "connect timeout",
+    "timed out",
+    "econnreset",
+    "econnrefused",
+    "etimedout",
+    "ssl error",
+    "sslerror",
+    "certificate verify failed",
+    "incompleteread",
+)
+
+
+def cfg_str(env, key, default=""):
+    return (os.environ.get(key) or env.get(key) or default).strip()
+
+
+def cfg_int(env, key, default, low, high):
+    raw = cfg_str(env, key, "")
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
+def cfg_float(env, key, default, low, high):
+    raw = cfg_str(env, key, "")
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
+class ModelRateLimiter:
+    """Optional process-local sliding-window throttle.
+
+    Off by default (`*_MODEL_RATE_LIMIT=0`); retry/backoff protects normal
+    conversations.  When enabled it is *in-process*: all rooms handled by this
+    invocation share one window.  Because the Trae poller, Hermes serve and
+    Hermes patrol are separate processes, the account rate is the sum of their
+    limits; if you enable it for both bridges, split the provider's 20/min
+    across processes (for example 10 each) so the total stays under the cap.
+    """
+
+    def __init__(self, env, prefix="TRAE_MODEL"):
+        self.limit = cfg_int(env, prefix + "_RATE_LIMIT", 0, 0, 100000)
+        self.window = cfg_float(env, prefix + "_RATE_WINDOW", 60.0, 1.0, 3600.0)
+        self._calls = []
+
+    def acquire(self):
+        if self.limit <= 0:
+            return
+        while True:
+            now = time.time()
+            # A single poll invocation is one thread; no lock needed here.
+            self._calls = [t for t in self._calls if 0 <= now - t < self.window]
+            if len(self._calls) < self.limit:
+                self._calls.append(now)
+                return
+            wait = max(0.05, min(self._calls[0] + self.window - now, self.window))
+            log("model throttle %s/min full; wait %.1fs" % (self.limit, wait))
+            time.sleep(wait)
+
+
+def parse_retry_after(text):
+    """Seconds to wait from a Retry-After header/field, or None."""
+    text = text or ""
+    match = RETRY_AFTER_MS_RE.search(text)
+    if match:
+        return float(match.group(1)) / 1000.0
+    match = RETRY_AFTER_SEC_RE.search(text)
+    if match:
+        return float(match.group(1))
+    match = RETRY_AFTER_DATE_RE.search(text)
+    if match:
+        try:
+            when = email.utils.parsedate_to_datetime(match.group(1).strip())
+            return max(0.0, when.timestamp() - time.time())
+        except Exception:
+            return None
+    return None
+
+
+def classify_model_failure(err, timed_out=False):
+    """Return {code, retryable, retry_after, http, reason} for a failed call."""
+    text = (err or "").strip()
+    low = text.lower()
+    if timed_out:
+        return {"code": "timeout", "retryable": True, "retry_after": None,
+                "http": True, "reason": text or "模型调用超时"}
+    statuses = [int(s) for s in MODEL_STATUS_RE.findall(text)]
+    code = None
+    if statuses:
+        # A 429 anywhere wins; otherwise the last explicit status is the cause.
+        code = 429 if 429 in statuses else statuses[-1]
+    elif BARE_429_RE.search(text):
+        code = 429
+    if code == 429 or "rate limit" in low or "too many requests" in low or "rate_limit" in low:
+        return {"code": 429, "retryable": True, "retry_after": parse_retry_after(text),
+                "http": True, "reason": text or "HTTP 429 rate limited"}
+    if code is not None and 500 <= code <= 599:
+        return {"code": code, "retryable": True, "retry_after": parse_retry_after(text),
+                "http": True, "reason": text or ("HTTP %d" % code)}
+    if code is None and BARE_5XX_RE.search(text):
+        return {"code": int(BARE_5XX_RE.search(text).group(1)), "retryable": True,
+                "retry_after": parse_retry_after(text), "http": True,
+                "reason": text or "HTTP 5xx"}
+    if code is None and any(needle in low for needle in SERVER_ERROR_TEXT):
+        return {"code": 503, "retryable": True, "retry_after": parse_retry_after(text),
+                "http": True, "reason": text or "HTTP 5xx"}
+    if code is not None and 400 <= code <= 499:
+        return {"code": code, "retryable": code in (408, 425),
+                "retry_after": parse_retry_after(text), "http": True,
+                "reason": text or ("HTTP %d" % code)}
+    if any(needle in low for needle in NETWORK_ERRORS):
+        return {"code": "network", "retryable": True, "retry_after": None,
+                "http": True, "reason": text or "网络错误"}
+    return {"code": "error", "retryable": False, "retry_after": None,
+            "http": False, "reason": text or "模型调用失败"}
+
+
+def model_retry_delay(failure, cfg, attempt):
+    """Retry-After first, otherwise exponential backoff with jitter."""
+    if failure.get("retry_after") is not None:
+        return max(0.0, float(failure["retry_after"]))
+    delay = min(cfg["max_delay"], cfg["base"] * (2 ** max(0, attempt - 1)))
+    return min(cfg["max_delay"], delay + random.uniform(0, delay * 0.25))
+
+
+def model_failure_message(failure, attempts, max_attempts, spent, budget_hit=False):
+    code = failure.get("code")
+    code_txt = ("HTTP %d" % code) if isinstance(code, int) else str(code or "error")
+    if budget_hit:
+        tag = "重试预算耗尽"
+    elif failure.get("retryable"):
+        tag = "重试耗尽"
+    else:
+        tag = "不可重试"
+    reason = " ".join((failure.get("reason") or "").split())
+    if len(reason) > 400:
+        reason = reason[-400:]
+    return "%s（%s，尝试 %d/%d 次，累计退避 %.1fs）：%s" % (
+        code_txt, tag, attempts, max_attempts, spent, reason)
 
 
 def rj(path, default):
@@ -221,7 +418,7 @@ def mentions_self(content, terms):
     return False
 
 
-def model(prompt, env):
+def _model_once(prompt, env):
     exe = os.environ.get("TRAE_MODEL_BIN") or shutil.which("hermes") or "/usr/local/bin/hermes"
     timeout = as_int(env, "TRAE_MODEL_TIMEOUT", 300, 30, 1800)
     max_turns = as_int(env, "TRAE_MAX_TURNS", 8, 1, 100)
@@ -244,13 +441,56 @@ def model(prompt, env):
             env=child_env,
         )
     except FileNotFoundError:
-        return "", "找不到 hermes CLI"
+        reason = "找不到 hermes CLI"
+        return "", reason, classify_model_failure(reason)
     except subprocess.TimeoutExpired:
-        return "", "模型调用超时(%ss)" % timeout
+        reason = "模型调用超时(%ss)" % timeout
+        return "", reason, classify_model_failure(reason, timed_out=True)
     out, err = clean(p.stdout), clean(p.stderr)
     if p.returncode != 0 and not out:
-        return "", "模型退出码 %s: %s" % (p.returncode, err[-800:])
-    return (out, "") if out else ("", err[-800:] or "模型没有输出")
+        reason = "模型退出码 %s: %s" % (p.returncode, err[-800:])
+        return "", reason, classify_model_failure(reason)
+    if out:
+        return out, "", None
+    reason = err[-800:] or "模型没有输出"
+    return "", reason, classify_model_failure(reason)
+
+
+def model(prompt, env):
+    """Run one model turn with bounded retry and optional throttling.
+
+    Transient failures (429, 5xx, connection reset/timeout) are retried with
+    Retry-After or jittered exponential backoff, capped by both attempt count
+    and a total backoff budget, so a stuck provider cannot block the poll lock
+    forever.  Permanent 4xx errors (400/401/403/404 ...) fail on the first try.
+    """
+    prefix = MODEL_PREFIX
+    cfg = {
+        "attempts": cfg_int(env, prefix + "_MAX_ATTEMPTS", 4, 1, 20),
+        "base": cfg_float(env, prefix + "_RETRY_BASE", 2.0, 0.0, 300.0),
+        "max_delay": cfg_float(env, prefix + "_RETRY_MAX", 30.0, 0.0, 600.0),
+        "budget": cfg_float(env, prefix + "_RETRY_BUDGET", 60.0, 0.0, 3600.0),
+    }
+    limiter = ModelRateLimiter(env, prefix)
+    spent, attempts, failure = 0.0, 0, None
+    for attempt in range(1, cfg["attempts"] + 1):
+        limiter.acquire()
+        attempts = attempt
+        out, err, failure = _model_once(prompt, env)
+        if not failure:
+            return out, err
+        if not failure.get("retryable") or attempt >= cfg["attempts"]:
+            break
+        delay = model_retry_delay(failure, cfg, attempt)
+        if spent + delay > cfg["budget"]:
+            err = model_failure_message(failure, attempts, cfg["attempts"], spent, budget_hit=True)
+            log("model retry budget exhausted: %s" % err)
+            return "", err
+        log("model call failed (%s); retry %d/%d in %.1fs"
+            % (failure.get("code"), attempt + 1, cfg["attempts"], delay))
+        time.sleep(delay)
+        spent += delay
+    return "", model_failure_message(failure, attempts, cfg["attempts"], spent)
 
 
 def send(bus, room, text, reply_to, trigger_id):
