@@ -111,9 +111,8 @@ def as_int(env, key, default, low, high):
 #
 # The model provider can answer HTTP 429 or 5xx, or the network can drop a
 # connection.  Retry those with jittered backoff (honouring Retry-After when
-# present) and fail fast on permanent 4xx errors.  A process-local throttle is
-# available as an opt-in switch; it is off by default so it never slows a
-# normal conversation.
+# present) and fail fast on permanent 4xx errors.  There is deliberately no
+# request throttle here.
 # ---------------------------------------------------------------------------
 
 MODEL_PREFIX = "TRAE_MODEL"
@@ -187,37 +186,6 @@ def cfg_float(env, key, default, low, high):
     except ValueError:
         return default
     return max(low, min(high, value))
-
-
-class ModelRateLimiter:
-    """Optional process-local sliding-window throttle.
-
-    Off by default (`*_MODEL_RATE_LIMIT=0`); retry/backoff protects normal
-    conversations.  When enabled it is *in-process*: all rooms handled by this
-    invocation share one window.  Because the Trae poller, Hermes serve and
-    Hermes patrol are separate processes, the account rate is the sum of their
-    limits; if you enable it for both bridges, split the provider's 20/min
-    across processes (for example 10 each) so the total stays under the cap.
-    """
-
-    def __init__(self, env, prefix="TRAE_MODEL"):
-        self.limit = cfg_int(env, prefix + "_RATE_LIMIT", 0, 0, 100000)
-        self.window = cfg_float(env, prefix + "_RATE_WINDOW", 60.0, 1.0, 3600.0)
-        self._calls = []
-
-    def acquire(self):
-        if self.limit <= 0:
-            return
-        while True:
-            now = time.time()
-            # A single poll invocation is one thread; no lock needed here.
-            self._calls = [t for t in self._calls if 0 <= now - t < self.window]
-            if len(self._calls) < self.limit:
-                self._calls.append(now)
-                return
-            wait = max(0.05, min(self._calls[0] + self.window - now, self.window))
-            log("model throttle %s/min full; wait %.1fs" % (self.limit, wait))
-            time.sleep(wait)
 
 
 def parse_retry_after(text):
@@ -457,7 +425,7 @@ def _model_once(prompt, env):
 
 
 def model(prompt, env):
-    """Run one model turn with bounded retry and optional throttling.
+    """Run one model turn with bounded retry.
 
     Transient failures (429, 5xx, connection reset/timeout) are retried with
     Retry-After or jittered exponential backoff, capped by both attempt count
@@ -471,10 +439,8 @@ def model(prompt, env):
         "max_delay": cfg_float(env, prefix + "_RETRY_MAX", 30.0, 0.0, 600.0),
         "budget": cfg_float(env, prefix + "_RETRY_BUDGET", 60.0, 0.0, 3600.0),
     }
-    limiter = ModelRateLimiter(env, prefix)
     spent, attempts, failure = 0.0, 0, None
     for attempt in range(1, cfg["attempts"] + 1):
-        limiter.acquire()
         attempts = attempt
         out, err, failure = _model_once(prompt, env)
         if not failure:

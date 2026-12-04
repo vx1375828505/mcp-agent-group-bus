@@ -67,7 +67,6 @@ class RetryCases:
             "RETRY_BASE": "0",
             "RETRY_MAX": "30",
             "RETRY_BUDGET": "60",
-            "RATE_LIMIT": "0",
         }.items():
             os.environ[self.prefix + "_" + key] = value
 
@@ -187,30 +186,6 @@ class TraeRetryTests(RetryCases, unittest.TestCase):
 
     def invoke(self):
         return self.module.model("hello", {"TRAE_MODEL_TIMEOUT": "5"})
-
-
-class ThrottleTests(unittest.TestCase):
-    """The throttle is an opt-in switch and must be off by default."""
-
-    def test_disabled_by_default(self):
-        limiter = TRAE.ModelRateLimiter({})
-        self.assertEqual(limiter.limit, 0)
-        started = time.monotonic()
-        for _ in range(50):
-            limiter.acquire()
-        self.assertLess(time.monotonic() - started, 0.2)
-
-    def test_enabled_limits_rate(self):
-        limiter = TRAE.ModelRateLimiter(
-            {"TRAE_MODEL_RATE_LIMIT": "2", "TRAE_MODEL_RATE_WINDOW": "0.3"}
-        )
-        started = time.monotonic()
-        limiter.acquire()
-        limiter.acquire()
-        self.assertLess(time.monotonic() - started, 0.15)
-        waited_from = time.monotonic()
-        limiter.acquire()
-        self.assertGreaterEqual(time.monotonic() - waited_from, 0.2)
 
 
 if __name__ == "__main__":

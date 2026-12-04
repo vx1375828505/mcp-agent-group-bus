@@ -239,8 +239,7 @@ SID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
 # The Hermes CLI can fail transiently: the model provider answers HTTP 429 or
 # 5xx, or the network drops a connection.  Retry those with jittered backoff
 # (honouring Retry-After when the upstream sends it) and fail fast on permanent
-# 4xx errors.  An optional process-local sliding window can also throttle
-# outbound calls; it is off by default and is only a safety switch.
+# 4xx errors.  There is deliberately no request throttle here.
 # ---------------------------------------------------------------------------
 
 MODEL_PREFIX = "HERMES_MODEL"
@@ -314,40 +313,6 @@ def cfg_float(env, key, default, low, high):
     except ValueError:
         return default
     return max(low, min(high, value))
-
-
-class ModelRateLimiter:
-    """Optional process-local sliding-window throttle shared by every room.
-
-    Disabled by default (`*_MODEL_RATE_LIMIT=0`): the retry logic alone is what
-    protects normal conversations.  When enabled, counting is deliberately
-    *in-process* and shared by all room worker threads in `serve`, so rooms do
-    not multiply the quota.  `serve`, `patrol` and the Trae bridge are separate
-    processes, so the real account rate is the sum of their limits: if you turn
-    this on for both bridges, set each limit so the total stays under the
-    provider's 20/min (for example 10 each).
-    """
-
-    def __init__(self, env, prefix="HERMES_MODEL"):
-        self.limit = cfg_int(env, prefix + "_RATE_LIMIT", 0, 0, 100000)
-        self.window = cfg_float(env, prefix + "_RATE_WINDOW", 60.0, 1.0, 3600.0)
-        self._calls = []
-        self._lock = threading.Lock()
-
-    def acquire(self):
-        if self.limit <= 0:
-            return
-        while True:
-            with self._lock:
-                now = time.time()
-                self._calls = [t for t in self._calls if 0 <= now - t < self.window]
-                if len(self._calls) < self.limit:
-                    self._calls.append(now)
-                    return
-                wait = self._calls[0] + self.window - now
-            wait = max(0.05, min(wait, self.window))
-            log("model throttle %s/min full; wait %.1fs" % (self.limit, wait))
-            time.sleep(wait)
 
 
 def parse_retry_after(text):
@@ -467,8 +432,7 @@ def hermes(prompt, timeout=300, session_id=None):
     Retry-After or jittered exponential backoff, capped by both attempt count
     and a total backoff budget, so a wedged upstream cannot stall the room
     queue forever.  Permanent 4xx errors (400/401/403/404 ...) fail on the
-    first try.  When the optional rate limiter is enabled, every attempt
-    (including retries) also respects the process-local per-minute quota.
+    first try.
 
     Hermes prints `session_id: <id>` on stderr in quiet mode. A mapped session
     can disappear when its SQLite state is deleted or corrupted; an unknown
@@ -483,10 +447,8 @@ def hermes(prompt, timeout=300, session_id=None):
         "max_delay": cfg_float(env, prefix + "_RETRY_MAX", 30.0, 0.0, 600.0),
         "budget": cfg_float(env, prefix + "_RETRY_BUDGET", 60.0, 0.0, 3600.0),
     }
-    limiter = ModelRateLimiter(env, prefix)
     spent, attempts, failure, sid = 0.0, 0, None, ""
     for attempt in range(1, cfg["attempts"] + 1):
-        limiter.acquire()
         attempts = attempt
         out, err, sid, failure = _hermes_once(prompt, timeout, session_id)
         if not failure:
