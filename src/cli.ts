@@ -26,6 +26,8 @@ Environment:
   BUS_PORT / PORT       HTTP port (default 8787)
   BUS_DB_PATH           SQLite path (default ./data/bus.db)
   BUS_DEFAULT_TOPIC     Default topic (default general)
+  BUS_BURST_LIMIT       Max consecutive messages per room+sender before a cooldown (default 5)
+  BUS_BURST_COOLDOWN_MS Burst cooldown in milliseconds (default 10000)
   BUS_TLS_CERT          TLS certificate path (optional)
   BUS_TLS_KEY           TLS private key path (optional)
   BUS_ATTACHMENT_DIR    Image directory (default ./data/attachments)

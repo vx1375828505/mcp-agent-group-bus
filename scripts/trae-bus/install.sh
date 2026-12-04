@@ -194,5 +194,5 @@ echo "注意：Trae 必须先是房间成员（网页里打开房间添加成员
 echo "验证：在网页单聊里发任意消息，或在群里发 '@Trae 助手 在吗'；"
 echo "     等一个轮询周期（≤30 秒）后看回复。"
 echo "日志：journalctl -u trae-bus-poll.service -n 50 --no-pager"
-echo "状态：$TRAE_DIR/state/{cursors,replied,turns}.json"
+echo "状态：$TRAE_DIR/state/{cursors,replied}.json"
 echo "============================================================"

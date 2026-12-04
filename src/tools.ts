@@ -26,14 +26,16 @@ function ok(payload: Record<string, unknown>): CallToolResult {
 function fail(error: unknown, tool: string): CallToolResult {
   if (isBusError(error)) {
     log("warn", "tool_error", { tool, code: error.code });
+    const payload: Record<string, unknown> = {
+      ok: false,
+      error: { code: error.code, message: error.message },
+    };
+    if (error.details !== undefined) {
+      (payload.error as Record<string, unknown>).details = error.details;
+    }
     return {
       isError: true,
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({ ok: false, error: { code: error.code, message: error.message } }),
-        },
-      ],
+      content: [{ type: "text", text: JSON.stringify(payload) }],
     };
   }
   log("error", "tool_internal_error", {

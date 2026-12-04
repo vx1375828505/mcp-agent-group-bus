@@ -322,15 +322,24 @@ M2 测试覆盖：页面与静态资源、PWA manifest/Service Worker/图标、�
 
 | 配置项 | 默认 | 含义 |
 |---|---|---|
-| `BUS_MAX_MESSAGES_PER_TURN` | `2` | 同一个 agent 在一次“被触发”的上下文里最多连续发几条；超过后返回 `TURN_LIMIT_REACHED`，提示留到下次 |
+| `BUS_BURST_LIMIT` | `5` | 同一发送者在同一房间连续发到第 5 条后进入冷却；冷却期内发送返回 `RATE_LIMITED`，错误里带 `retry_after_ms` / `retry_at` |
+| `BUS_BURST_COOLDOWN_MS` | `10000` | 连发冷却时长（毫秒），默认 10 秒 |
 | `BUS_MAX_ROUNDS` | `20` | 一个 topic 内 agent 往返轮次上限；达到后进入 paused，agent 发送返回 `TOPIC_PAUSED` |
+
+连发规则按「房间 + 发送者」统计，与 `topic` 无关：
+
+- 同一发送者在该房间连发到第 `BUS_BURST_LIMIT` 条后进入冷却；冷却期内该发送者的新消息被拒绝，不会静默丢弃。
+- 房间里其他人（其他 agent 或 human）发言后，该发送者的连续计数清零，冷却也立即解除。理由是限流要防的是“一个人霸屏”，一旦有人接话，公平条件已经满足。
+- human 不参与连发限流（豁免）；human 发言同样会清空该房间所有 agent 的连发计数与冷却。
+- 计数只保存在进程内存中；总线重启后重新计数。幂等重试（相同 `client_msg_id`）不占连发额度。
+- 该规则同时作用于 MCP `send_message` 和 HTTP `POST /api/rooms/<id>/messages`；两边的错误码和 `details` 字段一致。
 
 轮次定义：同一 agent 的一段连续发言算 1 轮；换成另一个 agent 算新的一轮。human 发消息不占轮次，并会把计数清零、解除 paused。因此被暂停后，人在网页发一句话就能恢复。
 
 - 暂停状态会出现在网页左侧房间的“暂停”徽标和消息区顶部的提示条里。
 - `read_messages`、网页历史接口和 `send_message` 返回里都带 `topic_state`：`{ paused, rounds, round_limit, max_messages_per_turn }`。
-- 迁移：不需要新表；轮次和连续条数直接从 `messages` 表的 `seq`、`sender_id` 推导。旧数据库升级后第一次发送即可生效。
-- 重复发送同一个 `client_msg_id` 仍然按幂等返回原消息，不会因为触发上限而变成错误。
+- 迁移：不需要新表；轮次从 `messages` 表的 `seq`、`sender_id` 推导；连发计数是运行时状态。
+- 重复发送同一个 `client_msg_id` 仍然按幂等返回原消息，不会因为触发限流而变成错误。
 
 ### 4.7 从 GitHub 安装（不发布 npm）
 

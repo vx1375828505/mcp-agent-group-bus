@@ -109,15 +109,85 @@ function roomNotFound(): BusError {
   return new BusError("NOT_FOUND", "room not found", 404);
 }
 
+const BURST_KEY_SEP = "\u0000";
+
+type BurstState = { count: number; cooldownUntil: number };
+
+/**
+ * 总线级连发限流：按「房间 + 发送者」统计连续条数。
+ *
+ * - 发送者在该房间连发达到 limit 条后进入 cooldownMs 冷却；冷却期内的发送被拒绝，
+ *   并返回 retry_after_ms / retry_at，避免调用方盲目重试。
+ * - 其他人（含 human）在该房间发言后，该发送者的计数与冷却一起清空。
+ *   理由是限流要防的是“一个人霸屏”，一旦有人接话，公平条件已满足。
+ * - 计数只存在内存中：限流是运行时保护，不是审计数据，进程重启后重新计数。
+ */
+class BurstLimiter {
+  private readonly states = new Map<string, BurstState>();
+
+  constructor(
+    private readonly limit: number,
+    private readonly cooldownMs: number,
+  ) {}
+
+  private key(roomId: string, senderId: string): string {
+    return `${roomId}${BURST_KEY_SEP}${senderId}`;
+  }
+
+  check(
+    roomId: string,
+    senderId: string,
+    now: number,
+  ): { retryAfterMs: number; retryAt: string } | null {
+    const key = this.key(roomId, senderId);
+    const state = this.states.get(key);
+    if (!state) return null;
+    if (now < state.cooldownUntil) {
+      const retryAfterMs = state.cooldownUntil - now;
+      return { retryAfterMs, retryAt: new Date(state.cooldownUntil).toISOString() };
+    }
+    // 冷却已走完：清掉旧窗口，允许重新开始计数。
+    if (state.cooldownUntil > 0) this.states.delete(key);
+    return null;
+  }
+
+  record(roomId: string, senderId: string, now: number): void {
+    const key = this.key(roomId, senderId);
+    const state = this.states.get(key) ?? { count: 0, cooldownUntil: 0 };
+    state.count += 1;
+    if (state.count >= this.limit) {
+      state.cooldownUntil = now + this.cooldownMs;
+    }
+    this.states.set(key, state);
+  }
+
+  resetOthers(roomId: string, currentSenderId: string): void {
+    const prefix = `${roomId}${BURST_KEY_SEP}`;
+    const keep = `${prefix}${currentSenderId}`;
+    for (const key of this.states.keys()) {
+      if (key.startsWith(prefix) && key !== keep) this.states.delete(key);
+    }
+  }
+
+  resetRoom(roomId: string): void {
+    const prefix = `${roomId}${BURST_KEY_SEP}`;
+    for (const key of this.states.keys()) {
+      if (key.startsWith(prefix)) this.states.delete(key);
+    }
+  }
+}
+
 export class MessageService {
   private readonly store: MessageStore;
   private readonly config: BusConfig;
   private readonly attachments?: AttachmentService;
+  private readonly burst: BurstLimiter;
 
   constructor(store: MessageStore, config: BusConfig, attachments?: AttachmentService) {
     this.store = store;
     this.config = config;
     this.attachments = attachments;
+    this.burst = new BurstLimiter(config.burstLimit, config.burstCooldownMs);
   }
 
   // 人类（网页鉴权后的身份）始终是每个会话的成员；agent 必须显式存在于 room_members。
@@ -460,13 +530,17 @@ export class MessageService {
           { rounds: current.rounds, round_limit: current.round_limit },
         );
       }
-      const burst = this.store.countConsecutiveMessages(roomId, topicId, sender.id);
-      if (burst >= this.config.maxMessagesPerTurn) {
+      const burst = this.burst.check(roomId, sender.id, Date.now());
+      if (burst) {
         throw new BusError(
-          "TURN_LIMIT_REACHED",
-          `turn limit reached: this agent already sent ${burst} messages; wait for the next trigger`,
+          "RATE_LIMITED",
+          `rate limited: ${this.config.burstLimit} consecutive messages in this room; retry in ${Math.ceil(burst.retryAfterMs / 1000)}s`,
           429,
-          { limit: this.config.maxMessagesPerTurn, sent: burst },
+          {
+            limit: this.config.burstLimit,
+            retry_after_ms: burst.retryAfterMs,
+            retry_at: burst.retryAt,
+          },
         );
       }
     }
@@ -500,6 +574,15 @@ export class MessageService {
       return { ...resolved, topic_state: this.topicState(roomId, topicId) };
     }
 
+    const sentAt = Date.now();
+    if (sender.id === HUMAN_ID) {
+      // human 是“其他人”里最明确的一种：发言即清空全房间的连发窗口。
+      this.burst.resetRoom(roomId);
+    } else {
+      this.burst.record(roomId, sender.id, sentAt);
+      this.burst.resetOthers(roomId, sender.id);
+    }
+
     return {
       message: this.toMessage(row),
       deduplicated: false,
@@ -521,7 +604,7 @@ export class MessageService {
       paused: rounds >= this.config.maxRounds,
       rounds,
       round_limit: this.config.maxRounds,
-      max_messages_per_turn: this.config.maxMessagesPerTurn,
+      max_messages_per_turn: this.config.burstLimit,
     };
   }
 

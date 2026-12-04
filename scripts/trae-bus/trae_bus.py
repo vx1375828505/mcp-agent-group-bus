@@ -38,7 +38,6 @@ BUS_ENV = BASE / "bus.env"
 HOME = BASE / "trae-home"
 CURSOR = STATE / "cursors.json"
 REPLIED = STATE / "replied.json"
-TURNS = STATE / "turns.json"
 LOGF = STATE / "agent.log"
 LOCKF = STATE / "poll.lock"
 
@@ -83,8 +82,6 @@ def load_env():
         "BUS_SERVICE",
         "BUS_HEALTH_URL",
         "TRAE_WAIT_SECONDS",
-        "TRAE_AGENT_REPLY_LIMIT",
-        "TRAE_GROUP_AGENT_REPLY_LIMIT",
         "TRAE_MODEL_TIMEOUT",
         "TRAE_MAX_TURNS",
         "TRAE_MENTION_ALIASES",
@@ -273,6 +270,29 @@ def send(bus, room, text, reply_to, trigger_id):
     )
 
 
+RETRY_AFTER_RE = re.compile(r'"retry_after_ms"\s*:\s*(\d+)')
+
+
+def send_with_retry(bus, room, text, reply_to, trigger_id):
+    """Send once; on a bus burst cooldown wait retry_after_ms and retry once.
+
+    The bus owns the 5-message / 10-second burst rule, so this listener keeps
+    no per-turn counter of its own.  client_msg_id makes the retry idempotent.
+    """
+    for attempt in (0, 1):
+        try:
+            send(bus, room, text, reply_to, trigger_id)
+            return
+        except Exception as e:
+            if "RATE_LIMITED" not in str(e) or attempt:
+                raise
+            match = RETRY_AFTER_RE.search(str(e))
+            wait = int(match.group(1)) / 1000.0 if match else 10.0
+            wait = max(0.5, min(wait + 0.2, 15.0))
+            log("bus rate limited in %s; retry in %.1fs" % (room, wait))
+            time.sleep(wait)
+
+
 def room_scene(room):
     return "群聊" if (room or {}).get("kind") == "group" else "单聊"
 
@@ -294,8 +314,8 @@ def build_prompt(rid, room, peer, body):
     name = (peer or {}).get("name") or (peer or {}).get("id") or "对方"
     if group:
         scene_rule = (
-            "这是群聊。你只因为被 @ 或点名提到才回复；回答这次点名即可，"
-            "不要主动开启新话题，不要连续追问，也不要替其他成员表态。"
+            "这是群聊。你只因为被 @ 或点名提到才回复；可以围绕这次点名连续回应对方，"
+            "需要对方接话就直接称呼对方名字，不要替其他成员表态。"
         )
     else:
         scene_rule = "这是单聊。对方发来的消息都直接回答。"
@@ -345,8 +365,6 @@ def poll_once(env):
     bus = Bus(env)
     self_id = env["BUS_AGENT_ID"]
     wait = as_int(env, "TRAE_WAIT_SECONDS", 5, 0, 25)
-    agent_limit = as_int(env, "TRAE_AGENT_REPLY_LIMIT", 3, 0, 100)
-    group_limit = as_int(env, "TRAE_GROUP_AGENT_REPLY_LIMIT", min(agent_limit, 1), 0, 100)
     extra_aliases = env.get("TRAE_MENTION_ALIASES", "")
 
     rooms = my_rooms(bus)
@@ -356,7 +374,6 @@ def poll_once(env):
 
     cursors = rj(CURSOR, {})
     replied = replied_ids()
-    turns = rj(TURNS, {})
     replies = 0
 
     for room in rooms:
@@ -394,13 +411,10 @@ def poll_once(env):
             log("only own messages in %s; skip seq<=%s" % (rid, nxt))
             continue
 
-        # A human message is a new turn and resets the burst counter.  This is
-        # only about the cap; whether a message is eligible to be answered is
-        # decided by mention rules for every sender kind alike.
-        if any((m.get("sender") or {}).get("kind") == "human" for m in others):
-            if turns.get(rid):
-                turns[rid] = 0
-                wj(TURNS, turns)
+        # Whether a message is eligible to be answered is decided by mention
+        # rules for every sender kind alike.  The bus owns the consecutive
+        # burst limit and resets it whenever another member speaks, so this
+        # listener keeps no per-turn counter of its own.
 
         group = room.get("kind") == "group"
         if group:
@@ -432,17 +446,6 @@ def poll_once(env):
         trigger = fresh[-1]
         sender = trigger.get("sender") or {}
         sender_kind = sender.get("kind") or "agent"
-        if sender_kind == "agent":
-            limit = group_limit if group else agent_limit
-            used = int(turns.get(rid, 0))
-            if used >= limit:
-                cursors[rid] = nxt
-                wj(CURSOR, cursors)
-                log(
-                    "burst capped %s turns=%s/%s; skip seq<=%s"
-                    % (rid, used, limit, nxt)
-                )
-                continue
 
         body = "\n\n".join((m.get("content") or "").strip() for m in fresh)[:12000]
         prompt = build_prompt(rid, room, sender, body)
@@ -454,14 +457,14 @@ def poll_once(env):
         if err and not answer:
             answer = "模型调用失败：%s" % err
         try:
-            send(bus, rid, answer, trigger.get("message_id"), trigger.get("message_id"))
+            send_with_retry(bus, rid, answer, trigger.get("message_id"), trigger.get("message_id"))
         except Exception as e:
             text = str(e)
             if "CLIENT_MSG_ID_CONFLICT" in text:
                 log("reply already sent (client_msg_id) %s seq=%s" % (rid, trigger.get("seq")))
-            elif "TURN_LIMIT_REACHED" in text or "TOPIC_PAUSED" in text:
+            elif "RATE_LIMITED" in text or "TOPIC_PAUSED" in text:
                 # The bus itself stopped us; advancing the cursor avoids a
-                # retry every timer tick.  A human message will resume the topic.
+                # retry every timer tick.  A cooldown or human message resumes.
                 log("bus capped send %s seq=%s: %s" % (rid, trigger.get("seq"), text[:200]))
                 cursors[rid] = nxt
                 wj(CURSOR, cursors)
@@ -473,11 +476,6 @@ def poll_once(env):
         ids = [m.get("message_id") for m in fresh if m.get("message_id")]
         remember_replies(ids)
         replied.update(ids)
-        if sender_kind == "agent":
-            turns[rid] = int(turns.get(rid, 0)) + 1
-        else:
-            turns[rid] = 0
-        wj(TURNS, turns)
         cursors[rid] = nxt
         wj(CURSOR, cursors)
         replies += 1
@@ -568,8 +566,6 @@ def enroll():
             "BUS_SERVICE=mcp-agent-group-bus",
             "BUS_HEALTH_URL=%s/healthz" % bus_url,
             "TRAE_WAIT_SECONDS=5",
-            "TRAE_AGENT_REPLY_LIMIT=3",
-            "TRAE_GROUP_AGENT_REPLY_LIMIT=1",
         ]
     )
     BUS_ENV.parent.mkdir(parents=True, exist_ok=True)

@@ -192,12 +192,19 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     agents,
     defaultAgent,
     defaultTopic: optional("BUS_DEFAULT_TOPIC") ?? "general",
-    maxMessagesPerTurn: parseInteger(
-      "BUS_MAX_MESSAGES_PER_TURN",
-      optional("BUS_MAX_MESSAGES_PER_TURN"),
-      2,
+    burstLimit: parseInteger(
+      "BUS_BURST_LIMIT",
+      optional("BUS_BURST_LIMIT"),
+      5,
       1,
       100,
+    ),
+    burstCooldownMs: parseInteger(
+      "BUS_BURST_COOLDOWN_MS",
+      optional("BUS_BURST_COOLDOWN_MS"),
+      10_000,
+      1,
+      3_600_000,
     ),
     maxRounds: parseInteger("BUS_MAX_ROUNDS", optional("BUS_MAX_ROUNDS"), 20, 1, 1000),
     tlsCertPath,

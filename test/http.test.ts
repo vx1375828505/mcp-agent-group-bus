@@ -23,7 +23,8 @@ const config: BusConfig = {
   agents: [agentA, agentB],
   defaultAgent: agentA,
   defaultTopic: "general",
-  maxMessagesPerTurn: 100,
+  burstLimit: 100,
+  burstCooldownMs: 10_000,
   maxRounds: 1000,
   maxBodyBytes: 1024 * 1024,
   attachmentDir: "./data/attachments",
@@ -404,5 +405,47 @@ describe("MCP room isolation", () => {
     });
     expect(join.status).toBe(403);
     expect(store!.isRoomMember("grp_private", agentB.id)).toBe(false);
+  });
+});
+
+describe("bus burst rate limiting over both send paths", () => {
+  it("returns the same RATE_LIMITED error shape on MCP and /api", async () => {
+    await stopServer();
+    await startServer({ burstLimit: 2, burstCooldownMs: 60_000 });
+    seedRoom("main", [agentA]);
+
+    await callTool(tokenA, "send_message", { room_id: "main", content: "one" });
+    await callTool(tokenA, "send_message", { room_id: "main", content: "two" });
+
+    const httpResponse = await fetch(`${baseUrl}/api/rooms/main/messages`, {
+      method: "POST",
+      headers: { ...tokenA, "content-type": "application/json" },
+      body: JSON.stringify({ content: "three" }),
+    });
+    expect(httpResponse.status).toBe(429);
+    const httpBody = (await httpResponse.json()) as {
+      error: {
+        code: string;
+        message: string;
+        details: { limit: number; retry_after_ms: number; retry_at: string };
+      };
+    };
+    expect(httpBody.error.code).toBe("RATE_LIMITED");
+    expect(httpBody.error.details.limit).toBe(2);
+    expect(httpBody.error.details.retry_after_ms).toBeGreaterThan(0);
+    expect(httpBody.error.details.retry_after_ms).toBeLessThanOrEqual(60_000);
+
+    const mcp = await callToolRaw(tokenA, "send_message", {
+      room_id: "main",
+      content: "four",
+    });
+    expect(mcp.isError).toBe(true);
+    const mcpBody = JSON.parse(mcp.content![0].text) as {
+      error: { code: string; details: { limit: number; retry_after_ms: number } };
+    };
+    expect(mcpBody.error.code).toBe("RATE_LIMITED");
+    expect(mcpBody.error.details.limit).toBe(2);
+    expect(mcpBody.error.details.retry_after_ms).toBeGreaterThan(0);
+    expect(store!.count("main", "general")).toBe(2);
   });
 });

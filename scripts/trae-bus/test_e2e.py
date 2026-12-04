@@ -212,8 +212,9 @@ def main():
         BUS_PORT=str(port),
         BUS_DB_PATH=str(work / "bus.db"),
         BUS_DEFAULT_TOPIC="general",
-        BUS_MAX_MESSAGES_PER_TURN="2",
-        BUS_MAX_ROUNDS="20",
+        BUS_BURST_LIMIT="5",
+        BUS_BURST_COOLDOWN_MS="1000",
+        BUS_MAX_ROUNDS="100",
         BUS_AUTH_MODE="password",
         BUS_ACCESS_KEY=ACCESS_KEY,
         BUS_AGENTS=json.dumps(
@@ -242,8 +243,6 @@ def main():
         BUS_TOKEN=TRAE_TOKEN,
         BUS_ACCESS_KEY=ACCESS_KEY,
         TRAE_WAIT_SECONDS="0",
-        TRAE_AGENT_REPLY_LIMIT="3",
-        TRAE_GROUP_AGENT_REPLY_LIMIT="1",
         TRAE_MODEL_TIMEOUT="30",
         TRAE_MAX_TURNS="2",
         STUB_LOG=str(stub_log),
@@ -302,17 +301,14 @@ def main():
         run_poll(worker_env)
         check("不回复自己发的消息", len(stub_replies(base, group)) == before)
 
-        # 6. 连发封顶：群聊里同一轮连续点名只回一次；人类消息重置。
-        peer.send(cap_group, "@Trae 助手 第一次")
-        run_poll(worker_env)
-        peer.send(cap_group, "@Trae 助手 第二次")
-        run_poll(worker_env)
-        peer.send(cap_group, "@Trae 助手 第三次")
-        run_poll(worker_env)
-        check("群聊连续点名封顶为 1 次", len(stub_replies(base, cap_group)) == 1)
+        # 6. 群聊被点名后不再限制为 1 次；总线只在真正连发 5 条后才冷却。
+        for index in range(1, 4):
+            peer.send(cap_group, "@Trae 助手 第 %s 次" % index)
+            run_poll(worker_env)
+        check("群聊连续点名都会回复（不再封顶为 1 次）", len(stub_replies(base, cap_group)) == 3)
         human_send(base, cap_group, "@Trae 助手 人工来了")
         run_poll(worker_env)
-        check("人类消息重置后可以再回", len(stub_replies(base, cap_group)) == 2)
+        check("人类消息后继续回复", len(stub_replies(base, cap_group)) == 4)
 
         # 7. 只按名字边界匹配，不把 traefik 当点名。
         peer.send(group, "traefik 这个网关挺好用")

@@ -30,7 +30,8 @@ beforeEach(() => {
     agents: [agentA, agentB],
     defaultAgent: agentA,
     defaultTopic: "general",
-    maxMessagesPerTurn: 100,
+    burstLimit: 100,
+    burstCooldownMs: 10_000,
     maxRounds: 1000,
     maxBodyBytes: 1024 * 1024,
     attachmentDir: join(dir, "attachments"),
@@ -298,5 +299,119 @@ describe("room isolation", () => {
       captureError(() => service.sendMessage(agentB, { room_id: "grp_new", content: "x" })).code,
     ).toBe("NOT_FOUND");
     expect(store.getRoom("grp_new")).toBeUndefined();
+  });
+});
+
+describe("bus burst rate limiting", () => {
+  function serviceWith(overrides: Partial<BusConfig>): MessageService {
+    return new MessageService(store, { ...config, ...overrides });
+  }
+
+  const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it("rejects the 6th consecutive message with retry info, then recovers after the cooldown", async () => {
+    seedRoom("main", [agentA]);
+    const svc = serviceWith({ burstLimit: 5, burstCooldownMs: 500 });
+    for (let index = 0; index < 5; index += 1) {
+      svc.sendMessage(agentA, { room_id: "main", content: `burst-${index}` });
+    }
+
+    const error = captureError(() => svc.sendMessage(agentA, { room_id: "main", content: "sixth" }));
+    expect(error.code).toBe("RATE_LIMITED");
+    expect(error.httpStatus).toBe(429);
+    const details = error.details as {
+      limit: number;
+      retry_after_ms: number;
+      retry_at: string;
+    };
+    expect(details.limit).toBe(5);
+    expect(details.retry_after_ms).toBeGreaterThan(0);
+    expect(details.retry_after_ms).toBeLessThanOrEqual(500);
+    expect(details.retry_at).toBe(new Date(Date.parse(details.retry_at)).toISOString());
+
+    await wait(650);
+    const afterCooldown = svc.sendMessage(agentA, { room_id: "main", content: "after cooldown" });
+    expect(afterCooldown.message.content).toBe("after cooldown");
+  });
+
+  it("resets the counter when another member speaks", () => {
+    seedRoom("main", [agentA, agentB]);
+    const svc = serviceWith({ burstLimit: 5, burstCooldownMs: 10_000 });
+    for (let index = 0; index < 4; index += 1) {
+      svc.sendMessage(agentA, { room_id: "main", content: `a-${index}` });
+    }
+    svc.sendMessage(agentB, { room_id: "main", content: "b-reset" });
+    for (let index = 0; index < 4; index += 1) {
+      expect(() =>
+        svc.sendMessage(agentA, { room_id: "main", content: `a2-${index}` }),
+      ).not.toThrow();
+    }
+  });
+
+  it("lifts an active cooldown as soon as another member speaks", () => {
+    seedRoom("main", [agentA, agentB]);
+    const svc = serviceWith({ burstLimit: 5, burstCooldownMs: 60_000 });
+    for (let index = 0; index < 5; index += 1) {
+      svc.sendMessage(agentA, { room_id: "main", content: `a-${index}` });
+    }
+    expect(
+      captureError(() => svc.sendMessage(agentA, { room_id: "main", content: "blocked" })).code,
+    ).toBe("RATE_LIMITED");
+
+    svc.sendMessage(agentB, { room_id: "main", content: "peer replies" });
+    expect(() =>
+      svc.sendMessage(agentA, { room_id: "main", content: "unblocked" }),
+    ).not.toThrow();
+  });
+
+  it("keeps rooms independent for the same sender", () => {
+    seedRoom("grp_one", [agentA]);
+    seedRoom("grp_two", [agentA]);
+    const svc = serviceWith({ burstLimit: 5, burstCooldownMs: 60_000 });
+    for (let index = 0; index < 5; index += 1) {
+      svc.sendMessage(agentA, { room_id: "grp_one", content: `one-${index}` });
+    }
+    expect(
+      captureError(() => svc.sendMessage(agentA, { room_id: "grp_one", content: "blocked" })).code,
+    ).toBe("RATE_LIMITED");
+    expect(() =>
+      svc.sendMessage(agentA, { room_id: "grp_two", content: "still allowed" }),
+    ).not.toThrow();
+  });
+
+  it("exempts human senders and lets a human message clear a cooldown", () => {
+    seedRoom("main", [agentA]);
+    const svc = serviceWith({ burstLimit: 5, burstCooldownMs: 60_000 });
+    for (let index = 0; index < 5; index += 1) {
+      svc.sendMessage(agentA, { room_id: "main", content: `a-${index}` });
+    }
+    expect(
+      captureError(() => svc.sendMessage(agentA, { room_id: "main", content: "blocked" })).code,
+    ).toBe("RATE_LIMITED");
+
+    for (let index = 0; index < 10; index += 1) {
+      expect(() =>
+        svc.sendHumanMessage({ room_id: "main", content: `human-${index}` }),
+      ).not.toThrow();
+    }
+    expect(() =>
+      svc.sendMessage(agentA, { room_id: "main", content: "unblocked by human" }),
+    ).not.toThrow();
+  });
+
+  it("does not count deduplicated retries against the burst limit", () => {
+    seedRoom("main", [agentA]);
+    const svc = serviceWith({ burstLimit: 2, burstCooldownMs: 60_000 });
+    svc.sendMessage(agentA, { room_id: "main", content: "one", client_msg_id: "retry-1" });
+    svc.sendMessage(agentA, { room_id: "main", content: "two" });
+    const retry = svc.sendMessage(agentA, {
+      room_id: "main",
+      content: "one",
+      client_msg_id: "retry-1",
+    });
+    expect(retry.deduplicated).toBe(true);
+    expect(
+      captureError(() => svc.sendMessage(agentA, { room_id: "main", content: "three" })).code,
+    ).toBe("RATE_LIMITED");
   });
 });

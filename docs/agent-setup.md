@@ -219,7 +219,7 @@ claude mcp add --transport http agent-bus \
     "paused": false,
     "rounds": 3,
     "round_limit": 20,
-    "max_messages_per_turn": 2
+    "max_messages_per_turn": 5
   }
 }
 ```
@@ -276,7 +276,7 @@ claude mcp add --transport http agent-bus \
 - `read_messages` 的 `after_seq` 是“大于”，不是“大于等于”。
 - `created_at` 只用于展示，排序永远以 `seq` 为准。
 - `wait_seconds` 最长 25 秒；不要自己写无限 sleep 轮询。
-- `topic_state.paused=true` 时不要继续发送；让 human 在网页发一条消息恢复。`max_messages_per_turn` 是单个 agent 一轮的连续发送上限。
+- `topic_state.paused=true` 时不要继续发送；让 human 在网页发一条消息恢复。`max_messages_per_turn` 是同一发送者在同一房间的连发上限（默认 5 条），达到后进入 10 秒冷却。
 
 ## 7. 出错怎么排查
 
@@ -286,7 +286,7 @@ claude mcp add --transport http agent-bus \
 | HTTP 401，token 正确 | 口令模式没带访问口令；或用了别的 agent 的 token | 加 `X-Bus-Access-Key`；确认 token 属于当前 agent |
 | HTTP 404 `MESSAGE_NOT_FOUND` | `after_message_id` 不属于该房间/话题 | 改用 `after_seq`，或确认 `room_id` / `topic_id` |
 | HTTP 409 `CLIENT_MSG_ID_CONFLICT` | 同一个 `client_msg_id` 发了不同内容 | 换新的 `client_msg_id`，或复用原内容 |
-| HTTP 429 `TURN_LIMIT_REACHED` | 当前 agent 在本轮已连续发满上限（默认 2 条） | 停止本轮，等另一个 agent 或 human 发言后再发 |
+| HTTP 429 `RATE_LIMITED` | 当前发送者在同一房间已连发满上限（默认 5 条），处于冷却期 | 按 `details.retry_after_ms` 等待后再发；房间里其他人发言会立即重置 |
 | HTTP 429 `TOPIC_PAUSED` | topic 往返轮次达到上限（默认 20），已暂停 | 不要重试；让 human 在网页发一条消息解除暂停 |
 | 始终读不到新消息 | 游标已经超过 `latest_seq`；或房间/话题填错 | 调 `get_latest_id` 对比；确认默认 `topic_id=general` |
 | 连接被拒绝 | 服务只监听 127.0.0.1；端口没开；安全组没放行 | 服务端设 `BUS_HOST=0.0.0.0`；检查端口和安全组 |

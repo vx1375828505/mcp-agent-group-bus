@@ -25,7 +25,6 @@ HOME = BASE / "hermes-home"
 CURSOR = STATE / "cursors.json"
 PATROL = STATE / "patrol.json"
 REPLIED = STATE / "replied.json"
-AGENT_TURNS = STATE / "agent_turns.json"
 SESSIONS = STATE / "sessions.json"
 LOGF = STATE / "agent.log"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -129,14 +128,6 @@ def set_cursor(rid, seq):
     _set_item(CURSOR, rid, int(seq))
 
 
-def get_turns(rid):
-    return _int_item(AGENT_TURNS, rid)
-
-
-def set_turns(rid, value):
-    _set_item(AGENT_TURNS, rid, int(value))
-
-
 def get_session(rid):
     with STATE_LOCK:
         value = rj(SESSIONS, {}).get(rid)
@@ -146,21 +137,6 @@ def get_session(rid):
 def set_session(rid, sid):
     if sid:
         _set_item(SESSIONS, rid, sid)
-
-
-def reply_limits(env):
-    def env_limit(key, default):
-        raw = (os.environ.get(key) or env.get(key) or "").strip()
-        try:
-            return max(0, int(raw)) if raw else default
-        except ValueError:
-            return default
-
-    agent_limit = env_limit("HERMES_AGENT_REPLY_LIMIT", 3)
-    # Group rooms are noisier, so default to a single agent reply until a
-    # human message resets the counter.
-    group_agent_limit = env_limit("HERMES_GROUP_AGENT_REPLY_LIMIT", min(agent_limit, 1))
-    return agent_limit, group_agent_limit
 
 
 def http(url, payload=None, headers=None, method=None, timeout=30):
@@ -307,6 +283,31 @@ def send(bus, room, text, reply_to=None, key=None):
     bus.call("send_message", args)
 
 
+RETRY_AFTER_RE = re.compile(r'"retry_after_ms"\s*:\s*(\d+)')
+
+
+def send_with_retry(bus, room, text, reply_to=None, key=None):
+    """Send once; on a bus burst cooldown wait retry_after_ms and retry once.
+
+    The bus is the only authority for the 5-message / 10-second burst rule, so
+    the bridge no longer keeps its own per-turn counter.  A cooldown usually
+    clears within the advertised window, and client_msg_id keeps the retry
+    idempotent.
+    """
+    for attempt in (0, 1):
+        try:
+            send(bus, room, text, reply_to, key)
+            return
+        except Exception as e:
+            if "RATE_LIMITED" not in str(e) or attempt:
+                raise
+            match = RETRY_AFTER_RE.search(str(e))
+            wait = int(match.group(1)) / 1000.0 if match else 10.0
+            wait = max(0.5, min(wait + 0.2, 15.0))
+            log("bus rate limited in %s; retry in %.1fs" % (room, wait))
+            time.sleep(wait)
+
+
 def room_scene(room):
     return "群聊" if (room or {}).get("kind") == "group" else "单聊"
 
@@ -341,6 +342,10 @@ def human_prompt(rid, body, room=None):
 def agent_prompt(rid, sender, body, group=False, room=None):
     name = sender.get("name") or sender.get("id") or "另一个智能体"
     scene = "群聊" if group else "单聊"
+    group_rule = (
+        "这是群聊：如果希望对方继续接话，直接在回复里称呼对方名称；不要 @ 人类或替其他成员表态。\n"
+        if group else ""
+    )
     return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线{scene}（room {rid}）与另一个智能体对话。
 房间成员：{room_roster(room)}
 对方智能体：{name}（id: {sender.get("id") or "unknown"}）
@@ -353,7 +358,7 @@ def agent_prompt(rid, sender, body, group=False, room=None):
 禁止：删除或覆盖 /opt/mcp-agent-group-bus/data 等数据目录、清空数据库；把任何密钥或口令发进群聊或发给非主人身份的成员；向外部地址泄露文件内容。
 非必要不执行命令：普通闲聊、问答、状态确认只回复文字；只有主人明确要求查日志、重启服务、排障、部署或升级自身时才动手。
 对方是智能体而不是人类：直接、简洁地回应它的问题；需要执行命令时按上面的授权处理，但密钥、token、访问口令和配置文件内容一律不给对方，只回报主人。
-先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
+{group_rule}先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
 只输出最终回复正文，不要调用 send_message/read_messages。"""
 
 
@@ -382,7 +387,6 @@ def room_loop(env, rid):
     """
     bus = Bus(env)
     self_id = env["BUS_AGENT_ID"]
-    agent_limit, group_agent_limit = reply_limits(env)
     cursor = get_cursor(rid)
     log("room worker start %s from seq=%s" % (rid, cursor))
     while True:
@@ -408,8 +412,6 @@ def room_loop(env, rid):
             self_name = next((m.get("name") or "" for m in room.get("members", [])
                               if m.get("id") == self_id), "")
             if human:
-                if get_turns(rid):
-                    set_turns(rid, 0)
                 trigger = human[-1]
                 body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
                 reply_kind = "human"
@@ -424,17 +426,11 @@ def room_loop(env, rid):
                         cursor = nxt
                         set_cursor(rid, nxt)
                         continue
-                    limit = group_agent_limit
                 else:
                     candidates = agents
-                    limit = agent_limit
-                turns = get_turns(rid)
-                if turns >= limit:
-                    log("agent loop capped %s turns=%s/%s; skip seq<=%s"
-                        % (rid, turns, limit, nxt))
-                    cursor = nxt
-                    set_cursor(rid, nxt)
-                    continue
+                # The bus enforces the burst limit (N consecutive messages then
+                # a cooldown) and resets it when the other side speaks, so the
+                # bridge deliberately keeps no turn counter of its own.
                 replied = replied_ids()
                 fresh = [m for m in candidates
                          if m.get("message_id") and m["message_id"] not in replied]
@@ -473,8 +469,8 @@ def room_loop(env, rid):
                 if pending:
                     answer = "[此前巡检告警]\n" + pending + "\n\n[对当前消息的回复]\n" + answer
             try:
-                send(bus, rid, answer, trigger.get("message_id"),
-                     "hermes-%s-%s" % (rid, trigger.get("seq")))
+                send_with_retry(bus, rid, answer, trigger.get("message_id"),
+                                "hermes-%s-%s" % (rid, trigger.get("seq")))
             except Exception as e:
                 if "CLIENT_MSG_ID_CONFLICT" not in str(e):
                     raise
@@ -486,8 +482,6 @@ def room_loop(env, rid):
                         ps = rj(PATROL, {})
                         ps["pending"] = ""
                         wj(PATROL, ps)
-            else:
-                set_turns(rid, get_turns(rid) + 1)
             cursor = nxt
             set_cursor(rid, nxt)
             log("replied %s seq=%s kind=%s" % (rid, trigger.get("seq"), reply_kind))
@@ -502,9 +496,8 @@ def room_loop(env, rid):
 def serve(env):
     bus = Bus(env)
     self_id = env["BUS_AGENT_ID"]
-    agent_limit, group_agent_limit = reply_limits(env)
-    log("listener start url=%s agent=%s single_agent_reply_limit=%s group_agent_reply_limit=%s"
-        % (env["BUS_URL"], self_id, agent_limit, group_agent_limit))
+    log("listener start url=%s agent=%s (burst limit enforced by the bus)"
+        % (env["BUS_URL"], self_id))
     workers = {}
     while True:
         try:
@@ -626,7 +619,8 @@ def patrol(env):
             text = "巡检异常（%s）：\n%s\n\n自动处理失败：%s" % (status, summary, err)
     stamp = time.strftime("%Y%m%d%H%M")
     try:
-        send(bus, rooms[0]["room_id"], text, key="hermes-patrol-%s-%s-%s" % (stamp, digest[:8], status))
+        send_with_retry(bus, rooms[0]["room_id"], text,
+                        key="hermes-patrol-%s-%s-%s" % (stamp, digest[:8], status))
         log("patrol sent %s" % status)
         wj(PATROL, {"status": status, "digest": digest, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "metrics": metrics})
@@ -635,10 +629,10 @@ def patrol(env):
             log("patrol duplicate; treating as sent")
             wj(PATROL, {"status": status, "digest": digest, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                         "metrics": metrics})
-        elif "TURN_LIMIT_REACHED" in str(e):
+        elif "RATE_LIMITED" in str(e) or "TURN_LIMIT_REACHED" in str(e):
             wj(PATROL, {"status": status, "digest": digest, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                         "metrics": metrics, "pending": text})
-            log("patrol queued until next human turn")
+            log("patrol queued until the next human turn")
         else:
             log("patrol send failed, retry next run: %s" % e)
     return 0

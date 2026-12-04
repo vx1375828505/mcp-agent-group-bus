@@ -57,7 +57,9 @@ const gzipCache = new Map<string, Buffer>();
 function writeApiError(res: ServerResponse, error: unknown): void {
   if (isBusError(error)) {
     const message = error.code === "UNAUTHORIZED" ? "unauthorized" : error.message;
-    writeJson(res, error.httpStatus, { error: { code: error.code, message } });
+    const body: Record<string, unknown> = { code: error.code, message };
+    if (error.details !== undefined) body.details = error.details;
+    writeJson(res, error.httpStatus, { error: body });
     return;
   }
   log("error", "web_request_failed", {
@@ -321,7 +323,8 @@ async function handleApi(
       default_topic: config.defaultTopic,
       human: { id: HUMAN_ID, name: HUMAN_NAME },
       limits: {
-        max_messages_per_turn: config.maxMessagesPerTurn,
+        max_messages_per_turn: config.burstLimit,
+        burst_cooldown_ms: config.burstCooldownMs,
         max_rounds: config.maxRounds,
       },
       attachments: {

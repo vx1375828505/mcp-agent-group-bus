@@ -27,6 +27,8 @@ beforeEach(() => {
   vi.stubEnv("BUS_ATTACHMENT_RETENTION_DAYS", "");
   vi.stubEnv("BUS_ATTACHMENT_KEEP_ORIGINAL", "");
   vi.stubEnv("BUS_PUBLIC_BASE_URL", "");
+  vi.stubEnv("BUS_BURST_LIMIT", "");
+  vi.stubEnv("BUS_BURST_COOLDOWN_MS", "");
 });
 
 afterEach(() => {
@@ -98,6 +100,27 @@ describe("auth mode configuration", () => {
     vi.stubEnv("BUS_AGENTS", EMPTY_TOKEN_AGENT);
     vi.stubEnv("BUS_AUTH_MODE", "password");
     vi.stubEnv("BUS_ACCESS_KEY", "test-access-key-0123456789");
+    expect(() => loadConfig("http")).toThrow(BusError);
+  });
+});
+
+describe("burst rate limit configuration", () => {
+  it("defaults to 5 consecutive messages and a 10s cooldown", () => {
+    const config = loadConfig("http");
+    expect(config.burstLimit).toBe(5);
+    expect(config.burstCooldownMs).toBe(10_000);
+  });
+
+  it("reads the threshold and cooldown from environment variables", () => {
+    vi.stubEnv("BUS_BURST_LIMIT", "3");
+    vi.stubEnv("BUS_BURST_COOLDOWN_MS", "2500");
+    const config = loadConfig("http");
+    expect(config.burstLimit).toBe(3);
+    expect(config.burstCooldownMs).toBe(2500);
+  });
+
+  it("rejects a non-positive cooldown", () => {
+    vi.stubEnv("BUS_BURST_COOLDOWN_MS", "0");
     expect(() => loadConfig("http")).toThrow(BusError);
   });
 });

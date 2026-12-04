@@ -7,6 +7,7 @@ export type ErrorCode =
   | "ATTACHMENT_TOO_LARGE"
   | "UNSUPPORTED_MEDIA_TYPE"
   | "TURN_LIMIT_REACHED"
+  | "RATE_LIMITED"
   | "TOPIC_PAUSED"
   | "NOT_FOUND"
   | "INTERNAL";

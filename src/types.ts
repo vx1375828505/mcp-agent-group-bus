@@ -38,7 +38,8 @@ export type BusConfig = {
   agents: AgentConfig[];
   defaultAgent?: AgentConfig;
   defaultTopic: string;
-  maxMessagesPerTurn: number;
+  burstLimit: number;
+  burstCooldownMs: number;
   maxRounds: number;
   tlsCertPath?: string;
   tlsKeyPath?: string;
