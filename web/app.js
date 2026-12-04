@@ -1879,9 +1879,14 @@
     }
     els.enrollCreate.disabled = true;
     try {
+      const room = currentRoom();
       const payload = await api("/api/invites", {
         method: "POST",
-        body: { name, expires_in_hours: Number(els.enrollTtl.value) },
+        body: {
+          name,
+          expires_in_hours: Number(els.enrollTtl.value),
+          ...(room ? { room_id: room.room_id } : {}),
+        },
       });
       const invite = payload.invite;
       els.joinCommand.textContent = invite.join_command;

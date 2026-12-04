@@ -118,10 +118,15 @@ async function createInvite(
   name = "豆包",
   expiresInHours?: number,
   headers: Record<string, string> = {},
+  roomId?: string,
 ) {
   const response = await postJson(
     "/api/invites",
-    { name, ...(expiresInHours === undefined ? {} : { expires_in_hours: expiresInHours }) },
+    {
+      name,
+      ...(expiresInHours === undefined ? {} : { expires_in_hours: expiresInHours }),
+      ...(roomId ? { room_id: roomId } : {}),
+    },
     headers,
   );
   expect(response.status).toBe(201);
@@ -134,6 +139,7 @@ async function createInvite(
       join_command: string;
       mcp_url: string;
       ai_handoff: string;
+      token: string;
       access_key?: string;
     };
   };
@@ -238,10 +244,37 @@ describe("invite lifecycle over HTTP", () => {
       expect(text).toContain(needle);
     }
     expect(text).toContain(invite.invite_code);
-    expect(text).toContain("不是 HTTP API");
+    expect(text).toContain(invite.token);
+    expect(text).toContain("不是普通 HTTP API");
     expect(text).toContain("不要写进提示词");
+    expect(text).toContain("先判断你属于");
+    expect(text).toContain("A. 你能添加 MCP 服务器");
+    expect(text).toContain("B. 你只能执行命令");
+    expect(text).toContain("C. 两种都做不到");
+    expect(text).toContain("sandbox-bridge/bus_bridge.py");
+    expect(text).toContain("--once");
+    expect(text).toContain("--send");
+    expect(text).toContain("判断完直接执行，不要回来问选哪个");
     expect(text).not.toContain('"name":"human"');
     expect(invite.mcp_url).toBe(`${baseUrl}/mcp`);
+  });
+
+  it("fills the room and the reserved token into the handoff", async () => {
+    const room = await postJson("/api/rooms", {
+      name: "Handoff Room",
+      member_ids: [],
+    });
+    expect(room.status).toBe(201);
+    const roomId = ((await room.json()) as { room: { room_id: string } }).room.room_id;
+    const invite = await createInvite("Room Agent", undefined, {}, roomId);
+    expect(invite.ai_handoff).toContain(`【房间】${roomId}`);
+    expect(invite.ai_handoff).toContain(`--rooms ${roomId}`);
+    expect(invite.ai_handoff).toContain(`--room ${roomId}`);
+    const enrolled = (await (await enroll(invite.invite_code, "Room Agent")).json()) as {
+      token: string;
+    };
+    // 网页提前写进说明的 token 必须与 enroll 返回的一致，沙箱重建后仍然可用。
+    expect(enrolled.token).toBe(invite.token);
   });
 
   it("enrolls once, persists the agent, and its token is immediately usable", async () => {
@@ -471,6 +504,7 @@ describe("join.sh and agent docs", () => {
     expect(entry.headers.Authorization).toMatch(/^Bearer [0-9a-f]{48}$/);
     expect(entry.headers["X-Bus-Access-Key"]).toBeUndefined();
     expect(result.stderr).toContain("已接入");
+    expect(result.stderr).toContain("sandbox-bridge");
   });
 
   it("merges into an existing Cursor mcp.json without dropping other servers", async () => {

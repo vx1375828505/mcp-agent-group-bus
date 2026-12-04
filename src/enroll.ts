@@ -21,6 +21,9 @@ export type PublicInvite = {
   invite_id: string;
   invite_code: string;
   name: string;
+  // 生成邀请码时就固定好的成员 token：网页可以把它直接写进接入说明，
+  // 接收方用邀请码 enroll 后拿到的也是同一个 token（重启/重建后仍然有效）。
+  token: string;
   created_at: string;
   expires_at: string;
   status: InviteStatus;
@@ -32,6 +35,7 @@ type InviteRecord = {
   id: string;
   code: string;
   name: string;
+  token: string;
   createdAt: number;
   expiresAt: number;
   usedAt: number | null;
@@ -148,6 +152,7 @@ export class EnrollmentService {
       id: `inv_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
       code: randomInviteCode(),
       name: typeof options.name === "string" ? options.name.trim().slice(0, MAX_NAME_LENGTH) : "",
+      token: randomBytes(24).toString("hex"),
       createdAt,
       expiresAt: createdAt + ttl,
       usedAt: null,
@@ -203,7 +208,7 @@ export class EnrollmentService {
     const agent: AgentConfig = {
       id: this.allocateId(name),
       name,
-      token: randomBytes(24).toString("hex"),
+      token: record.token,
     };
 
     // 同步消费邀请码并落内存，再 await 写文件：并发的第二个请求会立刻看到 used。
@@ -366,6 +371,7 @@ export class EnrollmentService {
       invite_id: record.id,
       invite_code: record.code,
       name: record.name,
+      token: record.token,
       created_at: new Date(record.createdAt).toISOString(),
       expires_at: new Date(record.expiresAt).toISOString(),
       status,

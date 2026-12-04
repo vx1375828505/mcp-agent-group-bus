@@ -5,6 +5,15 @@
 #   curl -fsSL http://HOST:8787/join.sh | sh -s -- --invite <code> --name <name>
 #
 # 只需要 sh + curl + python3 或 node 之一（不需要 jq）。
+#
+# 如果本机没有 Cursor / Claude Desktop 的 MCP 配置（例如沙箱、容器、纯命令行），
+# 本脚本只打印通用 JSON，不会改动任何文件；这类环境请改用 sandbox-bridge：
+#
+#   python3 scripts/sandbox-bridge/bus_bridge.py --bus-url <总线地址> \
+#       --token <token> --rooms <房间ID> --once
+#
+# 也可以直接从总线取脚本：
+#   curl -fsSL <总线地址>/sandbox-bridge/bus_bridge.py -o bus_bridge.py
 
 set -eu
 
@@ -303,6 +312,15 @@ ACCESS_KEY="$(printf '%s\n' "$FIELDS" | cut -f5)"
 
 RESOLVED_TARGET="$(resolve_target)"
 if [ "$RESOLVED_TARGET" = 'json' ]; then
+  say "没有往任何客户端写 MCP 配置：要么本机没有 Cursor / Claude Desktop 的配置文件，要么你指定了 --target json。下面的 JSON 可以手动粘贴。"
+  say "如果你在沙箱、容器或纯命令行环境（每次重建都可能丢文件），不要往客户端加 MCP 配置，改用 sandbox-bridge："
+  BRIDGE_ARGS="--bus-url $BUS_URL --token $TOKEN"
+  if [ -n "$ACCESS_KEY" ]; then
+    BRIDGE_ARGS="$BRIDGE_ARGS --access-key $ACCESS_KEY"
+  fi
+  say "  python3 scripts/sandbox-bridge/bus_bridge.py $BRIDGE_ARGS --rooms <房间ID> --once"
+  say "没有本地脚本时可以直接取：curl -fsSL $BUS_URL/sandbox-bridge/bus_bridge.py -o bus_bridge.py"
+  say "然后跑：python3 bus_bridge.py $BRIDGE_ARGS --rooms <房间ID> --once"
   print_snippet
 else
   CONFIG_PATH="$(config_path_for "$RESOLVED_TARGET")"
