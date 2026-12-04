@@ -5,7 +5,8 @@ modes:
   enroll  add the `hermes` agent to agents.json, write bus.env, restart the bus,
           register the contact card and write the Hermes MCP client config.
   serve   long-poll the 1:1 room(s) containing this agent, run Hermes on human
-          messages, post the answer back.
+          messages (and on other agents' messages in those 1:1 rooms), post the
+          answer back. Group rooms still only answer human messages.
   patrol  cheap one-shot health checks; wake Hermes only on anomaly/recovery and
           post the result to the same 1:1 room. Silent while healthy.
 """
@@ -18,6 +19,8 @@ BUS_ENV = BASE / "bus.env"
 HOME = BASE / "hermes-home"
 CURSOR = STATE / "cursors.json"
 PATROL = STATE / "patrol.json"
+REPLIED = STATE / "replied.json"
+AGENT_TURNS = STATE / "agent_turns.json"
 LOGF = STATE / "agent.log"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -189,17 +192,72 @@ def send(bus, room, text, reply_to=None, key=None):
     bus.call("send_message", args)
 
 
+def human_prompt(rid, body):
+    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）接收用户指令。
+用户消息：
+<<<
+{body}
+>>>
+你可以用终端工具在本机执行命令。你的账号是 hermes-bus，只有最小权限：
+- 读 journal 日志（systemd-journal 组）
+- sudo systemctl restart mcp-agent-group-bus
+- sudo journalctl --vacuum-size=200M
+禁止改 /etc、禁止删除 /opt/mcp-agent-group-bus/data 或数据库、禁止装软件、禁止改系统关键配置。
+先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
+只输出最终回复正文，不要调用 send_message/read_messages。"""
+
+
+def agent_prompt(rid, sender, body):
+    name = sender.get("name") or sender.get("id") or "另一个智能体"
+    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）与另一个智能体对话。
+对方智能体：{name}（id: {sender.get("id") or "unknown"}）
+对方消息：
+<<<
+{body}
+>>>
+你可以用终端工具在本机执行命令。你的账号是 hermes-bus，只有最小权限：
+- 读 journal 日志（systemd-journal 组）
+- sudo systemctl restart mcp-agent-group-bus
+- sudo journalctl --vacuum-size=200M
+禁止改 /etc、禁止删除 /opt/mcp-agent-group-bus/data 或数据库、禁止装软件、禁止改系统关键配置。
+对方是智能体而不是人类：直接、简洁地回应它的问题；涉及高风险或越权操作时先说明原因和需要的权限，不要硬试。
+先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
+只输出最终回复正文，不要调用 send_message/read_messages。"""
+
+
+def replied_ids():
+    data = rj(REPLIED, {})
+    return set(i for i in (data.get("ids") or []) if isinstance(i, str))
+
+
+def remember_reply(message_id):
+    if not message_id:
+        return
+    data = rj(REPLIED, {})
+    ids = [i for i in (data.get("ids") or []) if isinstance(i, str) and i != message_id]
+    ids.append(message_id)
+    wj(REPLIED, {"ids": ids[-2000:]})
+
+
 def serve(env):
     bus = Bus(env)
-    log("listener start url=%s agent=%s" % (env["BUS_URL"], env["BUS_AGENT_ID"]))
+    self_id = env["BUS_AGENT_ID"]
+    try:
+        agent_limit = max(0, int(env.get("HERMES_AGENT_REPLY_LIMIT") or 3))
+    except ValueError:
+        agent_limit = 3
+    log("listener start url=%s agent=%s agent_reply_limit=%s"
+        % (env["BUS_URL"], self_id, agent_limit))
     while True:
         try:
             rooms = my_rooms(bus)
             if not rooms:
-                log("no single room with %s; retry 15s" % env["BUS_AGENT_ID"])
+                log("no single room with %s; retry 15s" % self_id)
                 time.sleep(15)
                 continue
             cursors = rj(CURSOR, {})
+            turns = rj(AGENT_TURNS, {})
+            replied = replied_ids()
             for room in rooms:
                 rid = room["room_id"]
                 if rid not in cursors:
@@ -216,48 +274,76 @@ def serve(env):
                     continue
                 nxt = max(int(m.get("seq") or 0) for m in msgs)
                 human = [m for m in msgs if (m.get("sender") or {}).get("kind") == "human"]
-                if not human:
+                # Another agent's messages are only answered in 1:1 rooms; group
+                # rooms remain human-only. Our own messages are never answered.
+                agents = [m for m in msgs
+                          if (m.get("sender") or {}).get("kind") == "agent"
+                          and (m.get("sender") or {}).get("id") != self_id]
+                if human:
+                    if turns.get(rid):
+                        turns[rid] = 0
+                        wj(AGENT_TURNS, turns)
+                    trigger = human[-1]
+                    body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
+                    reply_kind = "human"
+                    prompt = human_prompt(rid, body)
+                elif room.get("kind") == "single" and agents:
+                    if turns.get(rid, 0) >= agent_limit:
+                        log("agent loop capped %s turns=%s/%s; skip seq<=%s"
+                            % (rid, turns.get(rid, 0), agent_limit, nxt))
+                        cursors[rid] = nxt
+                        wj(CURSOR, cursors)
+                        continue
+                    fresh = [m for m in agents
+                             if m.get("message_id") and m["message_id"] not in replied]
+                    if not fresh:
+                        log("agent message already answered in %s; skip seq<=%s" % (rid, nxt))
+                        cursors[rid] = nxt
+                        wj(CURSOR, cursors)
+                        continue
+                    trigger = fresh[-1]
+                    body = (trigger.get("content") or "")[:8000]
+                    reply_kind = "agent"
+                    prompt = agent_prompt(rid, trigger.get("sender") or {}, body)
+                else:
                     cursors[rid] = nxt
                     wj(CURSOR, cursors)
                     continue
-                last = human[-1]
-                body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
                 if not body.strip():
                     cursors[rid] = nxt
                     wj(CURSOR, cursors)
                     continue
-                prompt = f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）接收用户指令。
-用户消息：
-<<<
-{body}
->>>
-你可以用终端工具在本机执行命令。你的账号是 hermes-bus，只有最小权限：
-- 读 journal 日志（systemd-journal 组）
-- sudo systemctl restart mcp-agent-group-bus
-- sudo journalctl --vacuum-size=200M
-禁止改 /etc、禁止删除 /opt/mcp-agent-group-bus/data 或数据库、禁止装软件、禁止改系统关键配置。
-先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
-只输出最终回复正文，不要调用 send_message/read_messages。"""
-                log("message %s seq=%s len=%s" % (rid, last.get("seq"), len(body)))
+                log("message %s seq=%s from=%s len=%s"
+                    % (rid, trigger.get("seq"), reply_kind, len(body)))
                 answer, err = hermes(prompt)
                 if err and not answer:
                     answer = "执行失败：" + err
-                ps = rj(PATROL, {})
-                pending = str(ps.get("pending") or "").strip()
-                if pending:
-                    answer = "[此前巡检告警]\n" + pending + "\n\n[对当前消息的回复]\n" + answer
+                pending = ""
+                if reply_kind == "human":
+                    ps = rj(PATROL, {})
+                    pending = str(ps.get("pending") or "").strip()
+                    if pending:
+                        answer = "[此前巡检告警]\n" + pending + "\n\n[对当前消息的回复]\n" + answer
                 try:
-                    send(bus, rid, answer, last.get("message_id"), "hermes-%s-%s" % (rid, last.get("seq")))
+                    send(bus, rid, answer, trigger.get("message_id"),
+                         "hermes-%s-%s" % (rid, trigger.get("seq")))
                 except Exception as e:
                     if "CLIENT_MSG_ID_CONFLICT" not in str(e):
                         raise
-                    log("reply already sent (dedupe) %s seq=%s" % (rid, last.get("seq")))
-                if pending:
-                    ps["pending"] = ""
-                    wj(PATROL, ps)
+                    log("reply already sent (dedupe) %s seq=%s" % (rid, trigger.get("seq")))
+                remember_reply(trigger.get("message_id"))
+                if trigger.get("message_id"):
+                    replied.add(trigger["message_id"])
+                if reply_kind == "human":
+                    if pending:
+                        ps["pending"] = ""
+                        wj(PATROL, ps)
+                else:
+                    turns[rid] = turns.get(rid, 0) + 1
+                    wj(AGENT_TURNS, turns)
                 cursors[rid] = nxt
                 wj(CURSOR, cursors)
-                log("replied %s seq=%s" % (rid, last.get("seq")))
+                log("replied %s seq=%s kind=%s" % (rid, trigger.get("seq"), reply_kind))
         except urllib.error.HTTPError as e:
             log("http %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:300]))
             time.sleep(10)
