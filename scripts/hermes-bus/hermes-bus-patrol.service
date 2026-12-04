@@ -1,0 +1,20 @@
+[Unit]
+Description=Hermes bus patrol (one-shot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hermes-bus
+Group=hermes-bus
+Environment=HERMES_BUS_HOME=/opt/hermes-bus
+Environment=HERMES_HOME=/opt/hermes-bus/hermes-home
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /opt/hermes-bus/bin/hermes_bus.py patrol
+Nice=15
+CPUQuota=50%
+MemoryHigh=512M
+MemoryMax=768M
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes

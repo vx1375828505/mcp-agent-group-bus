@@ -1,0 +1,26 @@
+[Unit]
+Description=Hermes bus member listener (1:1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hermes-bus
+Group=hermes-bus
+Environment=HERMES_BUS_HOME=/opt/hermes-bus
+Environment=HERMES_HOME=/opt/hermes-bus/hermes-home
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /opt/hermes-bus/bin/hermes_bus.py serve
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+Nice=10
+CPUQuota=50%
+MemoryHigh=512M
+MemoryMax=768M
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

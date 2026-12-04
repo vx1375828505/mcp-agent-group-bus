@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Hermes bus patrol every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+RandomizedDelaySec=15s
+Persistent=true
+Unit=hermes-bus-patrol.service
+
+[Install]
+WantedBy=timers.target

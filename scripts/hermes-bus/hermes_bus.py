@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Hermes <-> mcp-agent-group-bus bridge (stdlib only).
+
+modes:
+  enroll  add the `hermes` agent to agents.json, write bus.env, restart the bus,
+          register the contact card and write the Hermes MCP client config.
+  serve   long-poll the 1:1 room(s) containing this agent, run Hermes on human
+          messages, post the answer back.
+  patrol  cheap one-shot health checks; wake Hermes only on anomaly/recovery and
+          post the result to the same 1:1 room. Silent while healthy.
+"""
+import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+BASE = Path(os.environ.get("HERMES_BUS_HOME", "/opt/hermes-bus"))
+STATE = BASE / "state"
+BUS_ENV = BASE / "bus.env"
+HOME = BASE / "hermes-home"
+CURSOR = STATE / "cursors.json"
+PATROL = STATE / "patrol.json"
+LOGF = STATE / "agent.log"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def log(msg):
+    STATE.mkdir(parents=True, exist_ok=True)
+    line = "%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg)
+    with LOGF.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line, flush=True)
+
+
+def dotenv(path):
+    out = {}
+    if path.exists():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            raw = raw.strip()
+            if not raw or raw.startswith("#") or "=" not in raw:
+                continue
+            if raw.startswith("export "):
+                raw = raw[7:].strip()
+            k, _, v = raw.partition("=")
+            out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def load_env():
+    env = dotenv(BUS_ENV)
+    for k in ("BUS_URL", "BUS_AGENT_ID", "BUS_TOKEN", "BUS_ACCESS_KEY", "BUS_ROOM_ID",
+              "BUS_SERVICE", "BUS_HEALTH_URL"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    env.setdefault("BUS_URL", "http://127.0.0.1:8787")
+    env.setdefault("BUS_AGENT_ID", "hermes")
+    env.setdefault("BUS_SERVICE", "mcp-agent-group-bus")
+    env.setdefault("BUS_HEALTH_URL", env["BUS_URL"].rstrip("/") + "/healthz")
+    return env
+
+
+def upsert_env(path, values):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    seen, out = set(), []
+    for line in lines:
+        s = line.strip()
+        k = s.split("=", 1)[0].strip() if s and not s.startswith("#") and "=" in s else ""
+        if k in values:
+            out.append("%s=%s" % (k, values[k]))
+            seen.add(k)
+        else:
+            out.append(line)
+    for k, v in values.items():
+        if k not in seen:
+            out.append("%s=%s" % (k, v))
+    path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def rj(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def wj(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def http(url, payload=None, headers=None, method=None, timeout=30):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"))
+    req.add_header("Accept", "application/json, text/event-stream")
+    if data:
+        req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+class Bus:
+    def __init__(self, env):
+        self.env = env
+        self.url = env["BUS_URL"].rstrip("/") + "/mcp"
+        self.headers = {"Authorization": "Bearer " + env.get("BUS_TOKEN", "")}
+        if env.get("BUS_ACCESS_KEY"):
+            self.headers["X-Bus-Access-Key"] = env["BUS_ACCESS_KEY"]
+        self.n, self.ready = 1, False
+
+    def rpc(self, method, params=None, notify=False):
+        payload = {"jsonrpc": "2.0", "method": method}
+        if not notify:
+            payload["id"] = self.n
+            self.n += 1
+        if params is not None:
+            payload["params"] = params
+        return http(self.url, payload, self.headers)
+
+    def init(self):
+        if not self.ready:
+            self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                    "clientInfo": {"name": "hermes-bus-bridge", "version": "1.0"}})
+            try:
+                self.rpc("notifications/initialized", notify=True)
+            except Exception:
+                pass
+            self.ready = True
+
+    def call(self, name, args):
+        self.init()
+        r = self.rpc("tools/call", {"name": name, "arguments": args})
+        res = r.get("result") or {}
+        if "error" in r or res.get("isError"):
+            raise RuntimeError("%s: %s" % (name, r.get("error") or res))
+        return res.get("structuredContent") or json.loads(res["content"][0]["text"])
+
+    def rooms(self):
+        return http(self.env["BUS_URL"].rstrip("/") + "/api/rooms", headers=self.headers)
+
+
+def my_rooms(bus):
+    fixed = bus.env.get("BUS_ROOM_ID", "").strip()
+    out = []
+    for room in bus.rooms().get("rooms", []):
+        ids = [m.get("id") for m in room.get("members", [])]
+        if room.get("kind") == "single" and bus.env["BUS_AGENT_ID"] in ids:
+            if not fixed or room.get("room_id") == fixed:
+                out.append(room)
+    return out
+
+
+def clean(text):
+    text = ANSI.sub("", text or "")
+    lines = [l.rstrip() for l in text.splitlines()
+             if l.strip() and not re.match(r"^(Session|Resume|Tip:|─+)", l.strip())]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def hermes(prompt, timeout=300):
+    exe = shutil.which("hermes") or "/usr/local/bin/hermes"
+    env = dict(os.environ, HERMES_HOME=str(HOME), HOME=str(BASE), NO_COLOR="1", PYTHONUNBUFFERED="1")
+    try:
+        p = subprocess.run([exe, "chat", "-Q", "-q", prompt, "--max-turns", "8"],
+                           input="", capture_output=True, text=True, timeout=timeout,
+                           cwd=str(HOME), env=env)
+    except subprocess.TimeoutExpired:
+        return "", "Hermes 超时(%ss)" % timeout
+    out, err = clean(p.stdout), clean(p.stderr)
+    if p.returncode != 0 and not out:
+        return "", "Hermes 退出码 %s: %s" % (p.returncode, err[-800:])
+    return (out, "") if out else ("", err[-800:] or "Hermes 没有输出")
+
+
+def send(bus, room, text, reply_to=None, key=None):
+    text = (text or "").strip()
+    if not text:
+        return
+    text = text[:16000] + "\n…(已截断)" if len(text) > 16000 else text
+    args = {"room_id": room, "content": text}
+    if reply_to:
+        args["reply_to"] = reply_to
+    if key:
+        args["client_msg_id"] = key[:128]
+    bus.call("send_message", args)
+
+
+def serve(env):
+    bus = Bus(env)
+    log("listener start url=%s agent=%s" % (env["BUS_URL"], env["BUS_AGENT_ID"]))
+    while True:
+        try:
+            rooms = my_rooms(bus)
+            if not rooms:
+                log("no single room with %s; retry 15s" % env["BUS_AGENT_ID"])
+                time.sleep(15)
+                continue
+            cursors = rj(CURSOR, {})
+            for room in rooms:
+                rid = room["room_id"]
+                if rid not in cursors:
+                    # A newly discovered 1:1 is normally empty; start at 0 so the
+                    # very first user message is never missed if it arrived
+                    # before the listener noticed the room.
+                    cursors[rid] = 0
+                    wj(CURSOR, cursors)
+                    log("anchor %s seq=0" % rid)
+                res = bus.call("read_messages", {"room_id": rid, "after_seq": cursors[rid],
+                                                 "limit": 50, "wait_seconds": 25})
+                msgs = res.get("messages", [])
+                if not msgs:
+                    continue
+                nxt = max(int(m.get("seq") or 0) for m in msgs)
+                human = [m for m in msgs if (m.get("sender") or {}).get("kind") == "human"]
+                if not human:
+                    cursors[rid] = nxt
+                    wj(CURSOR, cursors)
+                    continue
+                last = human[-1]
+                body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
+                if not body.strip():
+                    cursors[rid] = nxt
+                    wj(CURSOR, cursors)
+                    continue
+                prompt = f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）接收用户指令。
+用户消息：
+<<<
+{body}
+>>>
+你可以用终端工具在本机执行命令。你的账号是 hermes-bus，只有最小权限：
+- 读 journal 日志（systemd-journal 组）
+- sudo systemctl restart mcp-agent-group-bus
+- sudo journalctl --vacuum-size=200M
+禁止改 /etc、禁止删除 /opt/mcp-agent-group-bus/data 或数据库、禁止装软件、禁止改系统关键配置。
+先查证再动手；执行后用简洁中文汇报：做了什么、关键输出、结果、建议。
+只输出最终回复正文，不要调用 send_message/read_messages。"""
+                log("message %s seq=%s len=%s" % (rid, last.get("seq"), len(body)))
+                answer, err = hermes(prompt)
+                if err and not answer:
+                    answer = "执行失败：" + err
+                ps = rj(PATROL, {})
+                pending = str(ps.get("pending") or "").strip()
+                if pending:
+                    answer = "[此前巡检告警]\n" + pending + "\n\n[对当前消息的回复]\n" + answer
+                try:
+                    send(bus, rid, answer, last.get("message_id"), "hermes-%s-%s" % (rid, last.get("seq")))
+                except Exception as e:
+                    if "CLIENT_MSG_ID_CONFLICT" not in str(e):
+                        raise
+                    log("reply already sent (dedupe) %s seq=%s" % (rid, last.get("seq")))
+                if pending:
+                    ps["pending"] = ""
+                    wj(PATROL, ps)
+                cursors[rid] = nxt
+                wj(CURSOR, cursors)
+                log("replied %s seq=%s" % (rid, last.get("seq")))
+        except urllib.error.HTTPError as e:
+            log("http %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:300]))
+            time.sleep(10)
+        except Exception as e:
+            log("listener error: %s" % e)
+            time.sleep(10)
+
+
+def sh(cmd, timeout=20):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def checks(env):
+    hits, status = [], "ok"
+    _, units, _ = sh("systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}'")
+    if env["BUS_SERVICE"] + ".service" in units.split():
+        _, out, _ = sh("systemctl is-active " + env["BUS_SERVICE"])
+        if out != "active":
+            hits.append("服务 %s 状态 %s（期望 active）" % (env["BUS_SERVICE"], out or "unknown"))
+            status = "critical"
+    _, code, _ = sh("curl -sS -m 5 -o /dev/null -w '%{http_code}' " + env["BUS_HEALTH_URL"])
+    if code != "200":
+        hits.append("healthz HTTP %s（期望 200）" % (code or "000"))
+        status = "critical"
+    try:
+        _, v, _ = sh("df -P / | awk 'NR==2{gsub(/%/,\"\",$5);print $5}'")
+        disk = int(v)
+        if disk >= 92:
+            hits.append("根分区 %s%%（≥92%%）" % disk); status = "critical"
+        elif disk >= 85:
+            hits.append("根分区 %s%%（≥85%%）" % disk)
+            status = status if status != "ok" else "degraded"
+    except Exception:
+        disk = -1
+    try:
+        _, v, _ = sh("free -m | awk '/^Mem:/{printf \"%d\", $7/$2*100}'")
+        mem = int(v)
+        if mem < 8:
+            hits.append("可用内存 %s%%（<8%%）" % mem); status = "critical"
+        elif mem < 15:
+            hits.append("可用内存 %s%%（<15%%）" % mem)
+            status = status if status != "ok" else "degraded"
+    except Exception:
+        mem = -1
+    _, v, _ = sh("journalctl -u %s --since '-20 min' -p warning --no-pager 2>/dev/null "
+                 "| grep -Eic 'error|fatal|exception|ECONN|SQLITE_|unhandled' || true" % env["BUS_SERVICE"])
+    try:
+        errs = int(v or 0)
+    except Exception:
+        errs = 0
+    if errs >= 20:
+        hits.append("近20分钟错误日志 %s 行（≥20）" % errs); status = "critical"
+    elif errs >= 5:
+        hits.append("近20分钟错误日志 %s 行（≥5）" % errs)
+        status = status if status != "ok" else "degraded"
+    return status, "\n".join(hits), {"disk_pct": disk, "mem_pct": mem, "err_count": errs}
+
+
+def patrol(env):
+    status, summary, metrics = checks(env)
+    digest = hashlib.sha256(summary.encode()).hexdigest()[:16]
+    prev = rj(PATROL, {})
+    if status == prev.get("status", "ok") and (status == "ok" or digest == prev.get("digest")):
+        log("patrol ok (%s, no change)" % status)
+        return 0
+    try:
+        bus = Bus(env)
+        rooms = my_rooms(bus)
+    except Exception as e:
+        log("patrol room discovery failed: %s" % e)
+        return 0
+    if not rooms:
+        log("patrol: no single room yet; will retry")
+        return 0
+    if status == "ok":
+        pending = str(rj(PATROL, {}).get("pending") or "").strip()
+        text = (("[此前巡检告警]\n" + pending + "\n\n") if pending else "") + \
+               "巡检恢复：总线服务、healthz、磁盘、内存、错误日志均已恢复正常。"
+    else:
+        prompt = f"""你是这台服务器的运维助手 Hermes。定时巡检发现异常（{status}）：
+{summary}
+请用终端工具核实并处理：
+- 服务 inactive / healthz 非 200：sudo systemctl restart mcp-agent-group-bus，等 5 秒再测，最多重启一次。
+- 根分区≥85%：优先 sudo journalctl --vacuum-size=200M；禁止删 /opt/mcp-agent-group-bus/data、数据库、附件。
+- 内存低：只报告，不要 kill 进程。
+- 日志报错：journalctl -u mcp-agent-group-bus --since '-20 min' --no-pager 查因；不要改代码或配置。
+输出：结论、已执行命令、关键输出、是否恢复、建议。只输出正文，不要调用 send_message。"""
+        text, err = hermes(prompt, 420)
+        if err and not text:
+            text = "巡检异常（%s）：\n%s\n\n自动处理失败：%s" % (status, summary, err)
+    stamp = time.strftime("%Y%m%d%H%M")
+    try:
+        send(bus, rooms[0]["room_id"], text, key="hermes-patrol-%s-%s-%s" % (stamp, digest[:8], status))
+        log("patrol sent %s" % status)
+        wj(PATROL, {"status": status, "digest": digest, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "metrics": metrics})
+    except Exception as e:
+        if "CLIENT_MSG_ID_CONFLICT" in str(e):
+            log("patrol duplicate; treating as sent")
+            wj(PATROL, {"status": status, "digest": digest, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "metrics": metrics})
+        elif "TURN_LIMIT_REACHED" in str(e):
+            wj(PATROL, {"status": status, "digest": digest, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "metrics": metrics, "pending": text})
+            log("patrol queued until next human turn")
+        else:
+            log("patrol send failed, retry next run: %s" % e)
+    return 0
+
+
+def configure_hermes(access_key):
+    HOME.mkdir(parents=True, exist_ok=True)
+    cfg = HOME / "config.yaml"
+    venv = Path("/opt/hermes-agent/.venv/bin/python")
+    py = str(venv) if venv.exists() else sys.executable
+    bus_url = dotenv(BUS_ENV).get("BUS_URL", "http://127.0.0.1:8787").rstrip("/")
+    code = r"""
+import os, yaml, pathlib
+p = pathlib.Path(os.environ["CFG"])
+d = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
+d = d if isinstance(d, dict) else {}
+entry = {"url": os.environ["MCP_URL"], "enabled": True,
+         "headers": {"Authorization": "Bearer ${HERMES_BUS_TOKEN}"}}
+if os.environ.get("MCP_ACCESS") == "1":
+    entry["headers"]["X-Bus-Access-Key"] = "${HERMES_BUS_ACCESS_KEY}"
+d.setdefault("mcp_servers", {})["agent-bus"] = entry
+al = d.get("command_allowlist") if isinstance(d.get("command_allowlist"), list) else []
+if "stop/restart system service" not in al:
+    al.append("stop/restart system service")
+d["command_allowlist"] = al
+p.write_text(yaml.safe_dump(d, allow_unicode=True, sort_keys=False), encoding="utf-8")
+"""
+    env = dict(os.environ, CFG=str(cfg), MCP_URL=bus_url + "/mcp", MCP_ACCESS="1" if access_key else "0")
+    subprocess.run([py, "-c", code], check=True, env=env)
+    values = {"HERMES_BUS_TOKEN": dotenv(BUS_ENV).get("BUS_TOKEN", "")}
+    if access_key:
+        values["HERMES_BUS_ACCESS_KEY"] = access_key
+    upsert_env(HOME / ".env", values)
+    os.chmod(cfg, 0o600)
+    for p in (cfg, HOME / ".env"):
+        try:
+            shutil.chown(p, user="hermes-bus")
+        except Exception:
+            pass
+
+
+def enroll():
+    bus_dir = Path(os.environ.get("BUS_DIR", "/opt/mcp-agent-group-bus"))
+    agents_path, bus_dotenv = bus_dir / "agents.json", bus_dir / ".env"
+    BASE.mkdir(parents=True, exist_ok=True)
+    STATE.mkdir(parents=True, exist_ok=True)
+    old_meta = agents_path.stat() if agents_path.exists() else None
+    if agents_path.exists():
+        raw = agents_path.read_text(encoding="utf-8")
+        try:
+            agents = json.loads(raw)
+        except Exception as e:
+            print("ERROR: %s 不是合法 JSON: %s" % (agents_path, e)); return 2
+        if not isinstance(agents, list):
+            print("ERROR: agents.json 顶层必须是数组"); return 2
+        bak = agents_path.with_name(agents_path.name + ".bak." + time.strftime("%Y%m%d%H%M%S"))
+        bak.write_text(raw, encoding="utf-8")
+        try:
+            os.chmod(bak, (old_meta.st_mode & 0o777) if old_meta else 0o600)
+            if old_meta:
+                os.chown(bak, old_meta.st_uid, old_meta.st_gid)
+        except Exception:
+            pass
+        print("已备份 ->", bak)
+    else:
+        agents = []
+    entry = next((a for a in agents if isinstance(a, dict) and a.get("id") == "hermes"), None)
+    if entry is None:
+        entry = {"id": "hermes", "name": "Hermes 运维", "token": secrets.token_hex(24)}
+        agents.append(entry)
+        print("已追加 hermes 到 agents.json")
+    else:
+        entry.setdefault("name", "Hermes 运维")
+        if len(str(entry.get("token") or "")) < 16:
+            entry["token"] = secrets.token_hex(24)
+            print("hermes 原 token 过短，已重新生成")
+        else:
+            print("hermes 已存在，复用原 token（不轮换）")
+    agents_path.write_text(json.dumps(agents, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        if old_meta:
+            os.chmod(agents_path, old_meta.st_mode & 0o777)
+            os.chown(agents_path, old_meta.st_uid, old_meta.st_gid)
+        else:
+            d = bus_dir.stat()
+            os.chmod(agents_path, 0o600)
+            os.chown(agents_path, d.st_uid, d.st_gid)
+    except Exception:
+        pass
+    de = dotenv(bus_dotenv)
+    access = de.get("BUS_ACCESS_KEY", "") if de.get("BUS_AUTH_MODE", "none") == "password" else ""
+    if de.get("BUS_AUTH_MODE") == "password" and len(access) < 16:
+        print("警告：password 模式但没读到有效 BUS_ACCESS_KEY，稍后可能 401")
+    bus_url = os.environ.get("BUS_URL", "http://127.0.0.1:8787").rstrip("/")
+    text = "BUS_URL=%s\nBUS_AGENT_ID=hermes\nBUS_TOKEN=%s\n%sBUS_SERVICE=mcp-agent-group-bus\nBUS_HEALTH_URL=%s/healthz\n" % (
+        bus_url, entry["token"], ("BUS_ACCESS_KEY=%s\n" % access) if access else "", bus_url)
+    BUS_ENV.write_text(text, encoding="utf-8")
+    os.chmod(BUS_ENV, 0o600)
+    try:
+        shutil.chown(BUS_ENV, user="hermes-bus")
+        shutil.chown(BASE, user="hermes-bus")
+    except Exception:
+        pass
+    print("已写", BUS_ENV, "(600, token 不打印)")
+    if os.environ.get("ENROLL_SKIP_RESTART") != "1":
+        rc, _, err = sh("systemctl restart mcp-agent-group-bus", 90)
+        print("已重启 mcp-agent-group-bus" if rc == 0 else "重启总线失败（Docker 请手动重启）: " + err[:200])
+        time.sleep(2)
+    env = load_env()
+    bus = Bus(env)
+    last = None
+    for _ in range(5):
+        try:
+            bus.init()
+            print("MCP 鉴权成功，main seq =", bus.call("get_latest_id", {"room_id": "main"}).get("seq"))
+            last = None
+            break
+        except Exception as e:
+            last = e
+            time.sleep(2)
+    if last is not None:
+        print("MCP 鉴权失败：", last)
+        print("检查：agents.json 是否已生效（需重启总线）、BUS_ACCESS_KEY 是否一致、token 是否被轮换")
+        return 1
+    try:
+        http(env["BUS_URL"].rstrip("/") + "/api/contacts/hermes",
+             {"name": "Hermes 运维", "role": "ECS 运维 agent：巡检、排障、最小权限执行"},
+             bus.headers, "PATCH")
+        print("已更新通讯录身份卡")
+    except Exception as e:
+        print("身份卡更新失败（不影响收发）：", e)
+    configure_hermes(access)
+    print("已写入 Hermes MCP 配置与 command_allowlist")
+    try:
+        cs = http(env["BUS_URL"].rstrip("/") + "/api/contacts", headers=bus.headers).get("contacts", [])
+        print("通讯录 hermes：", json.dumps([c for c in cs if c.get("id") == "hermes"], ensure_ascii=False))
+    except Exception as e:
+        print("读取通讯录失败：", e)
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["enroll", "serve", "patrol"])
+    a = ap.parse_args()
+    if a.mode == "enroll":
+        return enroll()
+    env = load_env()
+    if not env.get("BUS_TOKEN"):
+        log("BUS_TOKEN missing in %s" % BUS_ENV); return 2
+    return serve(env) if a.mode == "serve" else patrol(env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
