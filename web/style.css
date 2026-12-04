@@ -52,7 +52,7 @@ button { cursor: pointer; }
 }
 .icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
-.app { display: flex; height: 100dvh; height: var(--app-height, 100dvh); min-height: 0; }
+.app { display: flex; height: 100vh; height: var(--app-height, 100vh); min-height: 0; }
 
 .sidebar {
   width: 300px;
@@ -90,6 +90,7 @@ button { cursor: pointer; }
 }
 .search-wrap input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, .18);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
@@ -118,10 +119,12 @@ button { cursor: pointer; }
 .room-item[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent-border); }
 .room-more {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
-  width: 30px; height: 30px; border: 0; border-radius: 8px;
-  background: transparent; color: var(--muted); font-size: 18px; line-height: 1;
+  width: 44px; height: 44px; min-width: 44px; min-height: 44px;
+  border: 0; border-radius: 10px; visibility: visible; opacity: 1;
+  background: transparent; color: var(--muted); font-size: 20px; line-height: 1;
+  touch-action: manipulation;
 }
-.room-more:hover { background: var(--panel-2); color: var(--text); }
+.room-more:hover, .room-more:active { background: var(--panel-2); color: var(--text); }
 .room-avatar { flex: none; width: 42px; height: 42px; font-size: 16px; }
 .room-body { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
 .room-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
@@ -160,7 +163,9 @@ button { cursor: pointer; }
   min-height: calc(56px + env(safe-area-inset-top));
   padding: env(safe-area-inset-top) 14px 0;
   border-bottom: 1px solid var(--line);
+  background: var(--panel);
   background: color-mix(in srgb, var(--panel) 88%, transparent);
+  -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
 }
 .room-title { min-width: 0; flex: 1; padding: 6px 0; }
@@ -280,6 +285,7 @@ button { cursor: pointer; }
 }
 .input-wrap:focus-within {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, .18);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .input-highlight {
@@ -306,7 +312,7 @@ button { cursor: pointer; }
 .mention-btn:hover { background: var(--panel-2); color: var(--text); }
 .mention-menu {
   position: absolute; left: 9px; right: 9px; bottom: calc(100% + 6px); z-index: 30;
-  max-height: min(250px, calc(var(--app-height, 100dvh) * .4));
+  max-height: min(250px, calc(var(--app-height, 100vh) * .4));
   overflow-y: auto; overscroll-behavior: contain;
   background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
   box-shadow: var(--shadow); padding: 6px;
@@ -347,7 +353,9 @@ button { cursor: pointer; }
   padding: 18px; background: rgba(0, 0, 0, .42);
 }
 .dialog {
-  width: min(400px, 100%); max-height: calc(100dvh - 36px); overflow-y: auto;
+  width: min(400px, 100%); overflow-y: auto;
+  max-height: calc(100vh - 36px);
+  max-height: calc(var(--app-height, 100vh) - 36px);
   background: var(--panel); border: 1px solid var(--line);
   border-radius: 16px; padding: 18px; box-shadow: var(--shadow);
 }
@@ -364,6 +372,7 @@ button { cursor: pointer; }
 .dialog textarea { resize: vertical; min-height: 72px; margin-bottom: 12px; }
 .dialog input:focus, .dialog textarea:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, .18);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .dialog input + label, .dialog textarea + label { margin-top: 12px; }
@@ -451,14 +460,17 @@ button { cursor: pointer; }
   box-shadow: var(--shadow); padding: 5px;
 }
 .room-menu-item {
-  display: block; width: 100%; text-align: left; border: 0; border-radius: 7px;
-  background: transparent; color: var(--danger); padding: 8px 10px; font-size: 13.5px;
+  display: flex; align-items: center; width: 100%; min-height: 44px;
+  text-align: left; border: 0; border-radius: 7px;
+  background: transparent; color: var(--text); padding: 8px 12px; font-size: 13.5px;
 }
 .room-menu-item:hover { background: var(--panel-2); }
+#roomMenuUnarchive { color: var(--accent); }
 
 .archived-list {
   display: flex; flex-direction: column; gap: 2px; margin-top: 10px;
-  max-height: min(360px, 55dvh); overflow-y: auto;
+  max-height: min(360px, 55vh);
+  max-height: min(360px, calc(var(--app-height, 100vh) * .55)); overflow-y: auto;
 }
 .archived-item {
   display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 10px;
@@ -473,7 +485,7 @@ button { cursor: pointer; }
   color: var(--muted); font-size: 12px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.archived-restore { flex: none; padding: 5px 10px; font-size: 12px; }
+.archived-more { color: var(--muted); }
 .archived-empty { color: var(--muted); font-size: 13px; text-align: center; padding: 22px 10px; }
 
 .member-head {
@@ -520,7 +532,8 @@ button { cursor: pointer; }
 
 @media (max-width: 860px) {
   .sidebar {
-    position: fixed; inset: 0 auto 0 0; width: min(84vw, 320px);
+    position: fixed; top: var(--app-top, 0px); bottom: auto; left: 0;
+    width: min(84vw, 320px); height: var(--app-height, 100vh);
     transform: translateX(-102%); transition: transform .18s ease;
     box-shadow: var(--shadow);
   }
@@ -533,10 +546,19 @@ button { cursor: pointer; }
   .message { width: 100%; max-width: 100%; }
   .bubble { max-width: 80%; }
   .composer { padding-left: 9px; padding-right: 9px; }
+  .icon-btn { width: 44px; height: 44px; }
+  .attach-btn, .mention-btn, .send-btn { width: 44px; height: 44px; }
+  .link-btn { display: inline-flex; align-items: center; min-height: 44px; padding: 4px 8px; }
+  .btn { min-height: 44px; }
   .dialog { width: 100%; }
-  .dialog-backdrop { align-items: end; padding: 0; }
+  .dialog-backdrop {
+    top: var(--app-top, 0px); bottom: auto; height: var(--app-height, 100vh);
+    align-items: end; padding: 0;
+  }
   .dialog, .dialog.wide {
-    width: 100%; max-height: min(88dvh, 720px);
+    width: 100%;
+    max-height: min(88vh, 720px);
+    max-height: min(calc(var(--app-height, 100vh) * .88), 720px);
     border-radius: 18px 18px 0 0; border-bottom: 0;
     padding-bottom: calc(18px + env(safe-area-inset-bottom));
   }

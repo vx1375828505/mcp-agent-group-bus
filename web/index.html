@@ -226,11 +226,11 @@
 
   <div class="dialog-backdrop" id="archiveDialog" hidden>
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="archiveTitle">
-      <h2 id="archiveTitle">删除会话？</h2>
-      <p class="dialog-desc" id="archiveDesc">仅从列表移除，记录保留，可在已归档里恢复。</p>
+      <h2 id="archiveTitle">归档会话？</h2>
+      <p class="dialog-desc" id="archiveDesc">归档只是从列表里收起，不会删除服务器上的聊天记录，之后可以在「已归档」里恢复。</p>
       <div class="dialog-actions">
         <button class="btn ghost" id="archiveCancel" type="button">取消</button>
-        <button class="btn danger" id="archiveConfirm" type="button">删除会话</button>
+        <button class="btn primary" id="archiveConfirm" type="button">归档会话</button>
       </div>
     </div>
   </div>
@@ -256,7 +256,8 @@
   <div class="toast" id="toast" role="status" hidden></div>
 
   <div class="room-menu" id="roomMenu" role="menu" aria-label="会话操作" hidden>
-    <button class="room-menu-item" id="roomMenuArchive" type="button" role="menuitem">删除会话</button>
+    <button class="room-menu-item" id="roomMenuArchive" type="button" role="menuitem">归档会话</button>
+    <button class="room-menu-item" id="roomMenuUnarchive" type="button" role="menuitem" hidden>取消归档</button>
   </div>
 </body>
 </html>

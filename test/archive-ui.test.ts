@@ -259,6 +259,7 @@ beforeAll(async () => {
   store.ensureRoom("project", "项目讨论", "group", now);
   store.addRoomMember("project", agentA.id);
   store.ensureRoom("random", "闲聊", "group", now);
+  store.ensureRoom("long", "一个非常非常非常非常非常长的会话名称用来检查按钮不会被挤掉", "group", now);
 
   await postHumanMessage("project", "保留我");
   await postHumanMessage("random", "随便聊聊");
@@ -305,7 +306,7 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
       );
       await waitForCondition(
         client,
-        `document.querySelectorAll('.room-item[data-room-id]').length === 2`,
+        `document.querySelectorAll('.room-item[data-room-id]').length === 3`,
       );
 
       const layout = await evaluate<{ scrollWidth: number; innerWidth: number }>(
@@ -320,6 +321,38 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
         client,
         `document.querySelector('#sidebar').getBoundingClientRect().left >= 0`,
       );
+
+      const moreInfo = await evaluate<{
+        width: number;
+        height: number;
+        display: string;
+        visibility: string;
+        opacity: string;
+        right: number;
+        sidebarRight: number;
+      }>(
+        client,
+        `(() => {
+          const button = document.querySelector('.room-item[data-room-id="long"] .room-more');
+          const rect = button.getBoundingClientRect();
+          const style = getComputedStyle(button);
+          return {
+            width: rect.width,
+            height: rect.height,
+            display: style.display,
+            visibility: style.visibility,
+            opacity: style.opacity,
+            right: rect.right,
+            sidebarRight: document.querySelector('#sidebar').getBoundingClientRect().right,
+          };
+        })()`,
+      );
+      expect(moreInfo.width).toBeGreaterThanOrEqual(44);
+      expect(moreInfo.height).toBeGreaterThanOrEqual(44);
+      expect(moreInfo.display).not.toBe("none");
+      expect(moreInfo.visibility).not.toBe("hidden");
+      expect(Number(moreInfo.opacity)).toBeGreaterThan(0.9);
+      expect(moreInfo.right).toBeLessThanOrEqual(moreInfo.sidebarRight + 0.5);
 
       const openedMenu = await evaluate<{ text: string; left: number; right: number; top: number; bottom: number }>(
         client,
@@ -336,7 +369,8 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
           };
         })()`,
       );
-      expect(openedMenu.text).toContain("删除会话");
+      expect(openedMenu.text).toContain("归档会话");
+      expect(openedMenu.text).not.toContain("删除会话");
       expect(openedMenu.left).toBeGreaterThanOrEqual(0);
       expect(openedMenu.right).toBeLessThanOrEqual(320.5);
       expect(openedMenu.top).toBeGreaterThanOrEqual(0);
@@ -349,7 +383,10 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
         client,
         `document.querySelector('.room-item[data-room-id="project"] .room-more').click()`,
       );
-      await waitForCondition(client, `!document.querySelector('#roomMenu').hidden`);
+      await waitForCondition(
+        client,
+        `!document.querySelector('#roomMenu').hidden && !document.querySelector('#roomMenuArchive').hidden && document.querySelector('#roomMenuUnarchive').hidden`,
+      );
       await evaluate(client, `document.querySelector('#roomMenuArchive').click()`);
       await waitForCondition(client, `!document.querySelector('#archiveDialog').hidden`);
 
@@ -357,7 +394,8 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
         client,
         `document.querySelector('#archiveDesc').textContent`,
       );
-      expect(copy).toContain("仅从列表移除，记录保留，可在已归档里恢复");
+      expect(copy).toContain("不会删除服务器上的聊天记录");
+      expect(copy).toContain("收起");
 
       const dialog = await evaluate<{ left: number; right: number }>(
         client,
@@ -389,17 +427,28 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
         client,
         `!document.querySelector('#archivedDialog').hidden && Boolean(document.querySelector('.archived-item[data-room-id="project"]'))`,
       );
-      expect(
-        await evaluate<string>(
-          client,
-          `document.querySelector('.archived-item[data-room-id="project"] .archived-restore').textContent`,
-        ),
-      ).toBe("恢复");
+      const archivedMore = await evaluate<{ width: number; height: number }>(
+        client,
+        `(() => {
+          const rect = document.querySelector('.archived-item[data-room-id="project"] .room-more').getBoundingClientRect();
+          return { width: rect.width, height: rect.height };
+        })()`,
+      );
+      expect(archivedMore.width).toBeGreaterThanOrEqual(44);
+      expect(archivedMore.height).toBeGreaterThanOrEqual(44);
 
       await evaluate(
         client,
-        `document.querySelector('.archived-item[data-room-id="project"] .archived-restore').click()`,
+        `document.querySelector('.archived-item[data-room-id="project"] .room-more').click()`,
       );
+      await waitForCondition(
+        client,
+        `!document.querySelector('#roomMenu').hidden && !document.querySelector('#roomMenuUnarchive').hidden && document.querySelector('#roomMenuArchive').hidden`,
+      );
+      expect(await evaluate<string>(client, `document.querySelector('#roomMenuUnarchive').textContent`)).toBe(
+        "取消归档",
+      );
+      await evaluate(client, `document.querySelector('#roomMenuUnarchive').click()`);
       await waitForCondition(
         client,
         `Boolean(document.querySelector('#archivedList .archived-empty')) && Boolean(document.querySelector('.room-item[data-room-id="project"]'))`,
@@ -426,7 +475,7 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
       await sleep(700);
       await waitForCondition(client, `!document.querySelector('#roomMenu').hidden`);
       expect(await evaluate<string>(client, `document.querySelector('#roomMenu').textContent`)).toContain(
-        "删除会话",
+        "归档会话",
       );
       await evaluate(
         client,
@@ -437,4 +486,259 @@ describe.skipIf(!chromePath)("room archive UI at 320px", () => {
     },
     40000,
   );
+});
+
+async function setViewport(width: number, height: number): Promise<void> {
+  const client = chrome!.client;
+  const mobile = width <= 860;
+  await client.send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 2,
+    mobile,
+  });
+  await client.send("Emulation.setTouchEmulationEnabled", {
+    enabled: mobile,
+    maxTouchPoints: mobile ? 5 : 1,
+  });
+}
+
+async function loadArchivePage(): Promise<void> {
+  const client = chrome!.client;
+  await fetch(`${baseUrl}/api/rooms/project/unarchive`, { method: "POST" });
+  await client.send("Page.navigate", { url: `${baseUrl}/?room=project` });
+  await waitForCondition(
+    client,
+    `document.querySelector('#roomTitle')?.textContent === '项目讨论'`,
+  );
+  await waitForCondition(
+    client,
+    `document.querySelectorAll('.room-item[data-room-id]').length === 3`,
+  );
+}
+
+async function openSidebarFor(width: number): Promise<void> {
+  if (width > 860) return;
+  const client = chrome!.client;
+  await evaluate(client, `document.querySelector('#openSidebar').click()`);
+  await waitForCondition(
+    client,
+    `document.querySelector('#sidebar').getBoundingClientRect().left >= 0`,
+  );
+  await sleep(220);
+}
+
+async function assertNoHorizontalScroll(width: number): Promise<void> {
+  const layout = await evaluate<{ scrollWidth: number; innerWidth: number }>(
+    chrome!.client,
+    `({ scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth })`,
+  );
+  expect(layout.innerWidth).toBe(width);
+  expect(layout.scrollWidth).toBeLessThanOrEqual(width + 1);
+}
+
+async function elementBox(selector: string): Promise<{
+  width: number;
+  height: number;
+  display: string;
+  visibility: string;
+  opacity: string;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}> {
+  return evaluate(
+    chrome!.client,
+    `(() => {
+      const element = document.querySelector(${JSON.stringify(selector)});
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return {
+        width: rect.width, height: rect.height,
+        display: style.display, visibility: style.visibility, opacity: style.opacity,
+        left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+      };
+    })()`,
+  );
+}
+
+function expectInsideViewport(
+  box: { left: number; right: number; top: number; bottom: number },
+  width: number,
+  height: number,
+): void {
+  expect(box.left).toBeGreaterThanOrEqual(-0.5);
+  expect(box.right).toBeLessThanOrEqual(width + 0.5);
+  expect(box.top).toBeGreaterThanOrEqual(-0.5);
+  expect(box.bottom).toBeLessThanOrEqual(height + 0.5);
+}
+
+async function archiveAndRestoreFromMenu(width: number, height: number): Promise<void> {
+  const client = chrome!.client;
+  await setViewport(width, height);
+  await loadArchivePage();
+  await assertNoHorizontalScroll(width);
+  await openSidebarFor(width);
+
+  const more = await elementBox('.room-item[data-room-id="long"] .room-more');
+  const sidebar = await elementBox("#sidebar");
+  expect(more.width).toBeGreaterThanOrEqual(44);
+  expect(more.height).toBeGreaterThanOrEqual(44);
+  expect(more.display).not.toBe("none");
+  expect(more.visibility).not.toBe("hidden");
+  expect(Number(more.opacity)).toBeGreaterThan(0.9);
+  expect(more.right).toBeLessThanOrEqual(sidebar.right + 0.5);
+
+  const longName = await evaluate<{
+    overflow: string;
+    textOverflow: string;
+    whiteSpace: string;
+  }>(
+    client,
+    `(() => {
+      const style = getComputedStyle(
+        document.querySelector('.room-item[data-room-id="long"] .room-name'),
+      );
+      return {
+        overflow: style.overflow,
+        textOverflow: style.textOverflow,
+        whiteSpace: style.whiteSpace,
+      };
+    })()`,
+  );
+  expect(longName.overflow).toBe("hidden");
+  expect(longName.textOverflow).toBe("ellipsis");
+  expect(longName.whiteSpace).toBe("nowrap");
+
+  await evaluate(
+    client,
+    `document.querySelector('.room-item[data-room-id="project"] .room-more').click()`,
+  );
+  await waitForCondition(
+    client,
+    `!document.querySelector('#roomMenu').hidden && !document.querySelector('#roomMenuArchive').hidden && document.querySelector('#roomMenuUnarchive').hidden`,
+  );
+  expectInsideViewport(await elementBox("#roomMenu"), width, height);
+
+  await evaluate(client, `document.querySelector('#roomMenuArchive').click()`);
+  await waitForCondition(client, `!document.querySelector('#archiveDialog').hidden`);
+  const copy = await evaluate<string>(
+    client,
+    `document.querySelector('#archiveDesc').textContent`,
+  );
+  expect(copy).toContain("不会删除服务器上的聊天记录");
+  expect(copy).toContain("收起");
+  expectInsideViewport(await elementBox("#archiveDialog .dialog"), width, height);
+
+  await evaluate(client, `document.querySelector('#archiveConfirm').click()`);
+  await waitForCondition(
+    client,
+    `document.querySelector('#archiveDialog').hidden && !document.querySelector('.room-item[data-room-id="project"]')`,
+  );
+
+  const defaultRooms = (await fetch(`${baseUrl}/api/rooms`).then((response) =>
+    response.json(),
+  )) as { rooms: Array<{ room_id: string }> };
+  expect(defaultRooms.rooms.map((room) => room.room_id)).not.toContain("project");
+
+  await evaluate(client, `document.querySelector('#archivedBtn').click()`);
+  await waitForCondition(
+    client,
+    `!document.querySelector('#archivedDialog').hidden && Boolean(document.querySelector('.archived-item[data-room-id="project"]'))`,
+  );
+  const archivedMore = await elementBox(
+    '.archived-item[data-room-id="project"] .room-more',
+  );
+  expect(archivedMore.width).toBeGreaterThanOrEqual(44);
+  expect(archivedMore.height).toBeGreaterThanOrEqual(44);
+  expectInsideViewport(await elementBox("#archivedDialog .dialog"), width, height);
+
+  await evaluate(
+    client,
+    `document.querySelector('.archived-item[data-room-id="project"] .room-more').click()`,
+  );
+  await waitForCondition(
+    client,
+    `!document.querySelector('#roomMenu').hidden && !document.querySelector('#roomMenuUnarchive').hidden && document.querySelector('#roomMenuArchive').hidden`,
+  );
+  await evaluate(client, `document.querySelector('#roomMenuUnarchive').click()`);
+  await waitForCondition(
+    client,
+    `Boolean(document.querySelector('#archivedList .archived-empty')) && Boolean(document.querySelector('.room-item[data-room-id="project"]'))`,
+  );
+
+  const restoredRooms = (await fetch(`${baseUrl}/api/rooms`).then((response) =>
+    response.json(),
+  )) as { rooms: Array<{ room_id: string }> };
+  expect(restoredRooms.rooms.map((room) => room.room_id)).toContain("project");
+
+  await evaluate(client, `document.querySelector('#archivedClose').click()`);
+  await waitForCondition(client, `document.querySelector('#archivedDialog').hidden`);
+}
+
+describe.skipIf(!chromePath)("room archive UI across viewports", () => {
+  it(
+    "archives and restores with a permanent ⋯ menu at 390px",
+    async () => {
+      await archiveAndRestoreFromMenu(390, 844);
+    },
+    40000,
+  );
+
+  it(
+    "archives and restores with a permanent ⋯ menu at 1440px",
+    async () => {
+      await archiveAndRestoreFromMenu(1440, 900);
+    },
+    40000,
+  );
+
+  it(
+    "archives and restores on a phone in landscape",
+    async () => {
+      await archiveAndRestoreFromMenu(844, 390);
+    },
+    40000,
+  );
+
+  it("stays scroll-free and usable from small phones to wide desktops", async () => {
+    const viewports = [
+      { width: 320, height: 640 },
+      { width: 375, height: 667 },
+      { width: 390, height: 844 },
+      { width: 430, height: 932 },
+      { width: 768, height: 1024 },
+      { width: 844, height: 390 },
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+    ];
+    const client = chrome!.client;
+    for (const viewport of viewports) {
+      await setViewport(viewport.width, viewport.height);
+      await loadArchivePage();
+      await assertNoHorizontalScroll(viewport.width);
+
+      const topbar = await elementBox(".topbar");
+      const composer = await elementBox(".composer");
+      const messages = await elementBox("#messages");
+      const input = await elementBox("#inputWrap");
+      expectInsideViewport(topbar, viewport.width, viewport.height);
+      expect(topbar.width).toBeGreaterThan(200);
+      expectInsideViewport(composer, viewport.width, viewport.height);
+      expectInsideViewport(input, viewport.width, viewport.height);
+      expect(composer.width).toBeGreaterThan(200);
+      expect(input.width).toBeGreaterThan(80);
+      expect(messages.width).toBeGreaterThan(0);
+      expect(messages.height).toBeGreaterThan(0);
+
+      await openSidebarFor(viewport.width);
+      const sidebar = await elementBox("#sidebar");
+      const more = await elementBox('.room-item[data-room-id="long"] .room-more');
+      expect(sidebar.width).toBeLessThanOrEqual(viewport.width + 0.5);
+      expect(more.width).toBeGreaterThanOrEqual(44);
+      expect(more.height).toBeGreaterThanOrEqual(44);
+      expect(more.right).toBeLessThanOrEqual(sidebar.right + 0.5);
+    }
+  }, 40000);
 });

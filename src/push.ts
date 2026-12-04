@@ -302,6 +302,7 @@ export class PushDispatcher {
       },
       this.config.pushTimeoutMs,
     );
+    if (this.closed) return;
 
     if (result.ok) {
       this.store.markPushDelivered(row.message_id, agent.id, new Date().toISOString());

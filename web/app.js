@@ -9,6 +9,7 @@
     roomSearch: $("#roomSearch"),
     roomMenu: $("#roomMenu"),
     roomMenuArchive: $("#roomMenuArchive"),
+    roomMenuUnarchive: $("#roomMenuUnarchive"),
     archiveDialog: $("#archiveDialog"),
     archiveDesc: $("#archiveDesc"),
     archiveCancel: $("#archiveCancel"),
@@ -645,7 +646,7 @@
       more.dataset.roomId = room.room_id;
       more.setAttribute("aria-label", `会话操作：${roomTitleOf(room)}`);
       more.setAttribute("aria-haspopup", "menu");
-      more.textContent = "⋯";
+      more.textContent = "…";
       more.addEventListener("click", (event) => {
         event.stopPropagation();
         openRoomMenu(room, more);
@@ -727,8 +728,10 @@
     state.roomMenu = null;
   }
 
-  function openRoomMenu(room, anchor) {
+  function openRoomMenu(room, anchor, archived = false) {
     state.roomMenu = room;
+    els.roomMenuArchive.hidden = archived;
+    els.roomMenuUnarchive.hidden = !archived;
     els.roomMenu.hidden = false;
     const rect = anchor.getBoundingClientRect();
     const menuRect = els.roomMenu.getBoundingClientRect();
@@ -747,9 +750,15 @@
     closeRoomMenu();
     state.archiveTarget = room;
     els.archiveDesc.textContent =
-      `将「${roomTitleOf(room)}」从列表移除。仅从列表移除，记录保留，可在已归档里恢复。`;
+      `归档「${roomTitleOf(room)}」只是把它从会话列表里收起，不会删除服务器上的聊天记录，之后可以在「已归档」里恢复。`;
     els.archiveDialog.hidden = false;
     els.archiveConfirm.focus();
+  }
+
+  function requestUnarchive(room) {
+    if (!room) return;
+    closeRoomMenu();
+    void restoreRoom(room, null);
   }
 
   async function confirmArchive() {
@@ -783,7 +792,7 @@
           setConnection("idle", "待连接");
         }
       }
-      toast("已移除会话，可在「已归档」中恢复");
+      toast("已归档会话，可在「已归档」中恢复");
     } catch (error) {
       if (error.status !== 401) toast(error.message || "删除失败");
     } finally {
@@ -816,17 +825,19 @@
       preview.textContent = roomPreview(room);
       body.append(name, preview);
 
-      const restore = document.createElement("button");
-      restore.type = "button";
-      restore.className = "btn ghost archived-restore";
-      restore.dataset.roomId = room.room_id;
-      restore.setAttribute("aria-label", `恢复 ${roomTitleOf(room)}`);
-      restore.textContent = "恢复";
-      restore.addEventListener("click", () => {
-        void restoreRoom(room, restore);
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "room-more archived-more";
+      more.dataset.roomId = room.room_id;
+      more.setAttribute("aria-label", `会话操作：${roomTitleOf(room)}`);
+      more.setAttribute("aria-haspopup", "menu");
+      more.textContent = "…";
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openRoomMenu(room, more, true);
       });
 
-      row.append(avatar, body, restore);
+      row.append(avatar, body, more);
       els.archivedList.append(row);
     }
   }
@@ -1683,8 +1694,11 @@
   }
 
   function syncViewport() {
-    const height = window.visualViewport?.height ?? window.innerHeight;
+    const viewport = window.visualViewport;
+    const height = viewport?.height ?? window.innerHeight;
+    const top = viewport?.offsetTop ?? 0;
     document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`);
+    document.documentElement.style.setProperty("--app-top", `${Math.round(top)}px`);
   }
 
   function openLightbox(url, filename) {
@@ -1734,6 +1748,7 @@
   });
 
   els.roomMenuArchive.addEventListener("click", () => requestArchive(state.roomMenu));
+  els.roomMenuUnarchive.addEventListener("click", () => requestUnarchive(state.roomMenu));
   els.archiveCancel.addEventListener("click", () => {
     state.archiveTarget = null;
     els.archiveDialog.hidden = true;
@@ -2085,6 +2100,7 @@
   renderPending();
   syncViewport();
   window.visualViewport?.addEventListener("resize", syncViewport);
+  window.visualViewport?.addEventListener("scroll", syncViewport);
   window.addEventListener("orientationchange", syncViewport);
   window.addEventListener("resize", syncViewport);
   void boot();
