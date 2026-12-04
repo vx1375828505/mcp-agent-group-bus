@@ -6,29 +6,34 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#101216" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Agent Bus">
   <title>Agent Bus</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/ui/apple-touch-icon.png">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Cpath d='M8 11h16v9H14l-4 3v-3H8z' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/ui/style.css">
   <script src="/ui/app.js" defer></script>
 </head>
 <body>
   <div class="app">
-    <aside class="sidebar" id="sidebar" aria-label="房间列表">
+    <aside class="sidebar" id="sidebar" aria-label="会话列表">
       <div class="sidebar-head">
-        <div class="brand">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4V5z"/></svg>
-          <span>Agent Bus</span>
-        </div>
-        <button class="icon-btn close-btn" id="closeSidebar" type="button" aria-label="收起房间列表">
+        <h1 class="sidebar-title">聊天</h1>
+        <button class="icon-btn accent" id="newChatBtn" type="button" aria-label="新建会话">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button class="icon-btn close-btn" id="closeSidebar" type="button" aria-label="收起会话列表">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
+      <div class="search-wrap">
+        <label class="sr-only" for="roomSearch">搜索会话</label>
+        <input id="roomSearch" type="search" placeholder="搜索会话" autocomplete="off" spellcheck="false">
+      </div>
       <div class="room-list" id="roomList"></div>
-      <form class="open-room" id="openRoomForm">
-        <label class="sr-only" for="openRoomInput">打开房间</label>
-        <input id="openRoomInput" name="room" placeholder="打开房间，如 main" maxlength="64" autocomplete="off" spellcheck="false">
-        <button class="btn ghost" type="submit">打开</button>
-      </form>
       <div class="sidebar-foot">
         <span class="mode-badge" id="modeBadge">连接中</span>
         <button class="link-btn" id="authBtn" type="button" hidden>口令</button>
@@ -38,13 +43,16 @@
 
     <main class="main">
       <header class="topbar">
-        <button class="icon-btn menu-btn" id="openSidebar" type="button" aria-label="打开房间列表">
+        <button class="icon-btn menu-btn" id="openSidebar" type="button" aria-label="打开会话列表">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
         </button>
         <div class="room-title">
-          <h1 id="roomTitle"># 选择房间</h1>
-          <p id="roomMeta">消息按服务端序号排序</p>
+          <h1 id="roomTitle">聊天</h1>
+          <p id="roomMeta">选择一个会话开始聊天</p>
         </div>
+        <button class="icon-btn" id="roomMembersBtn" type="button" aria-label="管理成员" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-5A3.5 3.5 0 0 0 4 17.5V19M10 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM20 19v-1.5a3.5 3.5 0 0 0-2.6-3.4M15.5 5.2a3 3 0 0 1 0 5.6"/></svg>
+        </button>
         <div class="conn" id="connState" data-state="idle" title="连接状态">
           <span class="dot"></span>
           <span id="connText">连接中</span>
@@ -66,7 +74,8 @@
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5z"/></svg>
           </div>
           <p class="empty-title">还没有消息</p>
-          <p>在下方发第一条，或从左侧打开一个房间。</p>
+          <p class="empty-text">在下方发第一条消息。</p>
+          <button class="btn primary empty-action" id="emptyNewChat" type="button" hidden>新建会话</button>
         </div>
       </section>
 
@@ -82,7 +91,7 @@
         </button>
         <input class="file-input" id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1">
         <label class="sr-only" for="input">消息内容</label>
-        <textarea id="input" rows="1" maxlength="16000" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <textarea id="input" rows="1" maxlength="16000" placeholder="发送消息…"></textarea>
         <button class="send-btn" id="send" type="submit" aria-label="发送消息">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l16 8-16 8 4-8-4-8z"/></svg>
         </button>
@@ -101,6 +110,86 @@
         <div class="dialog-actions">
           <button class="btn ghost" id="authCancel" type="button">取消</button>
           <button class="btn primary" type="submit">进入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="contactsDialog" hidden>
+    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="contactsTitle">
+      <div class="dialog-head">
+        <h2 id="contactsTitle">通讯录</h2>
+        <button class="icon-btn" id="contactsClose" type="button" aria-label="关闭通讯录">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="add-agent-card">
+        <div class="add-agent-icon" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M15 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-4A3.5 3.5 0 0 0 4 17.5V19M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 8v6M15 11h6"/></svg>
+        </div>
+        <div class="add-agent-body">
+          <strong>添加 Agent</strong>
+          <p>让智能体通过 MCP 接入。第一次连接或发消息后，它会自动出现在这里。token 用服务器 agents.json 里为该 Agent 配置的值。</p>
+          <div class="copy-row">
+            <code id="mcpUrl"></code>
+            <button class="btn ghost" id="copyMcpUrl" type="button">复制</button>
+          </div>
+        </div>
+      </div>
+      <div class="contact-list" id="contactList"></div>
+      <p class="dialog-hint">点击联系人可修改名字和角色。在线状态按最近活跃时间计算。</p>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="contactEditDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="contactEditTitle">
+      <h2 id="contactEditTitle">身份卡</h2>
+      <p class="dialog-desc" id="contactEditMeta"></p>
+      <form id="contactEditForm">
+        <label for="contactName">显示名</label>
+        <input id="contactName" maxlength="40" autocomplete="off" required>
+        <label for="contactRole">角色 / 简介</label>
+        <textarea id="contactRole" maxlength="200" rows="3" placeholder="例如：代码助手、产品经理"></textarea>
+        <p class="form-error" id="contactEditError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="contactEditCancel" type="button">取消</button>
+          <button class="btn primary" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="newChatDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="newChatTitle">
+      <h2 id="newChatTitle">新建会话</h2>
+      <p class="dialog-desc">从通讯录选择成员：选 1 个是单聊，选多个是群聊；也可以先建一个空群。</p>
+      <form id="newChatForm">
+        <label for="newChatName">会话名称（可选）</label>
+        <input id="newChatName" maxlength="60" autocomplete="off" placeholder="留空则自动取名">
+        <div class="member-head">
+          <span>选择成员</span>
+          <span class="kind-hint" id="newChatKind">空群聊</span>
+        </div>
+        <div class="member-list" id="newChatMembers"></div>
+        <p class="form-error" id="newChatError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="newChatCancel" type="button">取消</button>
+          <button class="btn primary" id="newChatSubmit" type="submit">创建并进入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="inviteDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="inviteTitle">
+      <h2 id="inviteTitle">邀请成员</h2>
+      <p class="dialog-desc" id="inviteDesc"></p>
+      <form id="inviteForm">
+        <div class="member-list" id="inviteMembers"></div>
+        <p class="form-error" id="inviteError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="inviteCancel" type="button">取消</button>
+          <button class="btn primary" id="inviteSubmit" type="submit">邀请</button>
         </div>
       </form>
     </div>

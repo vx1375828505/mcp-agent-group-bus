@@ -59,6 +59,30 @@ export type RoomSummaryRow = {
   created_at: string;
 };
 
+export type RoomRow = {
+  room_id: string;
+  name: string;
+  kind: string;
+  created_at: string;
+};
+
+export type RoomMemberRow = {
+  room_id: string;
+  member_id: string;
+  member_name: string;
+  member_kind: string;
+  position: number;
+};
+
+export type ContactRow = {
+  id: string;
+  name: string;
+  role: string;
+  kind: string;
+  first_seen: string;
+  last_seen: string;
+};
+
 export function senderKind(senderId: string): SenderKind {
   return senderId === HUMAN_ID ? "human" : "agent";
 }
@@ -113,6 +137,32 @@ CREATE TABLE IF NOT EXISTS message_attachments (
 
 CREATE INDEX IF NOT EXISTS idx_message_attachments_attachment
   ON message_attachments (attachment_id);
+
+CREATE TABLE IF NOT EXISTS contacts (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  role       TEXT NOT NULL DEFAULT '',
+  kind       TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  last_seen  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_last_seen
+  ON contacts (last_seen);
+
+CREATE TABLE IF NOT EXISTS rooms (
+  room_id    TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id   TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
+  member_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  position  INTEGER NOT NULL,
+  PRIMARY KEY (room_id, member_id)
+);
 `;
 
 export function openDatabase(filePath: string): Database.Database {
@@ -290,6 +340,135 @@ export class MessageStore {
          LIMIT ?`,
       )
       .all(limit) as RoomSummaryRow[];
+  }
+
+  getContact(id: string): ContactRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM contacts WHERE id = ?")
+      .get(id) as ContactRow | undefined;
+  }
+
+  ensureContact(id: string, name: string, kind: string, now: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO contacts (id, name, role, kind, first_seen, last_seen)
+         VALUES (?, ?, '', ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen`,
+      )
+      .run(id, name, kind, now, now);
+  }
+
+  touchContact(id: string, now: string): void {
+    this.db.prepare("UPDATE contacts SET last_seen = ? WHERE id = ?").run(now, id);
+  }
+
+  updateContact(id: string, patch: { name?: string; role?: string }, now: string): void {
+    const current = this.getContact(id);
+    if (!current) return;
+    this.db
+      .prepare("UPDATE contacts SET name = ?, role = ?, last_seen = ? WHERE id = ?")
+      .run(patch.name ?? current.name, patch.role ?? current.role, now, id);
+  }
+
+  listContacts(): ContactRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM contacts
+         ORDER BY CASE kind WHEN 'human' THEN 0 ELSE 1 END, last_seen DESC`,
+      )
+      .all() as ContactRow[];
+  }
+
+  getRoom(roomId: string): RoomRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM rooms WHERE room_id = ?")
+      .get(roomId) as RoomRow | undefined;
+  }
+
+  ensureRoom(roomId: string, name: string, kind: string, createdAt: string): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO rooms (room_id, name, kind, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(roomId, name, kind, createdAt);
+  }
+
+  createRoom(room: RoomRow, memberIds: string[]): void {
+    const transaction = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO rooms (room_id, name, kind, created_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(room.room_id, room.name, room.kind, room.created_at);
+      const insertMember = this.db.prepare(
+        `INSERT INTO room_members (room_id, member_id, position)
+         VALUES (?, ?, ?)`,
+      );
+      memberIds.forEach((memberId, index) => {
+        insertMember.run(room.room_id, memberId, index);
+      });
+    });
+    transaction();
+  }
+
+  addRoomMember(roomId: string, memberId: string): void {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(position), -1) AS position
+         FROM room_members WHERE room_id = ?`,
+      )
+      .get(roomId) as { position: number };
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO room_members (room_id, member_id, position)
+         VALUES (?, ?, ?)`,
+      )
+      .run(roomId, memberId, row.position + 1);
+  }
+
+  listRoomMeta(): RoomRow[] {
+    return this.db.prepare("SELECT * FROM rooms").all() as RoomRow[];
+  }
+
+  updateRoomName(roomId: string, name: string): void {
+    this.db.prepare("UPDATE rooms SET name = ? WHERE room_id = ?").run(name, roomId);
+  }
+
+  listRoomMembers(roomId: string): RoomMemberRow[] {
+    return this.db
+      .prepare(
+        `SELECT rm.room_id, rm.member_id, rm.position,
+                c.name AS member_name, c.kind AS member_kind
+         FROM room_members rm
+         JOIN contacts c ON c.id = rm.member_id
+         WHERE rm.room_id = ?
+         ORDER BY rm.position ASC`,
+      )
+      .all(roomId) as RoomMemberRow[];
+  }
+
+  countRoomMessages(roomId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM messages WHERE room_id = ?")
+      .get(roomId) as { count: number };
+    return row.count;
+  }
+
+  getRoomStats(roomId: string, topicId: string): RoomSummaryRow | null {
+    return (this.db
+      .prepare(
+        `SELECT m.room_id, m.topic_id, m.seq AS latest_seq, m.sender_id,
+                m.sender_name, substr(m.content, 1, 200) AS content, m.created_at,
+                (SELECT COUNT(*) FROM messages c
+                  WHERE c.room_id = m.room_id AND c.topic_id = m.topic_id) AS message_count
+         FROM messages m
+         WHERE m.room_id = ? AND m.topic_id = ?
+         ORDER BY m.seq DESC
+         LIMIT 1`,
+      )
+      .get(roomId, topicId) as RoomSummaryRow | undefined) ?? null;
   }
 
   count(roomId?: string, topicId?: string): number {

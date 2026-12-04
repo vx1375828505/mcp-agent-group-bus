@@ -11,6 +11,7 @@ import { MessageService } from "../src/service.js";
 import type { AgentConfig, BusConfig } from "../src/types.js";
 
 const agentA: AgentConfig = { id: "agent-a", name: "Agent A", token: "token-agent-a-000001" };
+const agentB: AgentConfig = { id: "agent-b", name: "Agent B", token: "token-agent-b-000002" };
 const PASSWORD = "test-access-key-0123456789";
 
 const baseConfig: BusConfig = {
@@ -20,7 +21,7 @@ const baseConfig: BusConfig = {
   port: 0,
   dbPath: ":memory:",
   accessKey: undefined,
-  agents: [agentA],
+  agents: [agentA, agentB],
   defaultAgent: agentA,
   defaultTopic: "general",
   maxMessagesPerTurn: 100,
@@ -46,6 +47,14 @@ function api(path: string, options: RequestInit = {}): Promise<Response> {
 async function postJson(path: string, body: unknown, headers: Record<string, string> = {}) {
   return api(path, {
     method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+async function patchJson(path: string, body: unknown, headers: Record<string, string> = {}) {
+  return api(path, {
+    method: "PATCH",
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
@@ -208,8 +217,34 @@ describe("web page", () => {
     expect(total).toBeLessThan(200 * 1024);
   });
 
-  it("paginates history with before_seq and exposes both human and agent senders", async () => {
-    for (let index = 1; index <= 5; index += 1) {
+  it("serves a PWA manifest, service worker, icons and install metadata", async () => {
+    const manifest = await api("/manifest.webmanifest");
+    expect(manifest.status).toBe(200);
+    expect(manifest.headers.get("content-type")).toContain("application/manifest+json");
+    const manifestPayload = (await manifest.json()) as {
+      display: string;
+      icons: Array<{ src: string; purpose?: string }>;
+    };
+    expect(manifestPayload.display).toBe("standalone");
+    expect(manifestPayload.icons.length).toBeGreaterThan(0);
+    expect(manifestPayload.icons.some((icon) => icon.purpose === "maskable")).toBe(true);
+
+    const serviceWorker = await api("/sw.js");
+    expect(serviceWorker.status).toBe(200);
+    expect(serviceWorker.headers.get("content-type")).toContain("text/javascript");
+
+    const icon = await api("/ui/icon-192.png");
+    expect(icon.status).toBe(200);
+    expect(icon.headers.get("content-type")).toBe("image/png");
+
+    const page = await api("/");
+    const html = await page.text();
+    expect(html).toContain('rel="manifest"');
+    expect(html).toContain("apple-touch-icon");
+    expect(html).toContain("apple-mobile-web-app-capable");
+  });
+
+  it("paginates history with before_seq and exposes both human and agent senders", async () => {    for (let index = 1; index <= 5; index += 1) {
       service!.sendMessage(agentA, { room_id: "main", content: `agent-${index}` });
     }
     const human = await postJson("/api/rooms/main/messages", {
@@ -275,6 +310,126 @@ describe("web page", () => {
       second.reader.close();
       second.controller.abort();
     }
+  });
+});
+
+describe("contacts and conversations", () => {
+  it("registers the human and an agent in contacts only after activity", async () => {
+    const before = await api("/api/contacts");
+    const beforePayload = (await before.json()) as {
+      contacts: Array<{ id: string; kind: string; online: boolean }>;
+    };
+    expect(beforePayload.contacts.map((contact) => contact.id)).toEqual(["human"]);
+    expect(beforePayload.contacts[0].kind).toBe("human");
+
+    await callTool("send_message", { room_id: "seed-room", content: "hello" });
+
+    const after = await api("/api/contacts");
+    const afterPayload = (await after.json()) as {
+      contacts: Array<{ id: string; kind: string; online: boolean; last_seen: string }>;
+    };
+    const agent = afterPayload.contacts.find((contact) => contact.id === "agent-a");
+    expect(agent?.kind).toBe("agent");
+    expect(agent?.online).toBe(true);
+    expect(afterPayload.contacts.some((contact) => contact.id === "agent-b")).toBe(false);
+  });
+
+  it("creates a single chat, reuses it, and fills an empty group later", async () => {
+    await callTool("send_message", { room_id: "seed-room", content: "hello" });
+
+    const single = await postJson("/api/rooms", { name: "", member_ids: ["agent-a"] });
+    expect(single.status).toBe(201);
+    const singleRoom = (await single.json()) as {
+      room: { room_id: string; kind: string; name: string; members: Array<{ id: string }> };
+    };
+    expect(singleRoom.room.kind).toBe("single");
+    expect(singleRoom.room.name).toBe("Agent A");
+    expect(singleRoom.room.members.map((member) => member.id)).toEqual(["agent-a"]);
+
+    const again = await postJson("/api/rooms", { name: "", member_ids: ["agent-a"] });
+    const againRoom = (await again.json()) as { room: { room_id: string } };
+    expect(againRoom.room.room_id).toBe(singleRoom.room.room_id);
+
+    const empty = await postJson("/api/rooms", { name: "", member_ids: [] });
+    expect(empty.status).toBe(201);
+    const emptyRoom = (await empty.json()) as {
+      room: { room_id: string; kind: string; name: string; members: unknown[] };
+    };
+    expect(emptyRoom.room.kind).toBe("group");
+    expect(emptyRoom.room.name).toBe("新群聊");
+    expect(emptyRoom.room.members).toEqual([]);
+
+    const invited = await postJson(`/api/rooms/${emptyRoom.room.room_id}/members`, {
+      member_ids: ["agent-a"],
+    });
+    expect(invited.status).toBe(200);
+    const invitedRoom = (await invited.json()) as {
+      room: { name: string; members: Array<{ id: string }> };
+    };
+    expect(invitedRoom.room.members.map((member) => member.id)).toEqual(["agent-a"]);
+    expect(invitedRoom.room.name).toBe("Agent A");
+
+    const list = await api("/api/rooms");
+    const rooms = (await list.json()) as { rooms: Array<{ room_id: string }> };
+    expect(rooms.rooms.some((room) => room.room_id === singleRoom.room.room_id)).toBe(true);
+    expect(rooms.rooms.some((room) => room.room_id === emptyRoom.room.room_id)).toBe(true);
+
+    const denied = await postJson(`/api/rooms/${singleRoom.room.room_id}/members`, {
+      member_ids: ["agent-b"],
+    });
+    expect(denied.status).toBe(409);
+  });
+
+  it("creates a group and lets the web edit identity cards", async () => {
+    await callTool("send_message", { room_id: "seed-a", content: "a" });
+    await callTool(
+      "send_message",
+      { room_id: "seed-b", content: "b" },
+      { authorization: `Bearer ${agentB.token}` },
+    );
+
+    const group = await postJson("/api/rooms", {
+      name: "开发群",
+      member_ids: ["agent-a", "agent-b"],
+    });
+    expect(group.status).toBe(201);
+    const room = (await group.json()) as {
+      room: { room_id: string; kind: string; name: string; members: Array<{ id: string }> };
+    };
+    expect(room.room.kind).toBe("group");
+    expect(room.room.name).toBe("开发群");
+    expect(room.room.members.map((member) => member.id).sort()).toEqual(["agent-a", "agent-b"]);
+
+    const patched = await patchJson("/api/contacts/agent-a", {
+      name: "小助手",
+      role: "代码助手",
+    });
+    expect(patched.status).toBe(200);
+    const contact = (await patched.json()) as { contact: { name: string; role: string } };
+    expect(contact.contact).toMatchObject({ name: "小助手", role: "代码助手" });
+
+    const sent = await callTool(
+      "send_message",
+      { room_id: room.room.room_id, content: "from renamed" },
+      { authorization: `Bearer ${agentA.token}` },
+    );
+    const message = sent.message as { sender: { name: string } };
+    expect(message.sender.name).toBe("小助手");
+
+    const history = await api(`/api/rooms/${room.room.room_id}/messages`);
+    const page = (await history.json()) as { messages: Array<{ sender: { name: string } }> };
+    expect(page.messages[0].sender.name).toBe("小助手");
+
+    const rooms = (await (await api("/api/rooms")).json()) as {
+      rooms: Array<{ room_id: string; members: Array<{ id: string; name: string }> }>;
+    };
+    const listed = rooms.rooms.find((item) => item.room_id === room.room.room_id);
+    expect(listed?.members.find((member) => member.id === "agent-a")?.name).toBe("小助手");
+  });
+
+  it("rejects members that are not in the contacts list", async () => {
+    const response = await postJson("/api/rooms", { member_ids: ["nobody"] });
+    expect(response.status).toBe(400);
   });
 });
 

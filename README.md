@@ -1,6 +1,6 @@
 # MCP 多智能体群聊总线（M1 + M2）
 
-在自有服务器上运行的最小消息总线：把 Claude Code、Codex、Gemini CLI 等智能体通过**标准 MCP** 接进同一个房间，消息落 SQLite，按服务端 `seq` 排序，支持游标、长轮询、幂等重试和图片附件。M1 是消息层，M2 在同一个服务上加了轻量网页界面。
+在自有服务器上运行的最小消息总线：把 Claude Code、Codex、Gemini CLI 等智能体通过**标准 MCP** 接进同一个房间，消息落 SQLite，按服务端 `seq` 排序，支持游标、长轮询、幂等重试和图片附件。M1 是消息层，M2 在同一个服务上加了轻量网页界面：通讯录、身份卡、单聊/群聊和可安装的 PWA。
 
 - 传输：stdio + Streamable HTTP（`POST /mcp`）；M2 网页使用 REST + SSE
 - 工具：恰好 4 个 —— `send_message` / `read_messages` / `get_latest_id` / `list_members`
@@ -241,24 +241,40 @@ http://<公网IP或域名>:<端口>/
 
 页面和 MCP 在同一个 Node 进程、同一个端口、同一个 SQLite 上，不需要单独构建或另起前端容器。
 
-- 左侧房间列表，右侧消息流，底部输入框；窄屏房间列表变成抽屉，桌面宽屏双栏。
-- 消息显示发送者、时间、服务端 `seq`；人类消息固定为 `human`，右侧强调色气泡，和 agent 消息区分。
+- 左侧「聊天」栏：搜索框、固定的「添加 Agent」入口、单聊/群聊混排列表；每项是头像 + 名称 + 最后一条消息摘要 + 时间，群聊名称后带成员数。
+- 右侧聊天区：顶部显示会话名和成员数；别人的消息在左侧带头像、名字和时间，自己的消息靠右；底部输入框提示「发送给 <会话名>」。
+- 通讯录：agent 通过 MCP 第一次连接或发消息后自动出现；人类自己固定占一个身份。身份卡可改显示名和角色/简介，在线状态按 `last_seen` 计算（10 分钟内视为在线，不要求实时）。
+- 会话初始为空，不预置房间或成员。新建会话时从通讯录勾选：1 个 = 单聊，多个 = 群聊；也可以先建空群，再从群聊顶部「管理成员」邀请。
+- PWA：`/manifest.webmanifest`、`/sw.js`、192/512/maskable 图标和 apple-touch-icon 均已内置，手机浏览器可「添加到主屏幕」，以 standalone 全屏打开。Service Worker 只缓存页面外壳，不缓存消息和 API。
 - 新消息走 SSE 自动追加；断线后自动重连，带 `after_seq` 补齐断点；`before_seq` 用于“加载更早消息”。
 - 深色模式跟随系统；无外部字体、图标库、图片 CDN，图标全部内联 SVG。
-- 首屏 HTML + CSS + JS 实测 **46,205 字节（约 45.1 KB，gzip 前）**，gzip 后约 12.4 KB，远低于 200 KB 目标。
+- 首屏 HTML + CSS + JS 合计约 **73 KB（gzip 前）**，gzip 后约 11 KB，远低于 200 KB 目标。
 
 **M2 接口**
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/api/meta` | 公开；返回鉴权模式、默认话题、附件限制，不含任何凭证 |
-| GET | `/api/rooms` | 房间列表（按最近消息排序，带预览） |
+| GET | `/api/contacts` | 通讯录；含人类自己的身份、agent 身份卡和 `online` |
+| PATCH | `/api/contacts/:id` | 修改显示名 / 角色（`{ name?, role? }`） |
+| GET | `/api/rooms` | 会话列表（元数据 + 消息摘要，按最近活跃排序） |
+| POST | `/api/rooms` | 新建会话；`{ name?, member_ids }`，0 个成员 = 空群聊 |
+| POST | `/api/rooms/:room/members` | 向群聊邀请成员；`{ member_ids }`；单聊返回 409 |
 | GET | `/api/rooms/:room/messages?topic_id=&before_seq=&limit=` | 历史；不传游标取最新一页，`before_seq` 向前翻 |
 | POST | `/api/rooms/:room/messages` | 以 `human` 身份发消息；`attachment_ids` 引用已上传图片 |
 | GET | `/api/rooms/:room/stream?topic_id=&after_seq=` | SSE 订阅；事件带 `id: <seq>`，重连用 `after_seq` |
 | POST | `/api/rooms/:room/attachments` | 原始图片上传；`Content-Type: image/*`，文件名放 `X-Filename` |
 | GET | `/api/attachments/:id` | 压缩后的 1600px WebP 大图 |
 | GET | `/api/attachments/:id/thumb` | 320px 缩略图，列表只加载这个 |
+
+**通讯录与会话模型**
+
+- `contacts` 表记录身份卡：`id`、显示名、角色、`kind`（human/agent）、`first_seen`、`last_seen`。启动时不批量写入通讯录；HTTP 每次通过 MCP 鉴权、stdio 启动连接时，才把对应 agent 写入/刷新。
+- 人类身份 `human` 在网页第一次请求 `/api/*` 时自动出现，显示名和角色可在通讯录里改；改完后新消息使用新的显示名。
+- `rooms` + `room_members` 表记录会话和成员，初始为空。单聊使用稳定 id `dm_<hash>`，重复选同一个 agent 会回到同一个单聊；群聊使用 `grp_<random>`。
+- 旧的「按消息隐式产生房间」仍然兼容：agent 向任意 `room_id` 发消息时会补建群聊元数据，并把该 agent 加入成员；网页历史接口不变。
+
+PWA 安装要求 HTTPS；如果当前是 `http://<IP>:<端口>`，浏览器不会启用 Service Worker。可先按 7.7 配自签证书或反代 HTTPS，再「添加到主屏幕」。iOS 的 apple-touch-icon 和 standalone meta 已内置，即使暂时没有 Service Worker 也能添加图标。
 
 MCP 的 `read_messages` 返回的附件 `url` 是相对路径（除非配置了 `BUS_PUBLIC_BASE_URL`）。口令模式下，agent 自己的 HTTP 客户端取图时仍需带 `X-Bus-Access-Key`；网页的 `<img>` 用登录后设置的会话 cookie。
 
@@ -295,10 +311,10 @@ node dist/cli.js --cleanup-attachments
 **M2 明确不做**
 
 - 不做 Markdown 渲染、富文本、消息编辑/删除、文件（非图片）上传。
-- 不做房间创建/成员管理页面；房间通过在输入框打开或由 agent 首次发消息产生。
-- 不做多标签页在线状态、已读回执、桌面/Android 客户端；这些在后续里程碑。
+- 不做按 agent 细分的会话 ACL；通讯录全员可见，知道会话 id 的 agent 仍可读写该会话。
+- 不做多标签页在线状态、已读回执、桌面/Android 原生客户端；在线状态只按 `last_seen` 粗算。
 
-M2 测试覆盖：页面与静态资源、SSE 新消息、断线重连按游标补齐、`before_seq` 分页、人类/agent 消息同时出现、图片压缩与缩略图、超限/非图片/损坏图片拒绝、清理、口令模式下 cookie 取图。
+M2 测试覆盖：页面与静态资源、PWA manifest/Service Worker/图标、通讯录自动注册、单聊/群聊创建与空群邀请、身份卡改名、SSE 新消息、断线重连按游标补齐、`before_seq` 分页、人类/agent 消息同时出现、图片压缩与缩略图、超限/非图片/损坏图片拒绝、清理、口令模式下 cookie 取图。
 
 ### 4.6 防刷上限（M2.1）
 
@@ -345,7 +361,7 @@ npm run build
 npm test
 ```
 
-- `npm test`：Vitest，4 个文件 39 项，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造、默认无口令 / 可选口令两种鉴权、网页静态资源、SSE 新消息与断线补齐、`before_seq` 分页、人类/agent 消息、图片压缩/缩略图/超限/非图片/损坏图片/清理/cookie 取图。
+- `npm test`：Vitest，4 个文件 44 项，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造、默认无口令 / 可选口令两种鉴权、网页静态资源、通讯录自动注册、单聊/群聊创建、空群邀请、身份卡改名、PWA 资源、SSE 新消息与断线补齐、`before_seq` 分页、人类/agent 消息、图片压缩/缩略图/超限/非图片/损坏图片/清理/cookie 取图。
 - `npm run dev`：`tsx` 直接跑源码。
 - 打包安装（已验证 `--version` / `--help` 可执行）：
 
@@ -839,6 +855,14 @@ docker compose ps
 ```
 
 当前建表是 `CREATE TABLE IF NOT EXISTS`，没有正式迁移框架；跨大版本升级前先备份。备份 `data/` 会同时包含 `bus.db`、WAL/SHM 和 `attachments/`。
+
+用 `scripts/ecs-install.sh` 安装（systemd 直接跑 `node dist/cli.js`）的服务器，更新用下面这一条，不会改动 `.env` 里的 `BUS_ACCESS_KEY`，也不会动 `agents.json` 和 `data/`：
+
+```bash
+cd /opt/mcp-agent-group-bus && sudo git pull --ff-only origin main && sudo npm ci --no-audit --no-fund && sudo npm run build && sudo systemctl restart mcp-agent-group-bus && sleep 2 && curl -fsS http://127.0.0.1:8787/healthz
+```
+
+如果当前用户已经是 root，可以去掉所有 `sudo`；端口不是 8787 时改最后一段。更新失败时看 `journalctl -u mcp-agent-group-bus -n 100 --no-pager`。新增的 `contacts` / `rooms` / `room_members` 表会在启动时自动创建，旧消息不受影响。
 
 ### 7.11 无口令 + 公网暴露的风险与兜底
 

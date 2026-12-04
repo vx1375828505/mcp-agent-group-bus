@@ -6,14 +6,15 @@
     sidebar: $("#sidebar"),
     backdrop: $("#backdrop"),
     roomList: $("#roomList"),
-    openRoomForm: $("#openRoomForm"),
-    openRoomInput: $("#openRoomInput"),
+    roomSearch: $("#roomSearch"),
+    newChatBtn: $("#newChatBtn"),
     modeBadge: $("#modeBadge"),
     authBtn: $("#authBtn"),
     openSidebar: $("#openSidebar"),
     closeSidebar: $("#closeSidebar"),
     roomTitle: $("#roomTitle"),
     roomMeta: $("#roomMeta"),
+    roomMembersBtn: $("#roomMembersBtn"),
     pausedBanner: $("#pausedBanner"),
     pausedText: $("#pausedText"),
     connState: $("#connState"),
@@ -21,6 +22,7 @@
     messages: $("#messages"),
     messageList: $("#messageList"),
     emptyState: $("#emptyState"),
+    emptyNewChat: $("#emptyNewChat"),
     loadMore: $("#loadMore"),
     newPill: $("#newPill"),
     jumpLatest: $("#jumpLatest"),
@@ -35,6 +37,34 @@
     authInput: $("#authInput"),
     authError: $("#authError"),
     authCancel: $("#authCancel"),
+    contactsDialog: $("#contactsDialog"),
+    contactsClose: $("#contactsClose"),
+    mcpUrl: $("#mcpUrl"),
+    copyMcpUrl: $("#copyMcpUrl"),
+    contactList: $("#contactList"),
+    contactEditDialog: $("#contactEditDialog"),
+    contactEditTitle: $("#contactEditTitle"),
+    contactEditMeta: $("#contactEditMeta"),
+    contactEditForm: $("#contactEditForm"),
+    contactName: $("#contactName"),
+    contactRole: $("#contactRole"),
+    contactEditError: $("#contactEditError"),
+    contactEditCancel: $("#contactEditCancel"),
+    newChatDialog: $("#newChatDialog"),
+    newChatForm: $("#newChatForm"),
+    newChatName: $("#newChatName"),
+    newChatKind: $("#newChatKind"),
+    newChatMembers: $("#newChatMembers"),
+    newChatError: $("#newChatError"),
+    newChatCancel: $("#newChatCancel"),
+    newChatSubmit: $("#newChatSubmit"),
+    inviteDialog: $("#inviteDialog"),
+    inviteDesc: $("#inviteDesc"),
+    inviteForm: $("#inviteForm"),
+    inviteMembers: $("#inviteMembers"),
+    inviteError: $("#inviteError"),
+    inviteCancel: $("#inviteCancel"),
+    inviteSubmit: $("#inviteSubmit"),
     lightbox: $("#lightbox"),
     lightboxImg: $("#lightboxImg"),
     lightboxClose: $("#lightboxClose"),
@@ -44,12 +74,18 @@
   const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
   const STORAGE_KEY = "bus.accessKey";
   const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+  const AVATAR_COLORS = [
+    "#0f766e", "#2563eb", "#7c3aed", "#db2777", "#ea580c",
+    "#ca8a04", "#16a34a", "#0891b2", "#4f46e5", "#b45309",
+  ];
 
   const state = {
     meta: null,
     authMode: "none",
     accessKey: localStorage.getItem(STORAGE_KEY) || "",
     rooms: [],
+    contacts: [],
+    roomQuery: "",
     roomId: null,
     topicId: null,
     defaultTopic: "general",
@@ -70,6 +106,10 @@
     retry: 0,
     roomsTimer: null,
     historyToken: 0,
+    newChatSelected: new Set(),
+    inviteSelected: new Set(),
+    editingContactId: null,
+    ready: false,
   };
 
   class ApiError extends Error {
@@ -139,6 +179,27 @@
     }, 4200);
   }
 
+  function initialOf(name) {
+    return (name || "?").trim().slice(0, 1).toUpperCase();
+  }
+
+  function colorFor(seed) {
+    const value = String(seed || "");
+    let hash = 0;
+    for (let index = 0; index < value.length; index += 1) {
+      hash = (hash * 31 + value.charCodeAt(index)) % 100000;
+    }
+    return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+  }
+
+  function createAvatar(name, seed, extraClass) {
+    const avatar = document.createElement("span");
+    avatar.className = `avatar ${extraClass || ""}`.trim();
+    avatar.textContent = initialOf(name);
+    avatar.style.background = colorFor(seed || name);
+    return avatar;
+  }
+
   function formatTime(iso) {
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return "";
@@ -151,6 +212,29 @@
     const mm = String(date.getMinutes()).padStart(2, "0");
     if (sameDay) return `${hh}:${mm}`;
     return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+  }
+
+  function formatRoomTime(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const now = new Date();
+    const sameDay =
+      date.getFullYear() === now.getFullYear() &&
+      date.getMonth() === now.getMonth() &&
+      date.getDate() === now.getDate();
+    if (sameDay) {
+      return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+    }
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  }
+
+  function formatLastSeen(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "未知";
+    const diff = Date.now() - date.getTime();
+    if (diff < 60 * 1000) return "刚刚";
+    if (diff < 60 * 60 * 1000) return `${Math.floor(diff / 60000)} 分钟前`;
+    return formatTime(iso);
   }
 
   function formatBytes(value) {
@@ -175,10 +259,11 @@
     els.backdrop.hidden = false;
   }
 
-  function renderEmpty(title, text) {
+  function renderEmpty(title, text, showNewChat = false) {
     els.emptyState.hidden = false;
     els.emptyState.querySelector(".empty-title").textContent = title;
-    els.emptyState.querySelectorAll("p")[1].textContent = text;
+    els.emptyState.querySelector(".empty-text").textContent = text;
+    els.emptyNewChat.hidden = !showNewChat;
   }
 
   function renderPending() {
@@ -208,21 +293,82 @@
     els.send.disabled = state.sending || state.uploading > 0;
   }
 
-  function roomLabel(room) {
-    const topic = room.topic_id && room.topic_id !== state.defaultTopic ? ` · ${room.topic_id}` : "";
-    return `# ${room.room_id}${topic}`;
+  function currentRoom() {
+    return state.rooms.find(
+      (room) => room.room_id === state.roomId && room.topic_id === state.topicId,
+    ) || null;
+  }
+
+  function roomTitleOf(room) {
+    return room?.name || room?.room_id || "会话";
+  }
+
+  function roomTotal(room) {
+    return (room?.members?.length || 0) + 1;
+  }
+
+  function roomKindLabel(room) {
+    const kind = room?.kind || "group";
+    if ((room?.members?.length || 0) === 0) return "空群聊";
+    return kind === "single" ? "单聊" : "群聊";
+  }
+
+  function roomPreview(room) {
+    if (!room.last_sender) return "还没有消息";
+    const prefix = room.last_sender.kind === "human" ? "你" : room.last_sender.name;
+    const content = (room.last_content || "").replace(/\s+/g, " ").trim();
+    return `${prefix}: ${content || "图片"}`;
+  }
+
+  function createAddAgentRow() {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "add-agent-row";
+    const icon = document.createElement("span");
+    icon.className = "add-agent-row-icon";
+    icon.innerHTML =
+      '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-4A3.5 3.5 0 0 0 4 17.5V19M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 8v6M15 11h6"/></svg>';
+    const label = document.createElement("span");
+    label.className = "add-agent-row-label";
+    const title = document.createElement("strong");
+    title.textContent = "添加 Agent";
+    const hint = document.createElement("span");
+    hint.textContent = "通讯录 · 身份卡 · 接入地址";
+    label.append(title, hint);
+    button.append(icon, label);
+    button.addEventListener("click", () => openContactsDialog());
+    return button;
   }
 
   function renderRooms() {
     els.roomList.replaceChildren();
-    if (state.rooms.length === 0) {
+    els.roomList.append(createAddAgentRow());
+
+    const query = state.roomQuery.trim().toLowerCase();
+    const rooms = query
+      ? state.rooms.filter((room) => {
+          const haystack = [
+            roomTitleOf(room),
+            room.room_id,
+            ...(room.members || []).map((member) => member.name),
+          ]
+            .join(" ")
+            .toLowerCase();
+          return haystack.includes(query);
+        })
+      : state.rooms;
+
+    if (rooms.length === 0) {
       const empty = document.createElement("div");
       empty.className = "room-empty";
-      empty.textContent = "还没有房间。打开一个房间或发一条消息。";
+      empty.textContent = query
+        ? "没有匹配的会话"
+        : "还没有会话。点「添加 Agent」，成员接入后就能开始聊天。";
       els.roomList.append(empty);
       return;
     }
-    for (const room of state.rooms) {
+
+    for (const room of rooms) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "room-item";
@@ -230,26 +376,33 @@
         "aria-current",
         String(room.room_id === state.roomId && room.topic_id === state.topicId),
       );
-      const name = document.createElement("div");
+
+      const avatar = createAvatar(roomTitleOf(room), room.room_id, "room-avatar");
+
+      const body = document.createElement("span");
+      body.className = "room-body";
+      const top = document.createElement("span");
+      top.className = "room-top";
+      const name = document.createElement("span");
       name.className = "room-name";
-      const label = document.createElement("span");
-      label.textContent = roomLabel(room);
+      name.textContent = roomTitleOf(room);
+      if (room.kind === "group") {
+        const count = document.createElement("span");
+        count.className = "room-count";
+        count.textContent = ` (${roomTotal(room)})`;
+        name.append(count);
+      }
       const time = document.createElement("span");
       time.className = "room-time";
-      time.textContent = formatTime(room.last_at);
-      if (room.paused) {
-        const badge = document.createElement("span");
-        badge.className = "room-badge";
-        badge.textContent = "暂停";
-        name.append(label, badge, time);
-      } else {
-        name.append(label, time);
-      }
-      const preview = document.createElement("div");
+      time.textContent = formatRoomTime(room.last_at);
+      top.append(name, time);
+
+      const preview = document.createElement("span");
       preview.className = "room-preview";
-      const prefix = room.last_sender.kind === "human" ? "你" : room.last_sender.name;
-      preview.textContent = `${prefix}: ${room.last_content.replace(/\s+/g, " ")}`;
-      button.append(name, preview);
+      preview.textContent = roomPreview(room);
+
+      body.append(top, preview);
+      button.append(avatar, body);
       button.addEventListener("click", () => {
         void selectRoom(room.room_id, room.topic_id);
       });
@@ -262,6 +415,7 @@
       const payload = await api("/api/rooms");
       state.rooms = payload.rooms || [];
       renderRooms();
+      setRoomHeader();
     } catch {
       // keep the current list; the stream status already shows connectivity
     }
@@ -274,6 +428,195 @@
     }, 900);
   }
 
+  function renderContacts() {
+    els.contactList.replaceChildren();
+    if (state.contacts.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "contact-empty";
+      empty.textContent = "通讯录还是空的。让智能体通过 MCP 接入后，它会自动出现在这里。";
+      els.contactList.append(empty);
+      return;
+    }
+    for (const contact of state.contacts) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "contact-item";
+
+      const avatar = createAvatar(contact.name, contact.id, "contact-avatar");
+      const body = document.createElement("span");
+      body.className = "contact-body";
+      const top = document.createElement("span");
+      top.className = "contact-top";
+      const name = document.createElement("span");
+      name.className = "contact-name";
+      name.textContent = contact.name;
+      if (contact.kind === "human") {
+        const chip = document.createElement("span");
+        chip.className = "contact-chip";
+        chip.textContent = "你";
+        name.append(chip);
+      }
+      const status = document.createElement("span");
+      status.className = `contact-status ${contact.online ? "online" : "offline"}`;
+      status.textContent = contact.online ? "在线" : "离线";
+      top.append(name, status);
+
+      const role = document.createElement("span");
+      role.className = "contact-role";
+      role.textContent = contact.role || (contact.kind === "human" ? "人类用户" : "智能体");
+      const seen = document.createElement("span");
+      seen.className = "contact-seen";
+      seen.textContent = `最近活跃 ${formatLastSeen(contact.last_seen)}`;
+
+      body.append(top, role, seen);
+      button.append(avatar, body);
+      button.addEventListener("click", () => openContactEdit(contact));
+      els.contactList.append(button);
+    }
+  }
+
+  async function refreshContacts() {
+    try {
+      const payload = await api("/api/contacts");
+      state.contacts = payload.contacts || [];
+      if (!els.contactsDialog.hidden) renderContacts();
+      return state.contacts;
+    } catch {
+      return state.contacts;
+    }
+  }
+
+  function openContactsDialog() {
+    els.mcpUrl.textContent = `${window.location.origin}/mcp`;
+    els.contactsDialog.hidden = false;
+    renderContacts();
+    void refreshContacts();
+  }
+
+  function closeContactsDialog() {
+    els.contactsDialog.hidden = true;
+  }
+
+  function openContactEdit(contact) {
+    state.editingContactId = contact.id;
+    els.contactEditTitle.textContent = contact.kind === "human" ? "我的身份卡" : "身份卡";
+    els.contactEditMeta.textContent = [
+      contact.kind === "human" ? "人类用户" : "智能体",
+      contact.online ? "在线" : "离线",
+      `最近活跃 ${formatLastSeen(contact.last_seen)}`,
+    ].join(" · ");
+    els.contactName.value = contact.name;
+    els.contactRole.value = contact.role || "";
+    els.contactEditError.hidden = true;
+    els.contactEditDialog.hidden = false;
+    setTimeout(() => els.contactName.focus(), 30);
+  }
+
+  function closeContactEdit() {
+    els.contactEditDialog.hidden = true;
+    state.editingContactId = null;
+  }
+
+  function memberOption(contact, selected) {
+    const label = document.createElement("label");
+    label.className = "member-item";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = contact.id;
+    checkbox.checked = selected;
+    const avatar = createAvatar(contact.name, contact.id, "member-avatar");
+    const body = document.createElement("span");
+    body.className = "member-body";
+    const name = document.createElement("span");
+    name.className = "member-name";
+    name.textContent = contact.name;
+    const role = document.createElement("span");
+    role.className = "member-role";
+    role.textContent = contact.role || (contact.online ? "在线" : "离线");
+    body.append(name, role);
+    label.append(checkbox, avatar, body);
+    return label;
+  }
+
+  function newChatKindLabel(count) {
+    if (count === 0) return "空群聊";
+    if (count === 1) return "单聊";
+    return `群聊 · ${count + 1} 人`;
+  }
+
+  function renderNewChatMembers() {
+    els.newChatMembers.replaceChildren();
+    const candidates = state.contacts.filter((contact) => contact.kind === "agent");
+    if (candidates.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "contact-empty";
+      empty.textContent = "通讯录里还没有 Agent。先让智能体通过 MCP 接入。";
+      els.newChatMembers.append(empty);
+    }
+    for (const contact of candidates) {
+      els.newChatMembers.append(memberOption(contact, state.newChatSelected.has(contact.id)));
+    }
+    els.newChatKind.textContent = newChatKindLabel(state.newChatSelected.size);
+  }
+
+  function openNewChat() {
+    state.newChatSelected = new Set();
+    els.newChatName.value = "";
+    els.newChatError.hidden = true;
+    els.newChatDialog.hidden = false;
+    renderNewChatMembers();
+    void refreshContacts().then(renderNewChatMembers);
+    setTimeout(() => els.newChatName.focus(), 30);
+  }
+
+  function closeNewChat() {
+    els.newChatDialog.hidden = true;
+  }
+
+  function inviteCandidates() {
+    const room = currentRoom();
+    if (!room) return [];
+    const existing = new Set((room.members || []).map((member) => member.id));
+    return state.contacts.filter(
+      (contact) => contact.kind === "agent" && !existing.has(contact.id),
+    );
+  }
+
+  function renderInviteMembers() {
+    els.inviteMembers.replaceChildren();
+    const candidates = inviteCandidates();
+    const room = currentRoom();
+    els.inviteDesc.textContent = room
+      ? `把通讯录成员拉进「${roomTitleOf(room)}」。`
+      : "";
+    if (candidates.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "contact-empty";
+      empty.textContent = "没有可邀请的成员。让新的智能体接入后再试。";
+      els.inviteMembers.append(empty);
+      els.inviteSubmit.disabled = true;
+      return;
+    }
+    for (const contact of candidates) {
+      els.inviteMembers.append(memberOption(contact, state.inviteSelected.has(contact.id)));
+    }
+    els.inviteSubmit.disabled = state.inviteSelected.size === 0;
+  }
+
+  function openInvite() {
+    const room = currentRoom();
+    if (!room || room.kind !== "group") return;
+    state.inviteSelected = new Set();
+    els.inviteError.hidden = true;
+    els.inviteDialog.hidden = false;
+    renderInviteMembers();
+    void refreshContacts().then(renderInviteMembers);
+  }
+
+  function closeInvite() {
+    els.inviteDialog.hidden = true;
+  }
+
   function isNearBottom() {
     return els.messages.scrollHeight - els.messages.scrollTop - els.messages.clientHeight < 90;
   }
@@ -284,37 +627,32 @@
   }
 
   function createMessageElement(message) {
+    const own = message.sender.kind === "human";
     const article = document.createElement("article");
-    article.className = `message ${message.sender.kind === "human" ? "human" : "agent"}`;
+    article.className = `message ${own ? "human" : "agent"}`;
     article.dataset.seq = String(message.seq);
 
-    const avatar = document.createElement("div");
-    avatar.className = "avatar";
-    avatar.textContent = (message.sender.name || "?").slice(0, 1);
+    let avatar = null;
+    if (!own) {
+      avatar = createAvatar(message.sender.name, message.sender.id, "message-avatar");
+    }
 
     const bubble = document.createElement("div");
     bubble.className = "bubble";
     const meta = document.createElement("div");
     meta.className = "meta";
-    const name = document.createElement("span");
-    name.className = "name";
-    name.textContent = message.sender.name;
-    meta.append(name);
-    if (message.sender.kind === "human") {
-      const chip = document.createElement("span");
-      chip.className = "chip";
-      chip.textContent = "你";
-      meta.append(chip);
+    if (!own) {
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = message.sender.name;
+      meta.append(name);
     }
     const time = document.createElement("time");
     time.className = "time";
     time.dateTime = message.created_at;
     time.textContent = formatTime(message.created_at);
     time.title = message.created_at;
-    const seq = document.createElement("span");
-    seq.className = "seq";
-    seq.textContent = `#${message.seq}`;
-    meta.append(time, seq);
+    meta.append(time);
     bubble.append(meta);
 
     if (message.content) {
@@ -345,7 +683,8 @@
       bubble.append(attachments);
     }
 
-    article.append(avatar, bubble);
+    if (avatar) article.append(avatar, bubble);
+    else article.append(bubble);
     return article;
   }
 
@@ -355,7 +694,7 @@
     els.messageList.replaceChildren(fragment);
     els.emptyState.hidden = state.messages.length > 0;
     if (state.messages.length === 0) {
-      renderEmpty("还没有消息", "在下方发第一条，或从左侧打开一个房间。");
+      renderEmpty("还没有消息", "发送第一条消息，开始和成员聊天。");
     }
     els.loadMore.hidden = !state.hasMore || state.oldestSeq === null;
   }
@@ -390,22 +729,30 @@
     if (paused) {
       els.pausedText.textContent = `已到 ${topicState.rounds}/${topicState.round_limit} 轮，发一条消息即可恢复。`;
     }
-    els.input.placeholder = paused
-      ? "话题已暂停，发一条消息可恢复"
-      : "说点什么…（Enter 发送，Shift+Enter 换行）";
+    if (paused) {
+      els.input.placeholder = "话题已暂停，发一条消息可恢复";
+    } else {
+      const room = currentRoom();
+      els.input.placeholder = room ? `发送给 ${roomTitleOf(room)}` : "发送消息…";
+    }
   }
 
   function setRoomHeader() {
     if (!state.roomId) {
-      els.roomTitle.textContent = "# 选择房间";
-      els.roomMeta.textContent = "消息按服务端序号排序";
+      els.roomTitle.textContent = "聊天";
+      els.roomMeta.textContent = "选择一个会话开始聊天";
+      els.roomMembersBtn.hidden = true;
+      if (!state.topicState?.paused) els.input.placeholder = "发送消息…";
       return;
     }
-    const topic = state.topicId !== state.defaultTopic ? ` · ${state.topicId}` : "";
-    els.roomTitle.textContent = `# ${state.roomId}${topic}`;
-    els.roomMeta.textContent = state.latestSeq
-      ? `${state.topicId} · 最新 #${state.latestSeq}`
+    const room = currentRoom();
+    const title = room ? roomTitleOf(room) : state.roomId;
+    els.roomTitle.textContent = title;
+    els.roomMeta.textContent = room
+      ? `${roomKindLabel(room)} · ${roomTotal(room)} 人`
       : state.topicId;
+    els.roomMembersBtn.hidden = !room || room.kind !== "group";
+    if (!state.topicState?.paused) els.input.placeholder = `发送给 ${title}`;
   }
 
   async function loadHistory(before) {
@@ -571,7 +918,7 @@
 
   async function selectRoom(roomId, topicId) {
     if (!validSlug(roomId)) {
-      toast("房间名只能包含字母、数字、_ 和 -，且以字母或数字开头");
+      toast("会话 id 不合法");
       return;
     }
     const nextTopic = topicId || state.defaultTopic;
@@ -592,6 +939,7 @@
     state.hasMore = false;
     state.pending = [];
     state.topicState = null;
+    els.emptyNewChat.hidden = true;
     applyTopicState(null);
     renderPending();
     state.historyToken += 1;
@@ -622,24 +970,33 @@
     const payload = await api("/api/rooms");
     state.rooms = payload.rooms || [];
     renderRooms();
+    state.ready = true;
+    void refreshContacts();
+
     const url = new URL(window.location.href);
     const wantedRoom = state.roomId || url.searchParams.get("room");
-    const wantedTopic =
-      state.topicId || url.searchParams.get("topic") || state.defaultTopic;
-    if (wantedRoom && validSlug(wantedRoom)) {
-      await selectRoom(wantedRoom, wantedTopic);
+    const wantedTopic = state.topicId || url.searchParams.get("topic") || state.defaultTopic;
+    const found =
+      state.rooms.find(
+        (room) => room.room_id === wantedRoom && room.topic_id === wantedTopic,
+      ) ||
+      state.rooms.find((room) => room.room_id === wantedRoom) ||
+      state.rooms[0] ||
+      null;
+
+    if (found) {
+      await selectRoom(found.room_id, found.topic_id);
       return;
     }
-    if (state.rooms.length > 0) {
-      const first = state.rooms[0];
-      await selectRoom(first.room_id, first.topic_id);
-      return;
-    }
+
     state.roomId = null;
     state.topicId = null;
-    els.roomTitle.textContent = "# 选择房间";
-    els.roomMeta.textContent = "还没有房间，先在左侧打开一个";
-    renderEmpty("选择一个房间", "在左侧输入房间名，或让智能体先发一条消息。");
+    setRoomHeader();
+    renderEmpty(
+      "开始聊天",
+      "让 Agent 通过 MCP 接入，或直接新建一个空群聊。",
+      true,
+    );
     setConnection("idle", "待连接");
   }
 
@@ -691,7 +1048,7 @@
 
   async function uploadFiles(files) {
     if (!state.roomId) {
-      toast("先打开一个房间");
+      toast("先选择一个会话");
       return;
     }
     state.uploading += 1;
@@ -715,7 +1072,7 @@
   async function sendMessage() {
     const content = els.input.value.trim();
     if (!state.roomId) {
-      toast("先打开一个房间");
+      toast("先选择一个会话");
       return;
     }
     if (!content && state.pending.length === 0) return;
@@ -779,7 +1136,7 @@
       state.defaultTopic = meta.default_topic || "general";
       setMode(meta.auth_mode || "none");
       if (state.authMode === "password" && !state.accessKey) {
-        renderEmpty("需要口令", "输入访问口令后加载房间。");
+        renderEmpty("需要口令", "输入访问口令后加载会话。");
         setConnection("idle", "待授权");
         showAuth();
         return;
@@ -787,7 +1144,7 @@
       await loadRooms();
     } catch (error) {
       if (error.status === 401) {
-        renderEmpty("需要口令", "输入访问口令后加载房间。");
+        renderEmpty("需要口令", "输入访问口令后加载会话。");
         setConnection("idle", "待授权");
         return;
       }
@@ -800,12 +1157,127 @@
   els.closeSidebar.addEventListener("click", closeSidebar);
   els.backdrop.addEventListener("click", closeSidebar);
 
-  els.openRoomForm.addEventListener("submit", (event) => {
+  els.roomSearch.addEventListener("input", () => {
+    state.roomQuery = els.roomSearch.value;
+    renderRooms();
+  });
+
+  els.newChatBtn.addEventListener("click", openNewChat);
+  els.emptyNewChat.addEventListener("click", openNewChat);
+  els.newChatCancel.addEventListener("click", closeNewChat);
+  els.newChatMembers.addEventListener("change", (event) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (input.checked) state.newChatSelected.add(input.value);
+    else state.newChatSelected.delete(input.value);
+    els.newChatKind.textContent = newChatKindLabel(state.newChatSelected.size);
+  });
+  els.newChatForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const room = els.openRoomInput.value.trim();
-    if (!room) return;
-    void selectRoom(room, state.defaultTopic);
-    els.openRoomInput.value = "";
+    els.newChatError.hidden = true;
+    els.newChatSubmit.disabled = true;
+    try {
+      const payload = await api("/api/rooms", {
+        method: "POST",
+        body: {
+          name: els.newChatName.value.trim(),
+          member_ids: [...state.newChatSelected],
+        },
+      });
+      const room = payload.room;
+      closeNewChat();
+      await refreshRooms();
+      if (room) await selectRoom(room.room_id, room.topic_id);
+    } catch (error) {
+      if (error.status !== 401) {
+        els.newChatError.hidden = false;
+        els.newChatError.textContent = error.message || "创建失败";
+      }
+    } finally {
+      els.newChatSubmit.disabled = false;
+    }
+  });
+
+  els.contactsClose.addEventListener("click", closeContactsDialog);
+  els.contactsDialog.addEventListener("click", (event) => {
+    if (event.target === els.contactsDialog) closeContactsDialog();
+  });
+  els.copyMcpUrl.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/mcp`);
+      toast("已复制 MCP 地址");
+    } catch {
+      toast("复制失败，请手动选择地址");
+    }
+  });
+
+  els.contactEditCancel.addEventListener("click", closeContactEdit);
+  els.contactEditDialog.addEventListener("click", (event) => {
+    if (event.target === els.contactEditDialog) closeContactEdit();
+  });
+  els.contactEditForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state.editingContactId) return;
+    els.contactEditError.hidden = true;
+    try {
+      const payload = await api(
+        `/api/contacts/${encodeURIComponent(state.editingContactId)}`,
+        {
+          method: "PATCH",
+          body: {
+            name: els.contactName.value.trim(),
+            role: els.contactRole.value.trim(),
+          },
+        },
+      );
+      const updated = payload.contact;
+      state.contacts = state.contacts.map((contact) =>
+        contact.id === updated.id ? updated : contact,
+      );
+      renderContacts();
+      closeContactEdit();
+      await refreshRooms();
+    } catch (error) {
+      if (error.status !== 401) {
+        els.contactEditError.hidden = false;
+        els.contactEditError.textContent = error.message || "保存失败";
+      }
+    }
+  });
+
+  els.roomMembersBtn.addEventListener("click", openInvite);
+  els.inviteCancel.addEventListener("click", closeInvite);
+  els.inviteDialog.addEventListener("click", (event) => {
+    if (event.target === els.inviteDialog) closeInvite();
+  });
+  els.inviteMembers.addEventListener("change", (event) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (input.checked) state.inviteSelected.add(input.value);
+    else state.inviteSelected.delete(input.value);
+    els.inviteSubmit.disabled = state.inviteSelected.size === 0;
+  });
+  els.inviteForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state.roomId || state.inviteSelected.size === 0) return;
+    els.inviteError.hidden = true;
+    els.inviteSubmit.disabled = true;
+    try {
+      await api(`/api/rooms/${encodeURIComponent(state.roomId)}/members`, {
+        method: "POST",
+        body: { member_ids: [...state.inviteSelected] },
+      });
+      closeInvite();
+      await refreshRooms();
+      toast("已邀请成员");
+    } catch (error) {
+      if (error.status !== 401) {
+        els.inviteError.hidden = false;
+        els.inviteError.textContent = error.message || "邀请失败";
+      }
+    } finally {
+      els.inviteSubmit.disabled = state.inviteSelected.size === 0;
+    }
   });
 
   els.loadMore.addEventListener("click", async () => {
@@ -870,11 +1342,14 @@
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      if (!els.lightbox.hidden) closeLightbox();
-      else if (!els.authDialog.hidden) hideAuth();
-      else closeSidebar();
-    }
+    if (event.key !== "Escape") return;
+    if (!els.lightbox.hidden) closeLightbox();
+    else if (!els.contactEditDialog.hidden) closeContactEdit();
+    else if (!els.inviteDialog.hidden) closeInvite();
+    else if (!els.newChatDialog.hidden) closeNewChat();
+    else if (!els.contactsDialog.hidden) closeContactsDialog();
+    else if (!els.authDialog.hidden) hideAuth();
+    else closeSidebar();
   });
 
   document.addEventListener("visibilitychange", () => {
@@ -885,6 +1360,19 @@
   window.addEventListener("online", () => {
     if (state.roomId) void connectStream();
   });
+
+  setInterval(() => {
+    if (document.hidden || !state.ready) return;
+    if (!els.authDialog.hidden) return;
+    if (state.authMode === "password" && !state.accessKey) return;
+    void refreshContacts();
+  }, 20000);
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    });
+  }
 
   renderPending();
   syncViewport();

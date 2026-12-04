@@ -30,8 +30,26 @@ type StaticAsset = {
 const STATIC_ASSETS: Record<string, StaticAsset> = {
   "/": { file: "index.html", type: "text/html; charset=utf-8", cache: "no-cache" },
   "/index.html": { file: "index.html", type: "text/html; charset=utf-8", cache: "no-cache" },
-  "/ui/app.js": { file: "app.js", type: "text/javascript; charset=utf-8", cache: "public, max-age=300" },
-  "/ui/style.css": { file: "style.css", type: "text/css; charset=utf-8", cache: "public, max-age=300" },
+  "/manifest.webmanifest": {
+    file: "manifest.webmanifest",
+    type: "application/manifest+json; charset=utf-8",
+    cache: "no-cache",
+  },
+  "/sw.js": { file: "sw.js", type: "text/javascript; charset=utf-8", cache: "no-cache" },
+  "/ui/app.js": { file: "app.js", type: "text/javascript; charset=utf-8", cache: "no-cache" },
+  "/ui/style.css": { file: "style.css", type: "text/css; charset=utf-8", cache: "no-cache" },
+  "/ui/icon-192.png": { file: "icon-192.png", type: "image/png", cache: "public, max-age=86400" },
+  "/ui/icon-512.png": { file: "icon-512.png", type: "image/png", cache: "public, max-age=86400" },
+  "/ui/icon-maskable-512.png": {
+    file: "icon-maskable-512.png",
+    type: "image/png",
+    cache: "public, max-age=86400",
+  },
+  "/ui/apple-touch-icon.png": {
+    file: "apple-touch-icon.png",
+    type: "image/png",
+    cache: "public, max-age=86400",
+  },
 };
 
 const gzipCache = new Map<string, Buffer>();
@@ -90,7 +108,9 @@ function sendStatic(req: IncomingMessage, res: ServerResponse, pathname: string)
     return true;
   }
 
-  const acceptsGzip = /\bgzip\b/.test(req.headers["accept-encoding"] ?? "");
+  const acceptsGzip =
+    !asset.type.startsWith("image/") &&
+    /\bgzip\b/.test(req.headers["accept-encoding"] ?? "");
   let body = content;
   const headers: Record<string, string | number> = {
     "content-type": asset.type,
@@ -294,13 +314,73 @@ async function handleApi(
 
   if (!checkWebAccess(req, res, config, secret, secureCookies)) return true;
 
-  if (pathname === "/api/rooms") {
+  service.touchHuman();
+
+  if (pathname === "/api/contacts") {
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
       return true;
     }
-    writeJson(res, 200, { rooms: service.listRooms() });
+    writeJson(res, 200, { contacts: service.listContacts() });
+    return true;
+  }
+
+  const contactMatch = /^\/api\/contacts\/([^/]+)$/.exec(pathname);
+  if (contactMatch) {
+    if (req.method !== "PATCH") {
+      res.writeHead(405, { allow: "PATCH" });
+      res.end();
+      return true;
+    }
+    const id = decodeURIComponent(contactMatch[1]);
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    writeJson(res, 200, {
+      contact: service.updateContact(id, {
+        name: asOptionalString(body.name, "name"),
+        role: asOptionalString(body.role, "role"),
+      }),
+    });
+    return true;
+  }
+
+  if (pathname === "/api/rooms") {
+    if (req.method === "GET") {
+      writeJson(res, 200, { rooms: service.listRooms() });
+      return true;
+    }
+    if (req.method === "POST") {
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || typeof body !== "object") {
+        throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+      }
+      const rawIds = body.member_ids;
+      if (rawIds !== undefined && !Array.isArray(rawIds)) {
+        throw new BusError("INVALID_ARGUMENT", "member_ids must be an array");
+      }
+      const memberIds = (rawIds ?? []).map((value, index) => {
+        if (typeof value !== "string") {
+          throw new BusError("INVALID_ARGUMENT", `member_ids[${index}] must be a string`);
+        }
+        return value;
+      });
+      writeJson(res, 201, {
+        room: service.createRoom({
+          name: asOptionalString(body.name, "name"),
+          member_ids: memberIds,
+        }),
+      });
+      return true;
+    }
+    res.writeHead(405, { allow: "GET, POST" });
+    res.end();
     return true;
   }
 
@@ -339,7 +419,7 @@ async function handleApi(
     return true;
   }
 
-  const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(messages|stream|attachments))?$/.exec(pathname);
+  const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(messages|stream|attachments|members))?$/.exec(pathname);
   if (!roomMatch) {
     writeJson(res, 404, { error: { code: "NOT_FOUND", message: "not found" } });
     return true;
@@ -369,6 +449,34 @@ async function handleApi(
       return true;
     }
     await handleUpload(req, res, config, attachments, roomId);
+    return true;
+  }
+
+  if (action === "members") {
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    const rawIds = body.member_ids;
+    if (!Array.isArray(rawIds)) {
+      throw new BusError("INVALID_ARGUMENT", "member_ids must be an array");
+    }
+    const memberIds = rawIds.map((value, index) => {
+      if (typeof value !== "string") {
+        throw new BusError("INVALID_ARGUMENT", `member_ids[${index}] must be a string`);
+      }
+      return value;
+    });
+    writeJson(res, 200, {
+      room: service.addRoomMembers(roomId, memberIds),
+    });
     return true;
   }
 

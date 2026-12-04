@@ -1,33 +1,60 @@
+import { createHash, randomBytes } from "node:crypto";
 import { v7 as uuidv7 } from "uuid";
 import { validateSlug } from "./config.js";
 import { MessageStore, senderKind, toPublicMessage } from "./db.js";
-import type { MessageRow } from "./db.js";
+import type { ContactRow, MessageRow, RoomRow } from "./db.js";
 import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
   BusConfig,
+  Contact,
+  ContactKind,
+  CreateRoomInput,
   GetLatestIdInput,
   HistoryPage,
   ListHistoryInput,
   ListMembersInput,
   PublicMessage,
   ReadMessagesInput,
+  RoomKind,
+  RoomMember,
   RoomSummary,
   SendMessageInput,
   TopicState,
+  UpdateContactInput,
 } from "./types.js";
 
 const MAX_CONTENT_BYTES = 16 * 1024;
 const MAX_ID_LENGTH = 128;
 const MAX_ATTACHMENTS = 10;
+const MAX_ROOM_NAME_LENGTH = 60;
+const MAX_ROOM_MEMBERS = 50;
+const MAX_CONTACT_NAME_LENGTH = 40;
+const MAX_CONTACT_ROLE_LENGTH = 200;
+const ONLINE_WINDOW_MS = 10 * 60 * 1000;
+const DEFAULT_EMPTY_GROUP_NAME = "新群聊";
 
 export const HUMAN_AGENT: AgentConfig = {
   id: HUMAN_ID,
   name: HUMAN_NAME,
   token: "",
 };
+
+function contactKind(id: string): ContactKind {
+  return id === HUMAN_ID ? "human" : "agent";
+}
+
+function normalizeText(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function truncateName(value: string): string {
+  return value.length <= MAX_ROOM_NAME_LENGTH
+    ? value
+    : `${value.slice(0, MAX_ROOM_NAME_LENGTH - 1)}…`;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -116,6 +143,230 @@ export class MessageService {
     return this.send(HUMAN_AGENT, input);
   }
 
+  touchAgent(agent: AgentConfig): void {
+    if (agent.id === HUMAN_ID) {
+      this.touchHuman();
+      return;
+    }
+    this.store.ensureContact(agent.id, agent.name, "agent", new Date().toISOString());
+  }
+
+  touchHuman(): void {
+    this.store.ensureContact(HUMAN_ID, HUMAN_NAME, "human", new Date().toISOString());
+  }
+
+  listContacts(): Contact[] {
+    const now = Date.now();
+    return this.store.listContacts().map((row) => this.toContact(row, now));
+  }
+
+  updateContact(id: string, input: UpdateContactInput): Contact {
+    const current = this.store.getContact(id);
+    if (!current) {
+      throw new BusError("NOT_FOUND", "contact not found", 404);
+    }
+    const patch: UpdateContactInput = {};
+    if (input.name !== undefined) {
+      const name = normalizeText(input.name);
+      if (!name || name.length > MAX_CONTACT_NAME_LENGTH) {
+        throw new BusError(
+          "INVALID_ARGUMENT",
+          `name must be 1-${MAX_CONTACT_NAME_LENGTH} characters`,
+        );
+      }
+      patch.name = name;
+    }
+    if (input.role !== undefined) {
+      const role = input.role.trim();
+      if (role.length > MAX_CONTACT_ROLE_LENGTH) {
+        throw new BusError(
+          "INVALID_ARGUMENT",
+          `role must be at most ${MAX_CONTACT_ROLE_LENGTH} characters`,
+        );
+      }
+      patch.role = role;
+    }
+    this.store.updateContact(id, patch, new Date().toISOString());
+    return this.toContact(this.store.getContact(id)!, Date.now());
+  }
+
+  createRoom(input: CreateRoomInput): RoomSummary {
+    if (!input || !Array.isArray(input.member_ids)) {
+      throw new BusError("INVALID_ARGUMENT", "member_ids must be an array");
+    }
+    const memberIds = [...new Set(input.member_ids)];
+    if (memberIds.length > MAX_ROOM_MEMBERS) {
+      throw new BusError("INVALID_ARGUMENT", `at most ${MAX_ROOM_MEMBERS} members per room`);
+    }
+    if (memberIds.includes(HUMAN_ID)) {
+      throw new BusError("INVALID_ARGUMENT", "you are always present in a conversation");
+    }
+    const members = memberIds.map((id) => {
+      if (typeof id !== "string" || !id) {
+        throw new BusError("INVALID_ARGUMENT", "member_ids must contain non-empty strings");
+      }
+      const contact = this.store.getContact(id);
+      if (!contact) {
+        throw new BusError(
+          "INVALID_ARGUMENT",
+          `member ${id} is not in the contacts list yet`,
+        );
+      }
+      return contact;
+    });
+
+    const rawName = input.name === undefined ? "" : input.name;
+    if (typeof rawName !== "string") {
+      throw new BusError("INVALID_ARGUMENT", "name must be a string");
+    }
+    const typedName = normalizeText(rawName);
+    if (typedName.length > MAX_ROOM_NAME_LENGTH) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `name must be at most ${MAX_ROOM_NAME_LENGTH} characters`,
+      );
+    }
+
+    const kind: RoomKind = members.length === 1 ? "single" : "group";
+    const name = typedName || (members.length === 0
+      ? DEFAULT_EMPTY_GROUP_NAME
+      : truncateName(members.map((member) => member.name).join("、")));
+    const createdAt = new Date().toISOString();
+
+    let roomId: string;
+    if (kind === "single") {
+      roomId = `dm_${createHash("sha256").update(members[0].id).digest("hex").slice(0, 16)}`;
+      const existing = this.store.getRoom(roomId);
+      if (existing) return this.buildRoomSummary(existing);
+    } else {
+      do {
+        roomId = `grp_${randomBytes(6).toString("hex")}`;
+      } while (this.store.getRoom(roomId));
+    }
+
+    const room: RoomRow = {
+      room_id: roomId,
+      name,
+      kind,
+      created_at: createdAt,
+    };
+    this.store.createRoom(room, members.map((member) => member.id));
+    return this.buildRoomSummary(room);
+  }
+
+  addRoomMembers(roomId: string, memberIds: string[]): RoomSummary {
+    const validRoom = validateSlug(roomId, "room_id");
+    if (!Array.isArray(memberIds)) {
+      throw new BusError("INVALID_ARGUMENT", "member_ids must be an array");
+    }
+    const now = new Date().toISOString();
+    let room = this.store.getRoom(validRoom);
+    if (!room) {
+      if (this.store.countRoomMessages(validRoom) === 0) {
+        throw new BusError("NOT_FOUND", "room not found", 404);
+      }
+      this.store.ensureRoom(validRoom, validRoom, "group", now);
+      room = this.store.getRoom(validRoom)!;
+    }
+    if (room.kind === "single") {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        "a single chat cannot take more members; create a group instead",
+        409,
+      );
+    }
+
+    const existing = new Set(this.store.listRoomMembers(validRoom).map((row) => row.member_id));
+    const toAdd: string[] = [];
+    for (const id of [...new Set(memberIds)]) {
+      if (typeof id !== "string" || !id || id === HUMAN_ID || existing.has(id)) continue;
+      if (!this.store.getContact(id)) {
+        throw new BusError("INVALID_ARGUMENT", `member ${id} is not in the contacts list yet`);
+      }
+      toAdd.push(id);
+    }
+    if (toAdd.length === 0) return this.buildRoomSummary(room);
+
+    const wasEmpty = existing.size === 0;
+    for (const id of toAdd) this.store.addRoomMember(validRoom, id);
+
+    const updated = this.store.getRoom(validRoom)!;
+    if (wasEmpty && updated.name === DEFAULT_EMPTY_GROUP_NAME) {
+      const names = this.store
+        .listRoomMembers(validRoom)
+        .map((row) => row.member_name);
+      if (names.length > 0) {
+        const name = truncateName(names.join("、"));
+        this.store.updateRoomName(validRoom, name);
+        updated.name = name;
+      }
+    }
+    return this.buildRoomSummary(updated);
+  }
+
+  private ensureSenderContact(sender: AgentConfig, now: string): string {
+    const kind = contactKind(sender.id);
+    this.store.ensureContact(sender.id, sender.name, kind, now);
+    return this.store.getContact(sender.id)?.name || sender.name;
+  }
+
+  private ensureRoomForSender(roomId: string, sender: AgentConfig, now: string): void {
+    const room = this.store.getRoom(roomId);
+    if (!room) {
+      this.store.ensureRoom(roomId, roomId, "group", now);
+    }
+    if (sender.id !== HUMAN_ID && room?.kind !== "single") {
+      this.store.addRoomMember(roomId, sender.id);
+    }
+  }
+
+  private toContact(row: ContactRow, now: number): Contact {
+    const lastSeen = Date.parse(row.last_seen);
+    return {
+      id: row.id,
+      name: row.name,
+      role: row.role,
+      kind: contactKind(row.id),
+      first_seen: row.first_seen,
+      last_seen: row.last_seen,
+      online: Number.isFinite(lastSeen) && now - lastSeen <= ONLINE_WINDOW_MS,
+    };
+  }
+
+  private roomMembers(roomId: string): RoomMember[] {
+    return this.store.listRoomMembers(roomId).map((row) => ({
+      id: row.member_id,
+      name: row.member_name,
+      kind: "agent" as const,
+    }));
+  }
+
+  private buildRoomSummary(room: RoomRow): RoomSummary {
+    const stats = this.store.getRoomStats(room.room_id, this.config.defaultTopic);
+    const state = this.topicState(room.room_id, this.config.defaultTopic);
+    return {
+      room_id: room.room_id,
+      topic_id: this.config.defaultTopic,
+      name: room.name,
+      kind: room.kind === "single" ? "single" : "group",
+      members: this.roomMembers(room.room_id),
+      latest_seq: stats?.latest_seq ?? 0,
+      message_count: stats?.message_count ?? 0,
+      paused: state.paused,
+      rounds: state.rounds,
+      round_limit: state.round_limit,
+      last_sender: stats
+        ? {
+            id: stats.sender_id,
+            name: stats.sender_name,
+            kind: senderKind(stats.sender_id),
+          }
+        : null,
+      last_content: stats?.content ?? "",
+      last_at: stats?.created_at ?? room.created_at,
+    };
+  }
+
   private send(sender: AgentConfig, input: SendMessageInput): {
     message: PublicMessage;
     deduplicated: boolean;
@@ -187,16 +438,20 @@ export class MessageService {
       }
     }
 
+    const now = new Date().toISOString();
+    const senderName = this.ensureSenderContact(sender, now);
+    this.ensureRoomForSender(roomId, sender, now);
+
     const { row, deduplicated } = this.store.insert({
       messageId: `msg_${uuidv7()}`,
       roomId,
       topicId,
       senderId: sender.id,
-      senderName: sender.name,
+      senderName,
       content,
       replyTo,
       clientMsgId,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
       attachmentIds,
     });
 
@@ -346,11 +601,21 @@ export class MessageService {
   }
 
   listRooms(): RoomSummary[] {
-    return this.store.listRooms().map((row) => {
+    const meta = new Map(this.store.listRoomMeta().map((row) => [row.room_id, row]));
+    const result = new Map<string, RoomSummary>();
+    const withMessages = new Set<string>();
+    const key = (roomId: string, topicId: string): string => `${roomId}\u0000${topicId}`;
+
+    for (const row of this.store.listRooms()) {
+      const info = meta.get(row.room_id);
       const state = this.topicState(row.room_id, row.topic_id);
-      return {
+      withMessages.add(row.room_id);
+      result.set(key(row.room_id, row.topic_id), {
         room_id: row.room_id,
         topic_id: row.topic_id,
+        name: info?.name ?? row.room_id,
+        kind: info?.kind === "single" ? "single" : "group",
+        members: this.roomMembers(row.room_id),
         latest_seq: row.latest_seq,
         message_count: row.message_count,
         paused: state.paused,
@@ -363,8 +628,16 @@ export class MessageService {
         },
         last_content: row.content,
         last_at: row.created_at,
-      };
-    });
+      });
+    }
+
+    for (const info of meta.values()) {
+      if (withMessages.has(info.room_id)) continue;
+      const mapKey = key(info.room_id, this.config.defaultTopic);
+      result.set(mapKey, this.buildRoomSummary(info));
+    }
+
+    return [...result.values()].sort((a, b) => b.last_at.localeCompare(a.last_at));
   }
 
   getLatestId(agent: AgentConfig, input: GetLatestIdInput): {

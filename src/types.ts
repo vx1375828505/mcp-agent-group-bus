@@ -100,6 +100,36 @@ export type ListHistoryInput = {
   limit?: number;
 };
 
+export type RoomKind = "single" | "group";
+
+export type ContactKind = "human" | "agent";
+
+export type Contact = {
+  id: string;
+  name: string;
+  role: string;
+  kind: ContactKind;
+  first_seen: string;
+  last_seen: string;
+  online: boolean;
+};
+
+export type UpdateContactInput = {
+  name?: string;
+  role?: string;
+};
+
+export type CreateRoomInput = {
+  name?: string;
+  member_ids: string[];
+};
+
+export type RoomMember = {
+  id: string;
+  name: string;
+  kind: "agent";
+};
+
 export type HistoryPage = {
   room_id: string;
   topic_id: string;
@@ -121,6 +151,9 @@ export type TopicState = {
 export type RoomSummary = {
   room_id: string;
   topic_id: string;
+  name: string;
+  kind: RoomKind;
+  members: RoomMember[];
   latest_seq: number;
   message_count: number;
   paused: boolean;
@@ -130,7 +163,7 @@ export type RoomSummary = {
     id: string;
     name: string;
     kind: SenderKind;
-  };
+  } | null;
   last_content: string;
   last_at: string;
 };
