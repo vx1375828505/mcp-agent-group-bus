@@ -16,6 +16,7 @@ import type {
   ReadMessagesInput,
   RoomSummary,
   SendMessageInput,
+  TopicState,
 } from "./types.js";
 
 const MAX_CONTENT_BYTES = 16 * 1024;
@@ -102,6 +103,7 @@ export class MessageService {
   sendMessage(agent: AgentConfig, input: SendMessageInput): {
     message: PublicMessage;
     deduplicated: boolean;
+    topic_state: TopicState;
   } {
     return this.send(agent, input);
   }
@@ -109,6 +111,7 @@ export class MessageService {
   sendHumanMessage(input: SendMessageInput): {
     message: PublicMessage;
     deduplicated: boolean;
+    topic_state: TopicState;
   } {
     return this.send(HUMAN_AGENT, input);
   }
@@ -116,6 +119,7 @@ export class MessageService {
   private send(sender: AgentConfig, input: SendMessageInput): {
     message: PublicMessage;
     deduplicated: boolean;
+    topic_state: TopicState;
   } {
     const roomId = validateSlug(input.room_id, "room_id");
     const topicId = asTopic(input.topic_id, this.config.defaultTopic);
@@ -150,7 +154,7 @@ export class MessageService {
     if (clientMsgId) {
       const existing = this.store.findByClientMsgId(sender.id, clientMsgId);
       if (existing) {
-        return this.resolveDuplicate(existing, {
+        const resolved = this.resolveDuplicate(existing, {
           roomId,
           topicId,
           content,
@@ -158,6 +162,28 @@ export class MessageService {
           clientMsgId,
           attachmentIds,
         });
+        return { ...resolved, topic_state: this.topicState(roomId, topicId) };
+      }
+    }
+
+    if (sender.id !== HUMAN_ID) {
+      const current = this.topicState(roomId, topicId);
+      if (current.paused) {
+        throw new BusError(
+          "TOPIC_PAUSED",
+          `topic paused after ${current.rounds}/${current.round_limit} rounds; a human message resumes it`,
+          429,
+          { rounds: current.rounds, round_limit: current.round_limit },
+        );
+      }
+      const burst = this.store.countConsecutiveMessages(roomId, topicId, sender.id);
+      if (burst >= this.config.maxMessagesPerTurn) {
+        throw new BusError(
+          "TURN_LIMIT_REACHED",
+          `turn limit reached: this agent already sent ${burst} messages; wait for the next trigger`,
+          429,
+          { limit: this.config.maxMessagesPerTurn, sent: burst },
+        );
       }
     }
 
@@ -175,7 +201,7 @@ export class MessageService {
     });
 
     if (deduplicated) {
-      return this.resolveDuplicate(row, {
+      const resolved = this.resolveDuplicate(row, {
         roomId,
         topicId,
         content,
@@ -183,9 +209,32 @@ export class MessageService {
         clientMsgId,
         attachmentIds,
       });
+      return { ...resolved, topic_state: this.topicState(roomId, topicId) };
     }
 
-    return { message: this.toMessage(row), deduplicated: false };
+    return {
+      message: this.toMessage(row),
+      deduplicated: false,
+      topic_state: this.topicState(roomId, topicId),
+    };
+  }
+
+  getTopicState(roomId: string, topicId?: string): TopicState {
+    const validRoom = validateSlug(roomId, "room_id");
+    const validTopic = asTopic(topicId, this.config.defaultTopic);
+    return this.topicState(validRoom, validTopic);
+  }
+
+  private topicState(roomId: string, topicId: string): TopicState {
+    const rounds = this.store.agentTurnsSinceHuman(roomId, topicId);
+    return {
+      room_id: roomId,
+      topic_id: topicId,
+      paused: rounds >= this.config.maxRounds,
+      rounds,
+      round_limit: this.config.maxRounds,
+      max_messages_per_turn: this.config.maxMessagesPerTurn,
+    };
   }
 
   private resolveDuplicate(
@@ -230,6 +279,7 @@ export class MessageService {
     has_more: boolean;
     has_new: boolean;
     waited_ms: number;
+    topic_state: TopicState;
   }> {
     void agent;
     const roomId = validateSlug(input.room_id, "room_id");
@@ -272,6 +322,7 @@ export class MessageService {
       has_more: hasMore,
       has_new: latestSeq > nextSeq,
       waited_ms: Date.now() - startedAt,
+      topic_state: this.topicState(roomId, topicId),
     };
   }
 
@@ -290,23 +341,30 @@ export class MessageService {
       messages: page.map((row) => this.toMessage(row)),
       latest_seq: latest?.seq ?? 0,
       has_more: hasMore,
+      topic_state: this.topicState(roomId, topicId),
     };
   }
 
   listRooms(): RoomSummary[] {
-    return this.store.listRooms().map((row) => ({
-      room_id: row.room_id,
-      topic_id: row.topic_id,
-      latest_seq: row.latest_seq,
-      message_count: row.message_count,
-      last_sender: {
-        id: row.sender_id,
-        name: row.sender_name,
-        kind: senderKind(row.sender_id),
-      },
-      last_content: row.content,
-      last_at: row.created_at,
-    }));
+    return this.store.listRooms().map((row) => {
+      const state = this.topicState(row.room_id, row.topic_id);
+      return {
+        room_id: row.room_id,
+        topic_id: row.topic_id,
+        latest_seq: row.latest_seq,
+        message_count: row.message_count,
+        paused: state.paused,
+        rounds: state.rounds,
+        round_limit: state.round_limit,
+        last_sender: {
+          id: row.sender_id,
+          name: row.sender_name,
+          kind: senderKind(row.sender_id),
+        },
+        last_content: row.content,
+        last_at: row.created_at,
+      };
+    });
   }
 
   getLatestId(agent: AgentConfig, input: GetLatestIdInput): {

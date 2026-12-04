@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,9 @@ import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type { BusConfig, SendMessageInput } from "./types.js";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
-const WEB_ROOT = resolve(MODULE_DIR, "..", "web");
+const WEB_ROOT = [resolve(MODULE_DIR, "..", "web"), resolve(MODULE_DIR, "web")].find((path) =>
+  existsSync(path),
+) ?? resolve(MODULE_DIR, "..", "web");
 const MAX_JSON_BYTES = 1024 * 1024;
 const SESSION_COOKIE = "bus_session";
 
@@ -204,6 +206,7 @@ async function handleStream(
   });
   res.flushHeaders();
   res.write("retry: 3000\n\n");
+  res.write(`event: state\ndata: ${JSON.stringify(service.getTopicState(roomId, topicId))}\n\n`);
 
   let cursor = afterSeq;
   let closed = false;
@@ -229,6 +232,9 @@ async function handleStream(
         if (closed || res.writableEnded) break;
         res.write(`id: ${message.seq}\nevent: message\ndata: ${JSON.stringify(message)}\n\n`);
         cursor = message.seq;
+      }
+      if (!closed && !res.writableEnded) {
+        res.write(`event: state\ndata: ${JSON.stringify(page.topic_state)}\n\n`);
       }
     }
   } catch (error) {
@@ -270,6 +276,10 @@ async function handleApi(
       auth_mode: config.authMode,
       default_topic: config.defaultTopic,
       human: { id: HUMAN_ID, name: HUMAN_NAME },
+      limits: {
+        max_messages_per_turn: config.maxMessagesPerTurn,
+        max_rounds: config.maxRounds,
+      },
       attachments: {
         enabled: Boolean(attachments),
         max_bytes: config.attachmentMaxBytes,

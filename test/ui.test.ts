@@ -23,6 +23,8 @@ const baseConfig: BusConfig = {
   agents: [agentA],
   defaultAgent: agentA,
   defaultTopic: "general",
+  maxMessagesPerTurn: 100,
+  maxRounds: 1000,
   maxBodyBytes: 1024 * 1024,
   attachmentDir: "./data/attachments",
   attachmentMaxBytes: 10 * 1024 * 1024,

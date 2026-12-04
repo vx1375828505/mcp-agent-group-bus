@@ -222,6 +222,52 @@ export class MessageStore {
     return rows.reverse();
   }
 
+  countConsecutiveMessages(roomId: string, topicId: string, senderId: string): number {
+    const lastOther = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) AS seq
+         FROM messages
+         WHERE room_id = ? AND topic_id = ? AND sender_id != ?`,
+      )
+      .get(roomId, topicId, senderId) as { seq: number };
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM messages
+         WHERE room_id = ? AND topic_id = ? AND sender_id = ? AND seq > ?`,
+      )
+      .get(roomId, topicId, senderId, lastOther.seq) as { count: number };
+    return row.count;
+  }
+
+  agentTurnsSinceHuman(roomId: string, topicId: string): number {
+    const lastHuman = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) AS seq
+         FROM messages
+         WHERE room_id = ? AND topic_id = ? AND sender_id = ?`,
+      )
+      .get(roomId, topicId, HUMAN_ID) as { seq: number };
+    const rows = this.db
+      .prepare(
+        `SELECT sender_id
+         FROM messages
+         WHERE room_id = ? AND topic_id = ? AND seq > ? AND sender_id != ?
+         ORDER BY seq ASC`,
+      )
+      .all(roomId, topicId, lastHuman.seq, HUMAN_ID) as Array<{ sender_id: string }>;
+
+    let rounds = 0;
+    let previous: string | null = null;
+    for (const row of rows) {
+      if (row.sender_id !== previous) {
+        rounds += 1;
+        previous = row.sender_id;
+      }
+    }
+    return rounds;
+  }
+
   listRooms(limit = 100): RoomSummaryRow[] {
     return this.db
       .prepare(

@@ -14,6 +14,8 @@
     closeSidebar: $("#closeSidebar"),
     roomTitle: $("#roomTitle"),
     roomMeta: $("#roomMeta"),
+    pausedBanner: $("#pausedBanner"),
+    pausedText: $("#pausedText"),
     connState: $("#connState"),
     connText: $("#connText"),
     messages: $("#messages"),
@@ -51,6 +53,7 @@
     roomId: null,
     topicId: null,
     defaultTopic: "general",
+    topicState: null,
     messages: [],
     seqs: new Set(),
     lastSeq: 0,
@@ -234,7 +237,14 @@
       const time = document.createElement("span");
       time.className = "room-time";
       time.textContent = formatTime(room.last_at);
-      name.append(label, time);
+      if (room.paused) {
+        const badge = document.createElement("span");
+        badge.className = "room-badge";
+        badge.textContent = "暂停";
+        name.append(label, badge, time);
+      } else {
+        name.append(label, time);
+      }
       const preview = document.createElement("div");
       preview.className = "room-preview";
       const prefix = room.last_sender.kind === "human" ? "你" : room.last_sender.name;
@@ -373,6 +383,18 @@
     return true;
   }
 
+  function applyTopicState(topicState) {
+    state.topicState = topicState || null;
+    const paused = Boolean(topicState?.paused);
+    els.pausedBanner.hidden = !paused;
+    if (paused) {
+      els.pausedText.textContent = `已到 ${topicState.rounds}/${topicState.round_limit} 轮，发一条消息即可恢复。`;
+    }
+    els.input.placeholder = paused
+      ? "话题已暂停，发一条消息可恢复"
+      : "说点什么…（Enter 发送，Shift+Enter 换行）";
+  }
+
   function setRoomHeader() {
     if (!state.roomId) {
       els.roomTitle.textContent = "# 选择房间";
@@ -417,6 +439,7 @@
       }
       state.oldestSeq = state.messages.length ? state.messages[0].seq : null;
       state.hasMore = Boolean(page.has_more);
+      applyTopicState(page.topic_state);
       renderAllMessages();
       setRoomHeader();
       return page;
@@ -461,7 +484,16 @@
       else if (field === "id") id = value;
       else if (field === "data") data.push(value);
     }
-    if (event !== "message" || data.length === 0) return;
+    if (data.length === 0) return;
+    if (event === "state") {
+      try {
+        applyTopicState(JSON.parse(data.join("\n")));
+      } catch {
+        // ignore malformed state frames
+      }
+      return;
+    }
+    if (event !== "message") return;
     try {
       const message = JSON.parse(data.join("\n"));
       appendMessage(message, false);
@@ -559,6 +591,8 @@
     state.oldestSeq = null;
     state.hasMore = false;
     state.pending = [];
+    state.topicState = null;
+    applyTopicState(null);
     renderPending();
     state.historyToken += 1;
     els.messageList.replaceChildren();
@@ -702,6 +736,7 @@
         },
       );
       if (response.message) appendMessage(response.message, true);
+      applyTopicState(response.topic_state);
       els.input.value = "";
       els.input.style.height = "";
       state.pending = [];

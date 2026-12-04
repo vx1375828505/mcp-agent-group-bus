@@ -30,6 +30,8 @@ beforeEach(() => {
     agents: [agentA, agentB],
     defaultAgent: agentA,
     defaultTopic: "general",
+    maxMessagesPerTurn: 100,
+    maxRounds: 1000,
     maxBodyBytes: 1024 * 1024,
     attachmentDir: join(dir, "attachments"),
     attachmentMaxBytes: 10 * 1024 * 1024,

@@ -38,6 +38,8 @@ export type BusConfig = {
   agents: AgentConfig[];
   defaultAgent?: AgentConfig;
   defaultTopic: string;
+  maxMessagesPerTurn: number;
+  maxRounds: number;
   tlsCertPath?: string;
   tlsKeyPath?: string;
   attachmentDir: string;
@@ -104,6 +106,16 @@ export type HistoryPage = {
   messages: PublicMessage[];
   latest_seq: number;
   has_more: boolean;
+  topic_state: TopicState;
+};
+
+export type TopicState = {
+  room_id: string;
+  topic_id: string;
+  paused: boolean;
+  rounds: number;
+  round_limit: number;
+  max_messages_per_turn: number;
 };
 
 export type RoomSummary = {
@@ -111,6 +123,9 @@ export type RoomSummary = {
   topic_id: string;
   latest_seq: number;
   message_count: number;
+  paused: boolean;
+  rounds: number;
+  round_limit: number;
   last_sender: {
     id: string;
     name: string;
