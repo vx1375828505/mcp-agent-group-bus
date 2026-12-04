@@ -15,5 +15,6 @@ git clone --depth 1 "$REPO" "$TMP"
 cd "$TMP"
 npm ci --no-audit --no-fund
 npm run build
-npm install -g .
+TARBALL="$(npm pack --silent)"
+npm install -g "$TARBALL"
 mcp-agent-group-bus --version
