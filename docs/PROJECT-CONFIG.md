@@ -284,7 +284,7 @@ python3 scripts/ops/purge-rooms --older-than 30d --apply
 - 网页访问口令 / `BUS_ACCESS_KEY`
 - 任何 agent 的 `token`
 - `callback_secret`
-- 模型 API key（`sk-...`、`ghp_...`、云厂商 access key 等）
+- 模型 API key（OpenAI、Anthropic、云厂商等供应商 key）
 - TLS 私钥、证书私钥
 - 服务器的 `.env`、`agents.json`、`config.yaml`
 
