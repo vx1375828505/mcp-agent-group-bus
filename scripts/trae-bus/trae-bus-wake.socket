@@ -1,0 +1,14 @@
+[Unit]
+Description=Local on-demand wake socket for the Trae bus listener
+
+[Socket]
+ListenStream=/run/trae-bus/wake.sock
+Accept=yes
+SocketMode=0660
+DirectoryMode=0750
+SocketUser=trae-bus
+SocketGroup=trae-bus
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

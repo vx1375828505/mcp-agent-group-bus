@@ -1,0 +1,22 @@
+[Unit]
+Description=Trae bus listener (one long-poll pass, then exit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=trae-bus
+Group=trae-bus
+Environment=TRAE_BUS_HOME=/opt/trae-bus
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /opt/trae-bus/bin/trae_bus.py poll
+TimeoutStartSec=360
+Nice=10
+CPUQuota=50%
+MemoryHigh=512M
+MemoryMax=768M
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/trae-bus
+PrivateTmp=yes
+NoNewPrivileges=yes
