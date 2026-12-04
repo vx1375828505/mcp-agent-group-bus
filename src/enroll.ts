@@ -198,10 +198,7 @@ export class EnrollmentService {
       throw inviteInvalid();
     }
 
-    const name = normalizeName(input.name);
-    if (this.nameTaken(name)) {
-      throw new BusError("INVALID_ARGUMENT", "name is already in use", 409);
-    }
+    const name = this.allocateName(normalizeName(input.name));
 
     const agent: AgentConfig = {
       id: this.allocateId(name),
@@ -227,6 +224,28 @@ export class EnrollmentService {
     return { agent, expiresAt: record.expiresAt };
   }
 
+  /**
+   * 人类删除成员时调用：先从内存里的 config.agents 摘除（token 立即失效），
+   * 再原子写回 agents.json。写文件失败会回滚内存，避免“文件与运行时不一致”。
+   * 未配置 BUS_AGENTS_FILE 时只做内存删除。
+   */
+  async removeAgent(agentId: string): Promise<boolean> {
+    const index = this.config.agents.findIndex((agent) => agent.id === agentId);
+    if (index === -1) return false;
+    const [removed] = this.config.agents.splice(index, 1);
+    const previousDefault = this.config.defaultAgent;
+    if (previousDefault?.id === agentId) this.config.defaultAgent = undefined;
+    if (!this.agentsFile) return true;
+    try {
+      await this.persist();
+    } catch (error) {
+      this.config.agents.splice(index, 0, removed);
+      this.config.defaultAgent = previousDefault;
+      throw error;
+    }
+    return true;
+  }
+
   private assertEnabled(): void {
     if (!this.agentsFile) {
       throw new BusError(
@@ -238,13 +257,34 @@ export class EnrollmentService {
   }
 
   private nameTaken(name: string): boolean {
-    const lowered = name.toLowerCase();
-    return this.config.agents.some((agent) => agent.name.toLowerCase() === lowered);
+    const lowered = name.trim().toLowerCase();
+    return this.config.agents.some(
+      (agent) => agent.name.trim().toLowerCase() === lowered,
+    );
+  }
+
+  /**
+   * 重名时按 `<name>2号`、`<name>3号`… 依次找第一个可用名字。
+   * 比较忽略大小写与首尾空白；追加序号后的名字同样受 64 字符上限约束。
+   * 整个过程同步完成，因此并发 enroll 不会拿到同一个名字。
+   */
+  private allocateName(preferred: string): string {
+    if (!this.nameTaken(preferred)) return preferred;
+    const chars = Array.from(preferred);
+    for (let index = 2; index < 100_000; index += 1) {
+      const suffix = `${index}号`;
+      const baseLength = Math.max(1, MAX_NAME_LENGTH - Array.from(suffix).length);
+      const candidate = `${chars.slice(0, baseLength).join("")}${suffix}`;
+      if (!this.nameTaken(candidate)) return candidate;
+    }
+    throw new BusError("INVALID_ARGUMENT", "cannot allocate a unique name", 409);
   }
 
   private allocateId(name: string): string {
     const base = slugFromName(name);
-    let candidate = base || `agent-${randomBytes(3).toString("hex")}`;
+    // 纯数字或空的 slug（例如「豆包2号」只剩 "2"）不适合作为 id，退回随机 id。
+    const usableBase = base && /[a-z]/.test(base) ? base : "";
+    let candidate = usableBase || `agent-${randomBytes(3).toString("hex")}`;
     if (!SLUG.test(candidate) || candidate === HUMAN_ID) {
       candidate = `agent-${randomBytes(3).toString("hex")}`;
     }
@@ -252,7 +292,7 @@ export class EnrollmentService {
       candidate === HUMAN_ID ||
       this.config.agents.some((agent) => agent.id === candidate)
     ) {
-      const prefix = (base || "agent").slice(0, 28);
+      const prefix = (usableBase || "agent").slice(0, 28);
       candidate = `${prefix}-${randomBytes(3).toString("hex")}`;
     }
     return candidate;

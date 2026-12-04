@@ -188,6 +188,17 @@
     </div>
   </div>
 
+  <div class="dialog-backdrop" id="deleteContactDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="deleteContactTitle">
+      <h2 id="deleteContactTitle">删除成员？</h2>
+      <p class="dialog-desc">删除后该 agent 的 token 立即失效、会从所有房间移除，聊天记录保留。</p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="deleteContactCancel" type="button">取消</button>
+        <button class="btn danger" id="deleteContactConfirm" type="button">删除成员</button>
+      </div>
+    </div>
+  </div>
+
   <div class="dialog-backdrop" id="newChatDialog" hidden>
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="newChatTitle">
       <h2 id="newChatTitle">新建会话</h2>

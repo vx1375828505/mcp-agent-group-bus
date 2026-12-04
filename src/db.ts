@@ -395,6 +395,44 @@ export class MessageStore {
       .all() as ContactRow[];
   }
 
+  countContactsByKind(kind: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM contacts WHERE kind = ?")
+      .get(kind) as { count: number };
+    return row.count;
+  }
+
+  /**
+   * 删除一个成员（agent）在库里的全部关联数据：
+   * - room_members 通过外键 ON DELETE CASCADE 随 contacts 一起清掉；
+   * - push_deliveries 是按 agent_id 记录的推送订阅状态，直接删除；
+   * - 该成员参与过的已归档会话不再保留归档记录，避免留下指向已空会话的归档；
+   * - 删除后没有任何成员也没有消息的空房间一并移除。
+   * 历史消息（messages / attachments）不删除。
+   */
+  removeContact(id: string): { rooms: string[] } {
+    const transaction = this.db.transaction(() => {
+      const rows = this.db
+        .prepare("SELECT room_id FROM room_members WHERE member_id = ?")
+        .all(id) as Array<{ room_id: string }>;
+      this.db.prepare("DELETE FROM push_deliveries WHERE agent_id = ?").run(id);
+      this.db.prepare("DELETE FROM contacts WHERE id = ?").run(id);
+      const deleteArchive = this.db.prepare("DELETE FROM room_archives WHERE room_id = ?");
+      const deleteEmptyRoom = this.db.prepare(
+        `DELETE FROM rooms
+          WHERE room_id = ?
+            AND NOT EXISTS (SELECT 1 FROM room_members WHERE room_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM messages WHERE room_id = ?)`,
+      );
+      for (const row of rows) {
+        deleteArchive.run(row.room_id);
+        deleteEmptyRoom.run(row.room_id, row.room_id, row.room_id);
+      }
+      return rows.map((row) => row.room_id);
+    });
+    return { rooms: transaction() };
+  }
+
   getRoom(roomId: string): RoomRow | undefined {
     return this.db
       .prepare("SELECT * FROM rooms WHERE room_id = ?")

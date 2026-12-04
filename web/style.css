@@ -435,10 +435,20 @@ button { cursor: pointer; }
 
 .contact-list { display: flex; flex-direction: column; gap: 2px; }
 .contact-item {
-  display: flex; align-items: center; gap: 11px; width: 100%; text-align: left;
-  border: 0; background: transparent; border-radius: 11px; padding: 8px;
+  display: flex; align-items: center; gap: 2px; width: 100%;
+  border-radius: 11px;
 }
 .contact-item:hover { background: var(--panel-2); }
+.contact-open {
+  display: flex; align-items: center; gap: 11px; flex: 1; min-width: 0;
+  text-align: left; border: 0; background: transparent; color: inherit;
+  border-radius: 11px; padding: 8px;
+}
+.contact-delete {
+  flex: none; width: 44px; height: 44px; display: grid; place-items: center;
+  border: 0; border-radius: 10px; background: transparent; color: var(--muted);
+}
+.contact-delete:hover { color: var(--danger); background: var(--panel); }
 .contact-avatar { width: 42px; height: 42px; font-size: 15px; }
 .contact-body { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .contact-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

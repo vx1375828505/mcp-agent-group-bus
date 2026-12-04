@@ -598,12 +598,21 @@ async function handleApi(
   const contactMatch = /^\/api\/contacts\/([^/]+)$/.exec(pathname);
   if (contactMatch) {
     requireHuman(identity);
+    const id = decodeURIComponent(contactMatch[1]);
+    if (req.method === "DELETE") {
+      // 先校验能否删除，避免为不存在的联系人提前摘掉 token。
+      service.assertDeletableMember(id);
+      // 再摘除身份（token 立即 401），最后清理房间成员、推送记录与归档状态。
+      await enrollment.removeAgent(id);
+      const result = service.deleteMember(id);
+      writeJson(res, 200, { deleted: true, id: result.id, rooms: result.rooms });
+      return true;
+    }
     if (req.method !== "PATCH") {
-      res.writeHead(405, { allow: "PATCH" });
+      res.writeHead(405, { allow: "PATCH, DELETE" });
       res.end();
       return true;
     }
-    const id = decodeURIComponent(contactMatch[1]);
     const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
       | Record<string, unknown>
       | null;

@@ -76,6 +76,10 @@
     contactRole: $("#contactRole"),
     contactEditError: $("#contactEditError"),
     contactEditCancel: $("#contactEditCancel"),
+    deleteContactDialog: $("#deleteContactDialog"),
+    deleteContactTitle: $("#deleteContactTitle"),
+    deleteContactCancel: $("#deleteContactCancel"),
+    deleteContactConfirm: $("#deleteContactConfirm"),
     newChatDialog: $("#newChatDialog"),
     newChatForm: $("#newChatForm"),
     newChatName: $("#newChatName"),
@@ -140,6 +144,7 @@
     newChatSelected: new Set(),
     inviteSelected: new Set(),
     editingContactId: null,
+    deleteTarget: null,
     mention: {
       open: false,
       query: "",
@@ -892,9 +897,12 @@
       return;
     }
     for (const contact of state.contacts) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "contact-item";
+      const row = document.createElement("div");
+      row.className = "contact-item";
+
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "contact-open";
 
       const avatar = createAvatar(contact.name, contact.id, "contact-avatar");
       const body = document.createElement("span");
@@ -923,9 +931,24 @@
       seen.textContent = `最近活跃 ${formatLastSeen(contact.last_seen)}`;
 
       body.append(top, role, seen);
-      button.append(avatar, body);
-      button.addEventListener("click", () => openContactEdit(contact));
-      els.contactList.append(button);
+      open.append(avatar, body);
+      open.addEventListener("click", () => openContactEdit(contact));
+      row.append(open);
+
+      // 人类自己不能删；其他成员在右侧提供独立的删除入口。
+      if (contact.kind !== "human") {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "contact-delete";
+        remove.setAttribute("aria-label", `删除成员 ${contact.name}`);
+        remove.title = "删除成员";
+        remove.innerHTML =
+          '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V5h6v2"/></svg>';
+        remove.addEventListener("click", () => openDeleteContact(contact));
+        row.append(remove);
+      }
+
+      els.contactList.append(row);
     }
   }
 
@@ -1078,6 +1101,37 @@
   function closeContactEdit() {
     els.contactEditDialog.hidden = true;
     state.editingContactId = null;
+  }
+
+  function openDeleteContact(contact) {
+    state.deleteTarget = contact;
+    els.deleteContactTitle.textContent = `删除「${contact.name}」？`;
+    els.deleteContactDialog.hidden = false;
+  }
+
+  function closeDeleteContact() {
+    els.deleteContactDialog.hidden = true;
+    state.deleteTarget = null;
+  }
+
+  async function confirmDeleteContact() {
+    const contact = state.deleteTarget;
+    if (!contact) return;
+    els.deleteContactConfirm.disabled = true;
+    try {
+      await api(`/api/contacts/${encodeURIComponent(contact.id)}`, {
+        method: "DELETE",
+      });
+      state.contacts = state.contacts.filter((item) => item.id !== contact.id);
+      closeDeleteContact();
+      renderContacts();
+      toast("已删除成员");
+      await refreshRooms();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
+    } finally {
+      els.deleteContactConfirm.disabled = false;
+    }
   }
 
   function memberOption(contact, selected) {
@@ -1865,6 +1919,13 @@
   els.contactEditDialog.addEventListener("click", (event) => {
     if (event.target === els.contactEditDialog) closeContactEdit();
   });
+  els.deleteContactCancel.addEventListener("click", closeDeleteContact);
+  els.deleteContactDialog.addEventListener("click", (event) => {
+    if (event.target === els.deleteContactDialog) closeDeleteContact();
+  });
+  els.deleteContactConfirm.addEventListener("click", () => {
+    void confirmDeleteContact();
+  });
   els.contactEditForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!state.editingContactId) return;
@@ -2067,6 +2128,7 @@
       state.archiveTarget = null;
       els.archiveDialog.hidden = true;
     } else if (!els.archivedDialog.hidden) closeArchived();
+    else if (!els.deleteContactDialog.hidden) closeDeleteContact();
     else if (!els.contactEditDialog.hidden) closeContactEdit();
     else if (!els.inviteDialog.hidden) closeInvite();
     else if (!els.newChatDialog.hidden) closeNewChat();

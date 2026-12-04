@@ -274,6 +274,30 @@ describe("web page", () => {
     expect(script).toContain("pointerdown");
   });
 
+  it("ships a touch-friendly member delete entry with confirmation copy", async () => {
+    const html = await (await api("/")).text();
+    for (const id of [
+      "deleteContactDialog",
+      "deleteContactTitle",
+      "deleteContactCancel",
+      "deleteContactConfirm",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain("token 立即失效");
+    expect(html).toContain("会从所有房间移除");
+    expect(html).toContain("聊天记录保留");
+
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).toContain("openDeleteContact");
+    expect(script).toContain("confirmDeleteContact");
+    expect(script).toContain('method: "DELETE"');
+    expect(script).toContain("contact-delete");
+
+    const css = await (await api("/ui/style.css")).text();
+    expect(css).toMatch(/\.contact-delete\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/s);
+  });
+
   it("keeps the room actions button visible and touch-sized", async () => {
     const css = await (await api("/ui/style.css")).text();
     expect(css).toMatch(/\.room-more\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/s);

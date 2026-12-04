@@ -293,6 +293,35 @@ export class MessageService {
     return this.toContact(this.store.getContact(id)!, Date.now());
   }
 
+  /**
+   * 人类删除成员：校验人类保护后，清理联系人、房间成员关系、推送记录和归档状态。
+   * token 的失效由调用方先通过 EnrollmentService.removeAgent 完成。
+   */
+  assertDeletableMember(id: string): void {
+    if (typeof id !== "string" || !id) {
+      throw new BusError("INVALID_ARGUMENT", "contact id is required");
+    }
+    if (id === HUMAN_ID) {
+      throw new BusError("INVALID_ARGUMENT", "cannot delete the human account");
+    }
+    const contact = this.store.getContact(id);
+    if (!contact) {
+      throw new BusError("NOT_FOUND", "contact not found", 404);
+    }
+    if (contact.kind === "human") {
+      if (this.store.countContactsByKind("human") <= 1) {
+        throw new BusError("INVALID_ARGUMENT", "cannot delete the last human");
+      }
+      throw new BusError("INVALID_ARGUMENT", "cannot delete the human account");
+    }
+  }
+
+  deleteMember(id: string): { id: string; rooms: string[] } {
+    this.assertDeletableMember(id);
+    const { rooms } = this.store.removeContact(id);
+    return { id, rooms };
+  }
+
   createRoom(input: CreateRoomInput): RoomSummary {
     if (!input || !Array.isArray(input.member_ids)) {
       throw new BusError("INVALID_ARGUMENT", "member_ids must be an array");

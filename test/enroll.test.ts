@@ -289,7 +289,7 @@ describe("invite lifecycle over HTTP", () => {
     expect(mcp.status).toBe(200);
   });
 
-  it("derives a random-looking id for non-ASCII names and rejects duplicate names", async () => {
+  it("derives a random-looking id for non-ASCII names and numbers duplicate names", async () => {
     const first = await createInvite("豆包");
     const enrolled = (await (await enroll(first.invite_code, "豆包")).json()) as {
       agent_id: string;
@@ -298,7 +298,55 @@ describe("invite lifecycle over HTTP", () => {
 
     const second = await createInvite("豆包");
     const duplicate = await enroll(second.invite_code, "豆包");
-    expect(duplicate.status).toBe(409);
+    expect(duplicate.status).toBe(201);
+    const payload = (await duplicate.json()) as { agent_id: string; name: string };
+    expect(payload.name).toBe("豆包2号");
+    expect(payload.agent_id).toMatch(/^agent-[0-9a-f]{6}$/);
+  });
+
+  it("allocates the first free numbered name for repeats", async () => {
+    const names: string[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      const invite = await createInvite("Agent A");
+      const response = await enroll(invite.invite_code, "Agent A");
+      expect(response.status).toBe(201);
+      names.push(((await response.json()) as { name: string }).name);
+    }
+    expect(names).toEqual(["Agent A2号", "Agent A3号", "Agent A4号"]);
+  });
+
+  it("ignores case and surrounding whitespace when numbering", async () => {
+    const first = await createInvite("Agent A");
+    expect((await (await enroll(first.invite_code, " agent a ")).json()) as { name: string })
+      .toMatchObject({ name: "agent a2号" });
+
+    const second = await createInvite("Agent A");
+    const third = await enroll(second.invite_code, "AGENT A");
+    expect(third.status).toBe(201);
+    // "AGENT A" 与已有的 "agent a2号" 大小写不敏感地冲突，顺延到 3 号。
+    expect(((await third.json()) as { name: string }).name).toBe("AGENT A3号");
+  });
+
+  it("keeps concurrent enrolls with the same name unique", async () => {
+    const invites = await Promise.all(
+      Array.from({ length: 5 }, () => createInvite("Agent A")),
+    );
+    const results = await Promise.all(
+      invites.map((invite) => enroll(invite.invite_code, "Agent A")),
+    );
+    expect(results.every((response) => response.status === 201)).toBe(true);
+    const names = await Promise.all(
+      results.map(async (response) => ((await response.json()) as { name: string }).name),
+    );
+    expect(new Set(names).size).toBe(names.length);
+    expect([...names].sort()).toEqual(
+      ["Agent A2号", "Agent A3号", "Agent A4号", "Agent A5号", "Agent A6号"].sort(),
+    );
+
+    const persisted = readAgentsFile()
+      .map((item) => String(item.name))
+      .filter((name) => name.startsWith("Agent A"));
+    expect(new Set(persisted).size).toBe(6);
   });
 
   it("returns the same error for unknown, expired and revoked invites", async () => {
