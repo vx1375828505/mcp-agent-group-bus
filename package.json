@@ -15,6 +15,7 @@
     "dist",
     "web",
     "docs",
+    "AGENTS.md",
     "README.md",
     "LICENSE",
     ".env.example",

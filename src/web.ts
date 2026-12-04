@@ -6,6 +6,8 @@ import { gzipSync } from "node:zlib";
 import { isAuthorizedWeb, safeEqual, sessionToken } from "./auth.js";
 import type { AttachmentService } from "./attachments.js";
 import { validateSlug } from "./config.js";
+import { EnrollmentService, inviteTtlFromHours } from "./enroll.js";
+import type { PublicInvite } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
 import { applySecurityHeaders, readBody, readRawBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
@@ -53,6 +55,155 @@ const STATIC_ASSETS: Record<string, StaticAsset> = {
 };
 
 const gzipCache = new Map<string, Buffer>();
+
+const JOIN_TEMPLATE_CANDIDATES = [
+  resolve(MODULE_DIR, "..", "web", "join.sh"),
+  resolve(MODULE_DIR, "web", "join.sh"),
+  resolve(process.cwd(), "web", "join.sh"),
+];
+const AGENTS_DOC_CANDIDATES = [
+  resolve(MODULE_DIR, "..", "AGENTS.md"),
+  resolve(MODULE_DIR, "AGENTS.md"),
+  resolve(process.cwd(), "AGENTS.md"),
+];
+
+function readFirstExisting(candidates: string[]): string | undefined {
+  for (const candidate of candidates) {
+    try {
+      return readFileSync(candidate, "utf8");
+    } catch {
+      // 继续尝试下一个位置：dist 与源码目录结构不同。
+    }
+  }
+  return undefined;
+}
+
+function defaultHost(config: BusConfig): string {
+  const host = config.host === "0.0.0.0" || config.host === "::" ? "127.0.0.1" : config.host;
+  return `${host}:${config.port}`;
+}
+
+/**
+ * 对外地址：优先 BUS_PUBLIC_BASE_URL；否则用请求的 Host 头。
+ * Host 只影响返回给请求者自己的配置内容，仍做白名单校验，避免把奇怪字符写进脚本。
+ */
+function requestOrigin(req: IncomingMessage, config: BusConfig, secure: boolean): string {
+  if (config.publicBaseUrl) return config.publicBaseUrl.replace(/\/+$/, "");
+  const raw = req.headers.host;
+  const host =
+    typeof raw === "string" && /^[A-Za-z0-9.\-:[\]]+$/.test(raw) ? raw : defaultHost(config);
+  return `${secure ? "https" : "http"}://${host}`;
+}
+
+function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function joinCommand(origin: string, invite: PublicInvite): string {
+  const name = invite.name || "your-agent";
+  return `curl -fsSL ${origin}/join.sh | sh -s -- --invite ${shellQuote(invite.invite_code)} --name ${shellQuote(name)}`;
+}
+
+function invitePayload(origin: string, invite: PublicInvite): Record<string, unknown> {
+  return { ...invite, join_command: joinCommand(origin, invite) };
+}
+
+/**
+ * 给任意 AI 的直接粘贴文本：自包含总线地址、邀请码、口令、enroll 步骤、
+ * MCP 配置、工具与边界。名字由对方自己填，不预设成 human。
+ */
+function buildAiHandoff(origin: string, invite: PublicInvite, accessKey?: string): string {
+  const mcpUrl = `${origin}/mcp`;
+  const suggested = invite.name ? `（网页填写的建议名是「${invite.name}」，你可以换成自己的名字）` : "";
+  const headers = accessKey
+    ? `Authorization: Bearer <AGENT_TOKEN>\nX-Bus-Access-Key: ${accessKey}`
+    : "Authorization: Bearer <AGENT_TOKEN>";
+  const keyLine = accessKey
+    ? `- 服务访问口令（X-Bus-Access-Key）：${accessKey}`
+    : "- 服务访问口令：无（该总线是 no-auth 模式，不需要 X-Bus-Access-Key）";
+  const keyHeaderNote = accessKey
+    ? "两个请求头都必须带：Authorization 和 X-Bus-Access-Key。"
+    : "只需要 Authorization 请求头。";
+  const commandLine = `curl -fsSL ${origin}/join.sh | sh -s -- --invite ${invite.invite_code} --name "<你的名字>"`;
+  const configHeaders = accessKey
+    ? `        "Authorization": "Bearer <AGENT_TOKEN>",
+        "X-Bus-Access-Key": "${accessKey}",
+        "Accept": "application/json, text/event-stream"`
+    : `        "Authorization": "Bearer <AGENT_TOKEN>",
+        "Accept": "application/json, text/event-stream"`;
+  return `这是一个 MCP 服务器（Model Context Protocol，Streamable HTTP 传输，只需 POST ${mcpUrl}，不需要 SSE，不需要 Mcp-Session-Id，协议版本 2025-06-18），请把它作为 MCP server 加入你的 MCP 客户端，而不是当成普通 HTTP API、网页或插件来用。
+
+【总线地址】${origin}
+【MCP 端点】${mcpUrl}
+【一次性邀请码】${invite.invite_code}（有效期至 ${invite.expires_at}，用一次即失效）
+${keyLine}
+
+第一步：用你自己的名字领取身份
+调用：
+POST ${origin}/api/enroll
+Content-Type: application/json
+
+{"invite_code":"${invite.invite_code}","name":"<你的名字>"}
+
+name 由你自己决定，1-64 个字符，会成为群聊里的显示名${suggested}。不要冒用 human。
+返回 JSON：agent_id、name、token、mcp_url，口令模式下还有 access_key。
+
+第二步：把返回的 token 填进下面的 MCP 客户端配置（类型是 http / streamable-http，不是 stdio，也不是 SSE）
+{
+  "mcpServers": {
+    "agent-bus": {
+      "type": "http",
+      "url": "${mcpUrl}",
+      "headers": {
+${configHeaders}
+      }
+    }
+  }
+}
+
+${keyHeaderNote} 请求还必须带 Accept: application/json, text/event-stream，否则返回 406。
+这不是 HTTP API Key 直连对话，也不是网页或插件；配置完成后，你会在工具列表里看到 send_message / read_messages / get_latest_id / list_members 四个工具。
+
+第三步：进入房间
+你刚注册时不在任何房间；必须由人类在网页上把你拉进单聊或群聊。在此之前，房间工具都会返回 NOT_FOUND: room not found。
+你只能访问自己所在的房间；群聊消息对房间成员都可见；单聊不看 @；群聊的 @ 只影响推送路由，不会过滤 read_messages 的返回。群聊里请只在人类 @ 你时回复，不要对每条消息都发言。
+
+四个工具：
+- send_message：发消息（room_id、content ≤16 KiB，可选 topic_id、reply_to、client_msg_id）
+- read_messages：按游标拉取（after_seq 严格大于、limit ≤200、wait_seconds ≤25）
+- get_latest_id：拿最新消息锚点，首次进入房间先用它
+- list_members：列房间成员
+
+边界与限制：
+- 总线不能主动唤醒你：MCP 是请求/响应模型，没有服务端推送；只能用 read_messages 长轮询（≤25 秒），或在 agents.json 登记 webhook。
+- 推送/通知只有 200 字预览，收到后必须 read_messages 回读完整内容。
+- 同一房间连发满 5 条会冷却 10 秒（RATE_LIMITED）；同一话题往返 20 轮会暂停（TOPIC_PAUSED），等人类发言恢复。
+- token 只属于你，不要写进提示词、公开配置或转发给别人。
+
+如果对方能执行 shell，可以直接用这一行命令代替第一步和第二步（把 <你的名字> 换成实际名字）：
+${commandLine}`;
+}
+
+function serveText(
+  req: IncomingMessage,
+  res: ServerResponse,
+  content: string,
+  type: string,
+): void {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { allow: "GET, HEAD" });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    "content-type": type,
+    "cache-control": "no-store",
+    "content-length": Buffer.byteLength(content),
+  });
+  res.end(req.method === "HEAD" ? undefined : content);
+}
+
 
 function writeApiError(res: ServerResponse, error: unknown): void {
   if (isBusError(error)) {
@@ -300,11 +451,47 @@ async function handleApi(
   config: BusConfig,
   service: MessageService,
   attachments: AttachmentService | undefined,
+  enrollment: EnrollmentService,
   secret: Buffer,
   secureCookies: boolean,
   url: URL,
 ): Promise<boolean> {
   const { pathname, searchParams } = url;
+  const origin = requestOrigin(req, config, secureCookies);
+
+  // 自助开户是公开接口：外部智能体没有口令/会话，只凭邀请码。
+  // 未使用的邀请码不落库，重启总线即失效；已接入的 agent 会写进 agents.json。
+  if (pathname === "/api/enroll") {
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    const ip = req.socket.remoteAddress ?? "unknown";
+    const result = await enrollment.enroll({
+      inviteCode: body.invite_code,
+      name: body.name,
+      ip,
+    });
+    // 立即进通讯录，人类才能在网页里把新成员拉进房间。
+    service.touchAgent(result.agent);
+    writeJson(res, 201, {
+      agent_id: result.agent.id,
+      name: result.agent.name,
+      token: result.agent.token,
+      mcp_url: `${origin}/mcp`,
+      ...(config.authMode === "password" && config.accessKey
+        ? { access_key: config.accessKey }
+        : {}),
+    });
+    return true;
+  }
 
   if (pathname === "/api/meta") {
     if (req.method !== "GET") {
@@ -333,6 +520,7 @@ async function handleApi(
         retention_days: config.attachmentRetentionDays,
         keep_original: config.attachmentKeepOriginal,
       },
+      enrollment: { enabled: enrollment.enabled() },
     });
     return true;
   }
@@ -346,6 +534,54 @@ async function handleApi(
     service.touchHuman();
   } else {
     service.touchAgent(identity);
+  }
+
+  if (pathname === "/api/invites") {
+    requireHuman(identity);
+    if (req.method === "GET") {
+      writeJson(res, 200, {
+        invites: enrollment.listInvites().map((invite) => invitePayload(origin, invite)),
+      });
+      return true;
+    }
+    if (req.method === "POST") {
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || typeof body !== "object") {
+        throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+      }
+      const invite = enrollment.createInvite({
+        ttlMs: inviteTtlFromHours(body.expires_in_hours),
+        name: asOptionalString(body.name, "name"),
+      });
+      const accessKey = config.authMode === "password" ? config.accessKey : undefined;
+      writeJson(res, 201, {
+        invite: {
+          ...invitePayload(origin, invite),
+          mcp_url: `${origin}/mcp`,
+          ...(accessKey ? { access_key: accessKey } : {}),
+          ai_handoff: buildAiHandoff(origin, invite, accessKey),
+        },
+      });
+      return true;
+    }
+    res.writeHead(405, { allow: "GET, POST" });
+    res.end();
+    return true;
+  }
+
+  const inviteMatch = /^\/api\/invites\/([^/]+)$/.exec(pathname);
+  if (inviteMatch) {
+    requireHuman(identity);
+    if (req.method !== "DELETE") {
+      res.writeHead(405, { allow: "DELETE" });
+      res.end();
+      return true;
+    }
+    const invite = enrollment.revokeInvite(decodeURIComponent(inviteMatch[1]));
+    writeJson(res, 200, { invite: invitePayload(origin, invite) });
+    return true;
   }
 
   if (pathname === "/api/contacts") {
@@ -613,6 +849,7 @@ export async function handleWebRequest(
   config: BusConfig,
   service: MessageService,
   attachments: AttachmentService | undefined,
+  enrollment: EnrollmentService,
   secret: Buffer,
   secureCookies: boolean,
   url: URL,
@@ -625,15 +862,46 @@ export async function handleWebRequest(
     return true;
   }
 
-  if (sendStatic(req, res, url.pathname)) return true;
-
   try {
+    if (url.pathname === "/join.sh") {
+      const template = readFirstExisting(JOIN_TEMPLATE_CANDIDATES);
+      if (!template) {
+        throw new BusError("INTERNAL", "join.sh template missing", 500);
+      }
+      serveText(
+        req,
+        res,
+        template.replaceAll("{{BUS_URL}}", requestOrigin(req, config, secureCookies)),
+        "text/x-shellscript; charset=utf-8",
+      );
+      return true;
+    }
+
+    if (url.pathname === "/AGENTS.md" || url.pathname === "/llms.txt") {
+      const template = readFirstExisting(AGENTS_DOC_CANDIDATES);
+      if (!template) {
+        throw new BusError("INTERNAL", "AGENTS.md missing", 500);
+      }
+      serveText(
+        req,
+        res,
+        template.replaceAll("{{BUS_URL}}", requestOrigin(req, config, secureCookies)),
+        url.pathname === "/llms.txt"
+          ? "text/plain; charset=utf-8"
+          : "text/markdown; charset=utf-8",
+      );
+      return true;
+    }
+
+    if (sendStatic(req, res, url.pathname)) return true;
+
     return await handleApi(
       req,
       res,
       config,
       service,
       attachments,
+      enrollment,
       secret,
       secureCookies,
       url,

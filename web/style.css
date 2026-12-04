@@ -391,6 +391,39 @@ button { cursor: pointer; }
 }
 .copy-row .btn { padding: 5px 9px; font-size: 12px; }
 
+.enroll-form { display: flex; gap: 6px; margin-bottom: 8px; }
+.enroll-form input {
+  flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--panel);
+  border-radius: 8px; padding: 7px 9px; font-size: 12.5px; outline: none;
+}
+.enroll-form input:focus { border-color: var(--accent); }
+.enroll-form select {
+  flex: none; border: 1px solid var(--line); background: var(--panel);
+  border-radius: 8px; padding: 7px 6px; font-size: 12px; color: inherit;
+}
+.enroll-form .btn { padding: 7px 10px; font-size: 12.5px; white-space: nowrap; }
+.enroll-result { margin: 8px 0; }
+.enroll-meta { color: var(--muted); font-size: 11.5px; margin: 6px 0 0; word-break: break-all; }
+.invite-list { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; }
+.invite-row {
+  display: flex; align-items: center; gap: 8px; justify-content: space-between;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px;
+}
+.invite-row-body { display: flex; flex-direction: column; min-width: 0; }
+.invite-row-body strong { font-size: 12.5px; }
+.invite-row-body span {
+  color: var(--muted); font-size: 11px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.invite-row-actions { display: flex; gap: 4px; flex: none; }
+.invite-row-actions .btn { padding: 4px 7px; font-size: 11.5px; }
+.ai-prompt {
+  margin: 8px 0 0; padding: 8px; max-height: 220px; overflow: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+}
+.enroll-result .btn.primary { margin-top: 8px; }
+
 .contact-list { display: flex; flex-direction: column; gap: 2px; }
 .contact-item {
   display: flex; align-items: center; gap: 11px; width: 100%; text-align: left;

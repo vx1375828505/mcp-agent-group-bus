@@ -10,6 +10,8 @@ export type ErrorCode =
   | "RATE_LIMITED"
   | "TOPIC_PAUSED"
   | "NOT_FOUND"
+  | "INVITE_INVALID"
+  | "ENROLL_DISABLED"
   | "INTERNAL";
 
 export class BusError extends Error {

@@ -60,6 +60,12 @@ export type BusConfig = {
   pushMaxAttempts: number;
   pushBaseDelayMs: number;
   pushMaxDelayMs: number;
+  /** Path of the writable agents.json backing self-enrollment; absent = disabled. */
+  agentsFile?: string;
+  /** Max /api/enroll attempts per client IP inside the window. */
+  enrollRateLimit?: number;
+  /** Enrollment rate-limit window in milliseconds. */
+  enrollRateWindowMs?: number;
 };
 
 export type PublicMessage = {

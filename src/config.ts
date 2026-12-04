@@ -323,6 +323,21 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
       50,
       600_000,
     ),
+    agentsFile: optional("BUS_AGENTS_FILE"),
+    enrollRateLimit: parseInteger(
+      "BUS_ENROLL_RATE_LIMIT",
+      optional("BUS_ENROLL_RATE_LIMIT"),
+      10,
+      1,
+      10_000,
+    ),
+    enrollRateWindowMs: parseInteger(
+      "BUS_ENROLL_RATE_WINDOW_MS",
+      optional("BUS_ENROLL_RATE_WINDOW_MS"),
+      60_000,
+      1_000,
+      24 * 60 * 60 * 1000,
+    ),
   };
 }
 

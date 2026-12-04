@@ -54,6 +54,18 @@
     contactsClose: $("#contactsClose"),
     mcpUrl: $("#mcpUrl"),
     copyMcpUrl: $("#copyMcpUrl"),
+    enrollForm: $("#enrollForm"),
+    enrollName: $("#enrollName"),
+    enrollTtl: $("#enrollTtl"),
+    enrollCreate: $("#enrollCreate"),
+    enrollError: $("#enrollError"),
+    enrollResult: $("#enrollResult"),
+    joinCommand: $("#joinCommand"),
+    copyJoinCommand: $("#copyJoinCommand"),
+    enrollMeta: $("#enrollMeta"),
+    inviteList: $("#inviteList"),
+    copyAiPrompt: $("#copyAiPrompt"),
+    aiPrompt: $("#aiPrompt"),
     contactList: $("#contactList"),
     contactEditDialog: $("#contactEditDialog"),
     contactEditTitle: $("#contactEditTitle"),
@@ -99,6 +111,8 @@
     rooms: [],
     archivedRooms: [],
     contacts: [],
+    invites: [],
+    handoff: "",
     roomQuery: "",
     roomMenu: null,
     archiveTarget: null,
@@ -915,11 +929,120 @@
     }
   }
 
+  async function copyText(text, okMessage) {
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      // 移动端/非安全上下文没有 clipboard API 时的兜底。
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.top = "-1000px";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      area.setSelectionRange(0, area.value.length);
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      }
+      area.remove();
+    }
+    toast(copied ? okMessage : "复制失败，请手动选择内容");
+    return copied;
+  }
+
+  function inviteStatusLabel(status) {
+    switch (status) {
+      case "pending": return "未使用";
+      case "used": return "已使用";
+      case "expired": return "已过期";
+      case "revoked": return "已撤销";
+      default: return status || "";
+    }
+  }
+
+  function renderInvites() {
+    els.inviteList.replaceChildren();
+    const invites = state.invites.slice(0, 8);
+    if (invites.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "dialog-hint";
+      empty.textContent = "没有未使用的邀请码。";
+      els.inviteList.append(empty);
+      return;
+    }
+    for (const invite of invites) {
+      const row = document.createElement("div");
+      row.className = "invite-row";
+
+      const body = document.createElement("div");
+      body.className = "invite-row-body";
+      const title = document.createElement("strong");
+      title.textContent = invite.name || "未命名 Agent";
+      const meta = document.createElement("span");
+      meta.textContent = `${invite.invite_code} · ${inviteStatusLabel(invite.status)} · ${formatTime(invite.expires_at)} 过期`;
+      body.append(title, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "invite-row-actions";
+      if (invite.status === "pending") {
+        const copy = document.createElement("button");
+        copy.type = "button";
+        copy.className = "btn ghost";
+        copy.textContent = "复制命令";
+        copy.addEventListener("click", () => copyText(invite.join_command, "已复制邀请命令"));
+        const revoke = document.createElement("button");
+        revoke.type = "button";
+        revoke.className = "btn danger";
+        revoke.textContent = "撤销";
+        revoke.addEventListener("click", async () => {
+          revoke.disabled = true;
+          try {
+            await api(`/api/invites/${encodeURIComponent(invite.invite_id)}`, {
+              method: "DELETE",
+            });
+            toast("邀请码已撤销");
+            await refreshInvites();
+          } catch (error) {
+            if (error.status !== 401) toast(error.message || "撤销失败");
+            revoke.disabled = false;
+          }
+        });
+        actions.append(copy, revoke);
+      }
+      row.append(body, actions);
+      els.inviteList.append(row);
+    }
+  }
+
+  async function refreshInvites() {
+    try {
+      const payload = await api("/api/invites");
+      state.invites = payload.invites || [];
+      if (!els.contactsDialog.hidden) renderInvites();
+      return state.invites;
+    } catch {
+      return state.invites;
+    }
+  }
+
   function openContactsDialog() {
     els.mcpUrl.textContent = `${window.location.origin}/mcp`;
     els.contactsDialog.hidden = false;
     renderContacts();
+    renderInvites();
     void refreshContacts();
+    void refreshInvites();
   }
 
   function closeContactsDialog() {
@@ -1673,12 +1796,54 @@
     if (event.target === els.contactsDialog) closeContactsDialog();
   });
   els.copyMcpUrl.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(`${window.location.origin}/mcp`);
-      toast("已复制 MCP 地址");
-    } catch {
-      toast("复制失败，请手动选择地址");
+    await copyText(`${window.location.origin}/mcp`, "已复制 MCP 地址");
+  });
+
+  els.enrollForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = els.enrollName.value.trim();
+    els.enrollError.hidden = true;
+    if (!name) {
+      els.enrollError.hidden = false;
+      els.enrollError.textContent = "请先填写 Agent 名字";
+      return;
     }
+    els.enrollCreate.disabled = true;
+    try {
+      const payload = await api("/api/invites", {
+        method: "POST",
+        body: { name, expires_in_hours: Number(els.enrollTtl.value) },
+      });
+      const invite = payload.invite;
+      els.joinCommand.textContent = invite.join_command;
+      els.enrollMeta.textContent = `邀请码 ${invite.invite_code} · ${formatTime(invite.expires_at)} 过期 · 一次性`;
+      els.enrollResult.hidden = false;
+      state.handoff = invite.ai_handoff || "";
+      els.aiPrompt.textContent = state.handoff;
+      els.aiPrompt.hidden = true;
+      els.enrollName.value = "";
+      state.invites = [invite, ...state.invites];
+      renderInvites();
+      toast("邀请码已生成，把命令发给对方");
+    } catch (error) {
+      if (error.status !== 401) {
+        els.enrollError.hidden = false;
+        els.enrollError.textContent = error.message || "生成邀请码失败";
+      }
+    } finally {
+      els.enrollCreate.disabled = false;
+    }
+  });
+
+  els.copyJoinCommand.addEventListener("click", () => {
+    const command = els.joinCommand.textContent.trim();
+    if (command) void copyText(command, "已复制接入命令");
+  });
+
+  els.copyAiPrompt.addEventListener("click", async () => {
+    if (!state.handoff) return;
+    els.aiPrompt.hidden = false;
+    await copyText(state.handoff, "已复制，粘贴给任意 AI 即可");
   });
 
   els.contactEditCancel.addEventListener("click", closeContactEdit);

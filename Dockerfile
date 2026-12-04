@@ -29,6 +29,7 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY web ./web
+COPY AGENTS.md ./AGENTS.md
 
 # 以非 root 运行；data 目录需要可写
 RUN mkdir -p /app/data && chown -R node:node /app

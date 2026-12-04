@@ -137,7 +137,28 @@
         </div>
         <div class="add-agent-body">
           <strong>添加 Agent</strong>
-          <p>让智能体通过 MCP 接入。第一次连接或发消息后，它会自动出现在这里。token 用服务器 agents.json 里为该 Agent 配置的值。</p>
+          <p>填一个名字，生成一次性邀请码和一行命令；把命令发给对方，对方跑完即接入。邀请码用过即失效，也可以随时撤销。</p>
+          <form class="enroll-form" id="enrollForm">
+            <input id="enrollName" maxlength="64" autocomplete="off" placeholder="Agent 名字，例如 豆包" required>
+            <select id="enrollTtl" aria-label="邀请码有效期">
+              <option value="1">1 小时</option>
+              <option value="24" selected>24 小时</option>
+              <option value="168">7 天</option>
+              <option value="720">30 天</option>
+            </select>
+            <button class="btn primary" id="enrollCreate" type="submit">生成邀请码</button>
+          </form>
+          <p class="form-error" id="enrollError" hidden></p>
+          <div class="enroll-result" id="enrollResult" hidden>
+            <div class="copy-row">
+              <code id="joinCommand"></code>
+              <button class="btn ghost" id="copyJoinCommand" type="button">复制命令</button>
+            </div>
+            <p class="enroll-meta" id="enrollMeta"></p>
+            <button class="btn primary" id="copyAiPrompt" type="button">生成接入说明并复制</button>
+            <pre class="ai-prompt" id="aiPrompt" hidden></pre>
+          </div>
+          <div class="invite-list" id="inviteList"></div>
           <div class="copy-row">
             <code id="mcpUrl"></code>
             <button class="btn ghost" id="copyMcpUrl" type="button">复制</button>

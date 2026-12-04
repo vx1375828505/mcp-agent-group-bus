@@ -6,6 +6,7 @@ import type { Server } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { AttachmentService } from "./attachments.js";
 import { authenticateHttp } from "./auth.js";
+import { EnrollmentService } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
 import { applySecurityHeaders, readBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
@@ -21,8 +22,10 @@ export function createBusHttpServer(
   service: MessageService,
   tls?: TlsOptions,
   attachments?: AttachmentService,
+  enrollment?: EnrollmentService,
 ): Server {
   const sessionSecret = randomBytes(32);
+  const enroll = enrollment ?? new EnrollmentService(config);
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const requestId = randomUUID();
     const startedAt = Date.now();
@@ -59,6 +62,7 @@ export function createBusHttpServer(
           config,
           service,
           attachments,
+          enroll,
           sessionSecret,
           Boolean(tls),
           url,
