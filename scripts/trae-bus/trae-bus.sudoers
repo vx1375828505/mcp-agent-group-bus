@@ -1,0 +1,6 @@
+# Trae bus 的受限 sudo 片段。
+# 安装到 /etc/sudoers.d/trae-bus（root:root 0440）。
+# 末尾的 "" 表示只允许不带任何参数执行；去掉它会让 sudo 放行任意参数，
+# 等于把固定脚本入口变成任意命令入口。
+trae-bus ALL=(root) NOPASSWD: /usr/local/sbin/hermes-deploy-bus ""
+trae-bus ALL=(root) NOPASSWD: /usr/local/sbin/hermes-selfupdate ""

@@ -9,8 +9,8 @@
 # 做的事：
 #   1. 准备仓库（不存在则 clone；从 /tmp 运行时先 pull 到最新）
 #   2. 创建 trae-bus 系统账号和 /opt/trae-bus，安装 trae_bus.py 与 TRAE.md
-#   3. 复制 Hermes 的模型配置到独立 home（去掉 mcp_servers/command_allowlist，
-#      不动 Hermes 原文件）
+#   3. 复制 Hermes 的模型配置到独立 home（去掉 mcp_servers，保留
+#      command_allowlist 并确保 cli 工具集含 terminal；不动 Hermes 原文件）
 #   4. 确保 agents.json 里有 trae（已有 token 则复用），登记本地回调
 #      http://127.0.0.1:8789/push，从 .env 读访问口令，写入
 #      /opt/trae-bus/bus.env（600，不打印 token）
@@ -85,7 +85,32 @@ chown "$SERVICE_USER":"$SERVICE_USER" "$TRAE_DIR"
 chmod 0750 "$TRAE_DIR"
 install -m 0755 -o root -g root "$SRC_DIR/trae_bus.py" "$TRAE_DIR/bin/trae_bus.py"
 install -m 0644 -o "$SERVICE_USER" -g "$SERVICE_USER" "$SRC_DIR/TRAE.md" "$TRAE_DIR/trae-home/HERMES.md"
-log "已安装 $TRAE_DIR/bin/trae_bus.py 和 trae-home/HERMES.md"
+
+# 执行能力补丁与回读校验统一走 scripts/hermes-bus/hermes_patch.py（唯一实现），
+# 与 Hermes 的 yolo / max-turns=100 / timeout=600 保持同一套锚点。
+PATCHER="$APP_DIR/scripts/hermes-bus/hermes_patch.py"
+[ -f "$PATCHER" ] || die "缺少 $PATCHER，无法施加执行能力补丁"
+python3 "$PATCHER" --apply --target trae "$TRAE_DIR/bin/trae_bus.py"
+python3 "$PATCHER" --check --target trae "$TRAE_DIR/bin/trae_bus.py"
+python3 -m py_compile "$TRAE_DIR/bin/trae_bus.py"
+log "已安装 $TRAE_DIR/bin/trae_bus.py 和 trae-home/HERMES.md（执行补丁已校验）"
+
+# 受限 sudo：只允许不带参数执行固定脚本入口，不允许任意命令。
+SUDOERS_SRC="$SRC_DIR/trae-bus.sudoers"
+[ -f "$SUDOERS_SRC" ] || die "缺少 $SUDOERS_SRC"
+SUDOERS_TMP="$(mktemp /tmp/trae-sudoers.XXXXXX)"
+cp "$SUDOERS_SRC" "$SUDOERS_TMP"
+if command -v visudo >/dev/null 2>&1; then
+  visudo -cf "$SUDOERS_TMP" >/dev/null || die "sudoers 语法校验失败"
+fi
+install -m 0440 -o root -g root "$SUDOERS_TMP" /etc/sudoers.d/trae-bus
+rm -f "$SUDOERS_TMP"
+log "已安装 /etc/sudoers.d/trae-bus（仅固定脚本入口，无参数）"
+
+# 读 journal 需要 systemd-journal 组；与 Hermes 运维的诊断能力对齐。
+if getent group systemd-journal >/dev/null 2>&1; then
+  usermod -aG systemd-journal "$SERVICE_USER" || warn "加入 systemd-journal 组失败"
+fi
 
 # 同步部署 hermes 自升级脚本：/usr/local/sbin 里的旧副本不会随仓库更新，
 # 曾因回读正则过期而在补丁成功后误报失败。补丁与校验逻辑统一放在
@@ -117,20 +142,40 @@ src, dst = sys.argv[1], sys.argv[2]
 with open(src, encoding="utf-8") as f:
     data = yaml.safe_load(f) or {}
 if isinstance(data, dict):
+    # 不要把 Hermes 自己的总线 MCP 身份带进 Trae home（它会引用只有
+    # Hermes home 才有的 HERMES_BUS_* 变量）；其余工具配置保留。
     data.pop("mcp_servers", None)
-    data.pop("command_allowlist", None)
+    # command_allowlist 是“危险命令永久放行”列表。删掉它会让 Trae 在
+    # 非交互模式下更容易被审批拦住，这里与 Hermes 保持一致地保留。
+    allow = data.get("command_allowlist")
+    if not isinstance(allow, list):
+        allow = []
+    if "stop/restart system service" not in allow:
+        allow.append("stop/restart system service")
+    data["command_allowlist"] = allow
+    # 终端工具属于 cli 的默认 toolset；只有 Hermes 显式裁剪过 cli 工具集时
+    # 才需要补回 terminal，避免复制后 Trae 没有终端工具。
+    pt = data.get("platform_toolsets")
+    if isinstance(pt, dict) and isinstance(pt.get("cli"), list):
+        cli = [str(x) for x in pt["cli"]]
+        if "terminal" not in cli and "hermes-cli" not in cli:
+            cli.append("terminal")
+            pt["cli"] = cli
 with open(dst, "w", encoding="utf-8") as f:
     yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
 PY
   then
-    log "已从 Hermes 配置复制模型设置（去掉 mcp_servers/command_allowlist）"
+    log "已从 Hermes 配置复制模型设置（保留 command_allowlist，去掉 mcp_servers）"
   else
-    # PyYAML 不可用时用 awk 去掉两个顶层块，仍然不会带入 Hermes 的 MCP 配置。
+    # PyYAML 不可用时只去掉 mcp_servers 顶层块，保留 command_allowlist。
     awk '
-      /^[A-Za-z_]/ { skip = ($0 ~ /^mcp_servers:/ || $0 ~ /^command_allowlist:/) }
+      /^[A-Za-z_]/ { skip = ($0 ~ /^mcp_servers:/) }
       !skip { print }
     ' "$HERMES_HOME_SRC/config.yaml" > "$DST_CFG"
-    warn "PyYAML 不可用，已用 awk 复制并去掉 MCP 配置"
+    if ! grep -q '^command_allowlist:' "$DST_CFG"; then
+      printf '\ncommand_allowlist:\n  - stop/restart system service\n' >> "$DST_CFG"
+    fi
+    warn "PyYAML 不可用，已用 awk 复制并去掉 mcp_servers"
   fi
   chown "$SERVICE_USER":"$SERVICE_USER" "$DST_CFG"
   chmod 0600 "$DST_CFG"
@@ -206,12 +251,15 @@ echo "============================================================"
 echo "接入目录：$TRAE_DIR（系统账号 $SERVICE_USER）"
 echo "配置：$TRAE_DIR/bus.env（600；token 从 $AGENTS_FILE 读取，未打印）"
 echo "人格：$TRAE_DIR/trae-home/HERMES.md（独立 home，不改 Hermes）"
+echo "执行：hermes chat --yolo，max-turns=100，timeout=600（补丁与 Hermes 同一实现）"
+echo "sudo：/etc/sudoers.d/trae-bus 仅允许无参数执行固定脚本入口"
 echo "调度：常驻 trae-bus-receive.service，收推送即回复；无 timer"
 echo "推送回调：http://127.0.0.1:${TRAE_PUSH_PORT}/push（HTTPS 总线时由总线侧签名）"
 echo "拉取兜底：在 $TRAE_DIR/bus.env 里设置 BUS_PULL_FALLBACK=1 后重启接收器"
 echo
 echo "注意：Trae 必须先是房间成员（网页里打开房间添加成员，或建一个含 Trae 的单聊/群聊）。"
 echo "验证：在网页单聊里发任意消息，或在群里发 '@Trae 助手 在吗'；正常应在秒级回复。"
+echo "执行验证：'@Trae 助手 在本机跑一下 date -u 和 uptime，贴真实输出'。"
 echo "日志：journalctl -u trae-bus-receive.service -n 50 --no-pager"
 echo "状态：$TRAE_DIR/state/{cursors,replied}.json"
 echo "============================================================"

@@ -8,7 +8,11 @@ Type=simple
 User=trae-bus
 Group=trae-bus
 Environment=TRAE_BUS_HOME=/opt/trae-bus
+Environment=HERMES_HOME=/opt/trae-bus/trae-home
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# hermes CLI 即使 -q 也会设置 HERMES_INTERACTIVE=1；空的 SUDO_PASSWORD
+# 让越权 sudo 立即失败，而不是在无 TTY 的服务里等 45 秒密码输入。
+Environment=SUDO_PASSWORD=
 ExecStart=/usr/bin/python3 /opt/trae-bus/bin/trae_bus.py receive
 Restart=always
 RestartSec=5
@@ -19,9 +23,9 @@ MemoryHigh=512M
 MemoryMax=768M
 ProtectSystem=full
 ProtectHome=read-only
-ReadWritePaths=/opt/trae-bus
+# 固定脚本入口会更新自身安装目录与 systemd 单元，必须可写。
+ReadWritePaths=/opt/trae-bus /etc/systemd/system /usr/local/sbin
 PrivateTmp=yes
-NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

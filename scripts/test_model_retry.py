@@ -185,6 +185,62 @@ class TraeRetryTests(RetryCases, unittest.TestCase):
     def invoke(self):
         return self.module.model("hello", {"TRAE_MODEL_TIMEOUT": "5"})
 
+    def capture_cli(self, env):
+        captured = {}
+
+        def fake_run(args, **kwargs):
+            captured["args"] = list(args)
+            captured["env"] = dict(kwargs.get("env") or {})
+            captured["cwd"] = kwargs.get("cwd")
+            return ok("done")
+
+        subprocess.run = fake_run
+        out, err = self.module.model("hello", env)
+        self.assertEqual((out, err), ("done", ""))
+        return captured
+
+    def test_cli_defaults_match_hermes_execution_mode(self):
+        captured = self.capture_cli({})
+        args = captured["args"]
+        self.assertIn("--yolo", args)
+        self.assertEqual(args[args.index("--max-turns") + 1], "100")
+        self.assertEqual(captured["env"]["TERMINAL_CWD"], str(self.module.HOME))
+        self.assertEqual(captured["env"]["HERMES_HOME"], str(self.module.HOME))
+        self.assertEqual(captured["env"]["SUDO_PASSWORD"], "")
+        self.assertEqual(captured["cwd"], str(self.module.HOME))
+
+    def test_cli_honours_env_turn_override(self):
+        captured = self.capture_cli({"TRAE_MAX_TURNS": "7", "TRAE_MODEL_TIMEOUT": "30"})
+        args = captured["args"]
+        self.assertEqual(args[args.index("--max-turns") + 1], "7")
+
+    def test_prompt_authorizes_local_execution(self):
+        room = {
+            "kind": "group",
+            "name": "运维群",
+            "members": [
+                {"id": "trae", "name": "Trae 助手"},
+                {"id": "hermes", "name": "Hermes 运维"},
+            ],
+        }
+        prompt = self.module.build_prompt(
+            "room_1", room, {"id": "human", "kind": "human"}, "跑一下 uptime 和 date")
+        self.assertIn("主人已授权", prompt)
+        self.assertIn("别把活推给", prompt)
+        self.assertIn("先查证再动手", prompt)
+        self.assertIn("/usr/local/sbin/hermes-selfupdate", prompt)
+        self.assertNotIn("只回答聊天内容", prompt)
+        self.assertNotIn("应由 Hermes 运维处理", prompt)
+
+
+class TraePatchTests(unittest.TestCase):
+    def test_trae_patch_anchors_and_verify(self):
+        source = (SCRIPTS / "trae-bus" / "trae_bus.py").read_text(encoding="utf-8")
+        patched = HERMES_PATCH.apply_patches(source, target="trae")
+        # 仓库源文件已经是补丁后的内容，apply 必须是幂等的。
+        self.assertEqual(patched, source)
+        self.assertEqual(HERMES_PATCH.verify_source(patched, target="trae"), ("100", "600"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
