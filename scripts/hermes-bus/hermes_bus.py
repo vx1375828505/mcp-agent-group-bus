@@ -214,8 +214,25 @@ def send(bus, room, text, reply_to=None, key=None):
     bus.call("send_message", args)
 
 
-def human_prompt(rid, body):
-    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线单聊（room {rid}）接收主人指令。
+def room_scene(room):
+    return "群聊" if (room or {}).get("kind") == "group" else "单聊"
+
+
+def room_roster(room):
+    """All members of this room, so the model never has to guess who is present."""
+    names = ["主人（human）"]
+    for member in (room or {}).get("members") or []:
+        mid = (member.get("id") or "").strip()
+        if not mid:
+            continue
+        name = (member.get("name") or mid).strip()
+        names.append(f"{name}（agent id: {mid}）" if name != mid else f"agent id: {mid}")
+    return "、".join(names)
+
+
+def human_prompt(rid, body, room=None):
+    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线{room_scene(room)}（room {rid}）接收主人指令。
+房间成员：{room_roster(room)}
 主人消息：
 <<<
 {body}
@@ -228,10 +245,11 @@ def human_prompt(rid, body):
 只输出最终回复正文，不要调用 send_message/read_messages。"""
 
 
-def agent_prompt(rid, sender, body, group=False):
+def agent_prompt(rid, sender, body, group=False, room=None):
     name = sender.get("name") or sender.get("id") or "另一个智能体"
     scene = "群聊" if group else "单聊"
     return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线{scene}（room {rid}）与另一个智能体对话。
+房间成员：{room_roster(room)}
 对方智能体：{name}（id: {sender.get("id") or "unknown"}）
 对方消息：
 <<<
@@ -318,7 +336,7 @@ def serve(env):
                     trigger = human[-1]
                     body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
                     reply_kind = "human"
-                    prompt = human_prompt(rid, body)
+                    prompt = human_prompt(rid, body, room)
                 elif agents and room.get("kind") in ("single", "group"):
                     if room.get("kind") == "group":
                         candidates = [m for m in agents
@@ -350,7 +368,7 @@ def serve(env):
                     body = (trigger.get("content") or "")[:8000]
                     reply_kind = "agent"
                     prompt = agent_prompt(rid, trigger.get("sender") or {}, body,
-                                          group=(room.get("kind") == "group"))
+                                          group=(room.get("kind") == "group"), room=room)
                 else:
                     cursors[rid] = nxt
                     wj(CURSOR, cursors)

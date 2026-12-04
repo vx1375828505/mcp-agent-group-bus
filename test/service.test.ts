@@ -173,6 +173,19 @@ describe("MessageService", () => {
     expect(members.members.map((member) => member.id)).toEqual(["claude", "codex"]);
   });
 
+  it("lists only the agents that actually belong to the room", () => {
+    seedRoom("grp_both", [agentA, agentB]);
+    seedRoom("grp_a_only", [agentA]);
+
+    expect(
+      service.listMembers(agentA, { room_id: "grp_both" }).members.map((member) => member.id),
+    ).toEqual(["claude", "codex"]);
+    // agentB is configured on the bus but not a member of this room.
+    expect(
+      service.listMembers(agentA, { room_id: "grp_a_only" }).members.map((member) => member.id),
+    ).toEqual(["claude"]);
+  });
+
   it("long-polls until a new message arrives", async () => {
     seedRoom("main", [agentA, agentB]);
     const first = service.sendMessage(agentA, { room_id: "main", content: "anchor" });

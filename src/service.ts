@@ -716,12 +716,14 @@ export class MessageService {
     return {
       room_id: roomId,
       self: { id: agent.id, name: agent.name },
-      members: this.config.agents.map((item) => ({
-        id: item.id,
-        name: item.name,
-        kind: "agent",
-        role: "member",
-        status: "configured",
+      // 返回本房间的成员，而不是全局配置的 agent；否则会把不在房间里的
+      // agent 也列出来，调用方无法据此判断群聊里真实有谁。
+      members: this.store.listRoomMembers(roomId).map((row) => ({
+        id: row.member_id,
+        name: row.member_name,
+        kind: "agent" as const,
+        role: "member" as const,
+        status: "configured" as const,
       })),
     };
   }

@@ -279,6 +279,16 @@ describe("HTTP transport MCP", () => {
     expect(messages[0].sender.id).toBe("agent-a");
   });
 
+  it("lists every agent member of a group room, including peer agents", async () => {
+    seedRoom("grp_ops", [agentA, agentB]);
+
+    const result = await callTool(tokenA, "list_members", { room_id: "grp_ops" });
+    const members = result.members as Array<{ id: string; name: string }>;
+
+    expect(members.map((member) => member.id)).toEqual(["agent-a", "agent-b"]);
+    expect(members.map((member) => member.name)).toEqual(["Agent A", "Agent B"]);
+  });
+
   it("deduplicates a retried HTTP send by client_msg_id", async () => {
     seedRoom("main", [agentA]);
     const first = await callTool(tokenA, "send_message", {
