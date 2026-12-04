@@ -242,6 +242,7 @@ button { cursor: pointer; }
 }
 
 .composer {
+  position: relative;
   flex: none; display: flex; align-items: flex-end; gap: 8px;
   padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--line); background: var(--panel);
@@ -266,12 +267,55 @@ button { cursor: pointer; }
 .pending-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pending-item button { border: 0; background: none; color: var(--muted); padding: 0 2px; font-size: 15px; line-height: 1; }
 .pending-item button:hover { color: var(--danger); }
+.input-wrap {
+  position: relative; flex: 1; min-width: 0; display: flex;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 11px;
+}
+.input-wrap:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.input-highlight {
+  position: absolute; inset: 0; z-index: 0; overflow: hidden;
+  padding: 9px 12px; border-radius: 11px; pointer-events: none;
+  white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word;
+  color: transparent; line-height: 1.45;
+}
+.input-highlight mark {
+  color: transparent; border-radius: 4px;
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent-border) inset;
+}
 .composer textarea {
-  flex: 1; min-height: 42px; max-height: 120px; resize: none;
-  border: 1px solid var(--line); border-radius: 11px; background: var(--bg);
+  position: relative; z-index: 1; flex: 1; width: 100%; min-height: 42px; max-height: 120px; resize: none;
+  border: 0; border-radius: 11px; background: transparent;
   padding: 9px 12px; outline: none; line-height: 1.45;
 }
-.composer textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.mention-btn {
+  flex: none; width: 42px; height: 42px; border: 1px solid var(--line);
+  border-radius: 11px; background: transparent; color: var(--muted);
+  display: grid; place-items: center; font-size: 19px; font-weight: 600;
+}
+.mention-btn:hover { background: var(--panel-2); color: var(--text); }
+.mention-menu {
+  position: absolute; left: 9px; right: 9px; bottom: calc(100% + 6px); z-index: 30;
+  max-height: min(250px, calc(var(--app-height, 100dvh) * .4));
+  overflow-y: auto; overscroll-behavior: contain;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: var(--shadow); padding: 6px;
+}
+.mention-item {
+  display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+  border: 0; background: transparent; border-radius: 8px; padding: 7px 8px; color: inherit;
+}
+.mention-item:hover, .mention-item.active { background: var(--accent-soft); }
+.mention-avatar { width: 30px; height: 30px; font-size: 12px; }
+.mention-body { display: flex; flex-direction: column; min-width: 0; }
+.mention-name {
+  font-size: 13.5px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mention-hint { color: var(--muted); font-size: 11.5px; }
 .send-btn {
   flex: none; width: 42px; height: 42px; border: 0; border-radius: 11px;
   background: var(--accent); color: #fff; display: grid; place-items: center;

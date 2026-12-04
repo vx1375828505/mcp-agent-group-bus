@@ -86,12 +86,17 @@
       <div class="pending" id="pending" hidden></div>
 
       <form class="composer" id="composer">
+        <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="选择提及成员" hidden></div>
         <button class="attach-btn" id="attach" type="button" aria-label="添加图片">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         <input class="file-input" id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1">
         <label class="sr-only" for="input">消息内容</label>
-        <textarea id="input" rows="1" maxlength="16000" placeholder="发送消息…"></textarea>
+        <div class="input-wrap" id="inputWrap">
+          <div class="input-highlight" id="inputHighlight" aria-hidden="true"></div>
+          <textarea id="input" rows="1" maxlength="16000" placeholder="发送消息…" aria-autocomplete="list" aria-controls="mentionMenu" aria-expanded="false"></textarea>
+        </div>
+        <button class="mention-btn" id="mentionBtn" type="button" aria-label="提及成员" hidden>@</button>
         <button class="send-btn" id="send" type="submit" aria-label="发送消息">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l16 8-16 8 4-8-4-8z"/></svg>
         </button>

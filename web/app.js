@@ -28,6 +28,9 @@
     jumpLatest: $("#jumpLatest"),
     composer: $("#composer"),
     input: $("#input"),
+    inputHighlight: $("#inputHighlight"),
+    mentionBtn: $("#mentionBtn"),
+    mentionMenu: $("#mentionMenu"),
     send: $("#send"),
     attach: $("#attach"),
     fileInput: $("#fileInput"),
@@ -109,6 +112,14 @@
     newChatSelected: new Set(),
     inviteSelected: new Set(),
     editingContactId: null,
+    mention: {
+      open: false,
+      query: "",
+      start: 0,
+      end: 0,
+      active: 0,
+      items: [],
+    },
     ready: false,
   };
 
@@ -297,6 +308,200 @@
     return state.rooms.find(
       (room) => room.room_id === state.roomId && room.topic_id === state.topicId,
     ) || null;
+  }
+
+  function isGroupRoom() {
+    const room = currentRoom();
+    return Boolean(room && room.kind === "group");
+  }
+
+  function mentionMembers() {
+    const room = currentRoom();
+    if (!room || room.kind !== "group") return [];
+    return (room.members || []).filter(
+      (member) => member.kind !== "human" && Boolean(member.name),
+    );
+  }
+
+  function mentionQueryAt(value, caret) {
+    const end = typeof caret === "number" ? caret : value.length;
+    const at = value.slice(0, end).lastIndexOf("@");
+    if (at === -1) return null;
+    const query = value.slice(at + 1, end);
+    if (/[\s@]/.test(query)) return null;
+    return { start: at, end, query };
+  }
+
+  function filteredMentionMembers(query) {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return mentionMembers();
+    return mentionMembers().filter(
+      (member) =>
+        member.name.toLowerCase().includes(needle) ||
+        member.id.toLowerCase().includes(needle),
+    );
+  }
+
+  function closeMentionMenu() {
+    state.mention.open = false;
+    state.mention.query = "";
+    state.mention.active = 0;
+    state.mention.items = [];
+    els.mentionMenu.hidden = true;
+    els.mentionMenu.replaceChildren();
+    els.input.setAttribute("aria-expanded", "false");
+    els.input.removeAttribute("aria-activedescendant");
+  }
+
+  function renderMentionMenu() {
+    els.mentionMenu.replaceChildren();
+    state.mention.items.forEach((member, index) => {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = `mention-item${index === state.mention.active ? " active" : ""}`;
+      option.id = `mention-option-${index}`;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(index === state.mention.active));
+
+      const avatar = createAvatar(member.name, member.id, "mention-avatar");
+      const body = document.createElement("span");
+      body.className = "mention-body";
+      const name = document.createElement("span");
+      name.className = "mention-name";
+      name.textContent = member.name;
+      const hint = document.createElement("span");
+      hint.className = "mention-hint";
+      hint.textContent = member.id;
+      body.append(name, hint);
+
+      option.append(avatar, body);
+      option.addEventListener("click", () => selectMention(index));
+      els.mentionMenu.append(option);
+    });
+    els.mentionMenu.hidden = false;
+    els.input.setAttribute("aria-expanded", "true");
+    els.input.setAttribute(
+      "aria-activedescendant",
+      `mention-option-${state.mention.active}`,
+    );
+  }
+
+  function updateMentionMenu() {
+    if (!isGroupRoom()) {
+      closeMentionMenu();
+      return;
+    }
+    const trigger = mentionQueryAt(els.input.value, els.input.selectionStart);
+    if (!trigger) {
+      closeMentionMenu();
+      return;
+    }
+    const items = filteredMentionMembers(trigger.query);
+    if (items.length === 0) {
+      closeMentionMenu();
+      return;
+    }
+    const sameQuery = state.mention.open && state.mention.query === trigger.query;
+    state.mention.open = true;
+    state.mention.query = trigger.query;
+    state.mention.start = trigger.start;
+    state.mention.end = trigger.end;
+    state.mention.items = items;
+    if (!sameQuery) state.mention.active = 0;
+    if (state.mention.active >= items.length) state.mention.active = items.length - 1;
+    renderMentionMenu();
+  }
+
+  function moveMention(delta) {
+    const count = state.mention.items.length;
+    if (!count) return;
+    state.mention.active = (state.mention.active + delta + count) % count;
+    const options = els.mentionMenu.querySelectorAll(".mention-item");
+    options.forEach((option, index) => {
+      const active = index === state.mention.active;
+      option.classList.toggle("active", active);
+      option.setAttribute("aria-selected", String(active));
+    });
+    els.input.setAttribute(
+      "aria-activedescendant",
+      `mention-option-${state.mention.active}`,
+    );
+    options[state.mention.active]?.scrollIntoView({ block: "nearest" });
+  }
+
+  function selectMention(index) {
+    const member = state.mention.items[index];
+    if (!member) return;
+    const value = els.input.value;
+    const start = state.mention.start;
+    const end = state.mention.end;
+    const after = value.slice(end);
+    const insert = `@${member.name}${after.startsWith(" ") ? "" : " "}`;
+    els.input.value = `${value.slice(0, start)}${insert}${after}`;
+    const caret = start + insert.length;
+    closeMentionMenu();
+    els.input.focus();
+    els.input.setSelectionRange(caret, caret);
+    resizeInput();
+    updateHighlight();
+  }
+
+  function insertMentionTrigger() {
+    if (!isGroupRoom()) return;
+    const start = els.input.selectionStart ?? els.input.value.length;
+    const end = els.input.selectionEnd ?? start;
+    const value = els.input.value;
+    els.input.value = `${value.slice(0, start)}@${value.slice(end)}`;
+    const caret = start + 1;
+    els.input.focus();
+    els.input.setSelectionRange(caret, caret);
+    resizeInput();
+    updateHighlight();
+    updateMentionMenu();
+  }
+
+  function updateHighlight() {
+    const value = els.input.value;
+    const names = mentionMembers()
+      .map((member) => member.name)
+      .filter(Boolean)
+      .sort((left, right) => right.length - left.length);
+    const fragment = document.createDocumentFragment();
+    let cursor = 0;
+    let plainStart = 0;
+    while (cursor < value.length) {
+      if (value[cursor] !== "@") {
+        cursor += 1;
+        continue;
+      }
+      let match = null;
+      for (const name of names) {
+        if (!value.startsWith(name, cursor + 1)) continue;
+        const end = cursor + 1 + name.length;
+        if (end === value.length || /\s/.test(value[end])) {
+          match = { end };
+          break;
+        }
+      }
+      if (!match) {
+        cursor += 1;
+        continue;
+      }
+      if (cursor > plainStart) {
+        fragment.append(document.createTextNode(value.slice(plainStart, cursor)));
+      }
+      const mark = document.createElement("mark");
+      mark.textContent = value.slice(cursor, match.end);
+      fragment.append(mark);
+      cursor = match.end;
+      plainStart = cursor;
+    }
+    if (plainStart < value.length) {
+      fragment.append(document.createTextNode(value.slice(plainStart)));
+    }
+    fragment.append(document.createTextNode("\u200b"));
+    els.inputHighlight.replaceChildren(fragment);
+    els.inputHighlight.scrollTop = els.input.scrollTop;
   }
 
   function roomTitleOf(room) {
@@ -755,6 +960,9 @@
       els.roomTitle.textContent = "聊天";
       els.roomMeta.textContent = "选择一个会话开始聊天";
       els.roomMembersBtn.hidden = true;
+      els.mentionBtn.hidden = true;
+      closeMentionMenu();
+      updateHighlight();
       if (!state.topicState?.paused) els.input.placeholder = "发送消息…";
       return;
     }
@@ -765,7 +973,9 @@
       ? `${roomKindLabel(room)} · ${roomTotal(room)} 人`
       : state.topicId;
     els.roomMembersBtn.hidden = !room || room.kind !== "group";
+    els.mentionBtn.hidden = !room || room.kind !== "group";
     if (!state.topicState?.paused) els.input.placeholder = `发送给 ${title}`;
+    updateHighlight();
   }
 
   async function loadHistory(before) {
@@ -952,7 +1162,9 @@
     state.hasMore = false;
     state.pending = [];
     state.topicState = null;
+    closeMentionMenu();
     els.emptyNewChat.hidden = true;
+    updateHighlight();
     applyTopicState(null);
     renderPending();
     state.historyToken += 1;
@@ -1109,6 +1321,8 @@
       applyTopicState(response.topic_state);
       els.input.value = "";
       els.input.style.height = "";
+      closeMentionMenu();
+      updateHighlight();
       state.pending = [];
       renderPending();
     } catch (error) {
@@ -1315,12 +1529,63 @@
     event.preventDefault();
     void sendMessage();
   });
-  els.input.addEventListener("input", resizeInput);
+  els.input.addEventListener("input", () => {
+    resizeInput();
+    updateHighlight();
+    updateMentionMenu();
+  });
+  els.input.addEventListener("scroll", () => {
+    els.inputHighlight.scrollTop = els.input.scrollTop;
+  });
+  els.input.addEventListener("click", () => {
+    if (state.mention.open) updateMentionMenu();
+  });
   els.input.addEventListener("keydown", (event) => {
+    if (state.mention.open && !event.isComposing) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+        moveMention(1);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        moveMention(-1);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        selectMention(state.mention.active);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMentionMenu();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void sendMessage();
     }
+  });
+  els.mentionBtn.addEventListener("click", insertMentionTrigger);
+
+  document.addEventListener("pointerdown", (event) => {
+    if (!state.mention.open) return;
+    const target = event.target;
+    if (
+      target instanceof Node &&
+      (els.mentionMenu.contains(target) ||
+        els.input.contains(target) ||
+        els.mentionBtn.contains(target))
+    ) {
+      return;
+    }
+    closeMentionMenu();
   });
 
   els.attach.addEventListener("click", () => els.fileInput.click());
@@ -1357,7 +1622,8 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (!els.lightbox.hidden) closeLightbox();
+    if (state.mention.open) closeMentionMenu();
+    else if (!els.lightbox.hidden) closeLightbox();
     else if (!els.contactEditDialog.hidden) closeContactEdit();
     else if (!els.inviteDialog.hidden) closeInvite();
     else if (!els.newChatDialog.hidden) closeNewChat();

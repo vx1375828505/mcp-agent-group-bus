@@ -224,6 +224,19 @@ describe("web page", () => {
     expect(total).toBeLessThan(200 * 1024);
   });
 
+  it("ships the mention picker markup without adding a wire format", async () => {
+    const html = await (await api("/")).text();
+    expect(html).toContain('id="mentionMenu"');
+    expect(html).toContain('id="inputHighlight"');
+    expect(html).toContain('id="mentionBtn"');
+    expect(html).toContain('aria-controls="mentionMenu"');
+
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).toContain("mentionQueryAt");
+    expect(script).toContain("mentionMembers");
+    expect(script).not.toContain("<@");
+  });
+
   it("serves a PWA manifest, service worker, icons and install metadata", async () => {
     const manifest = await api("/manifest.webmanifest");
     expect(manifest.status).toBe(200);
