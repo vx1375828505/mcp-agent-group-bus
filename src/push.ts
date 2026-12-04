@@ -10,6 +10,10 @@ import type { AgentConfig, BusConfig } from "./types.js";
 export const PUSH_EVENT = "message.created";
 const PREVIEW_CHARS = 200;
 const MAX_RESPONSE_BYTES = 8 * 1024;
+// A mention must end at a token boundary. Latin word characters continue the
+// token, so "@Trae" never matches "@Traefik"; whitespace, punctuation, CJK
+// text, or the end of the message all terminate it.
+const MENTION_CONTINUATION = /^[A-Za-z0-9_]$/;
 
 export type PushPayload = {
   event: typeof PUSH_EVENT;
@@ -30,6 +34,39 @@ export type PushPayload = {
  */
 export function signPushBody(secret: string, timestamp: string, body: string): string {
   return `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
+}
+
+export type MentionCandidate = { id: string; name: string };
+
+/**
+ * Resolve the members mentioned in message text. The web picker writes plain
+ * `@<display name> ` tokens, so a mention is an `@` followed by one of the
+ * room members' display names at a token boundary. Longer names win, which
+ * keeps "Hermes 运维" from also matching a member called "Hermes".
+ */
+export function mentionedMemberIds(
+  content: string,
+  members: ReadonlyArray<MentionCandidate>,
+): Set<string> {
+  const matched = new Set<string>();
+  if (!content.includes("@")) return matched;
+
+  const known = members
+    .filter((member) => Boolean(member.name))
+    .sort((left, right) => right.name.length - left.name.length);
+  if (known.length === 0) return matched;
+
+  for (let at = content.indexOf("@"); at !== -1; at = content.indexOf("@", at + 1)) {
+    const rest = content.slice(at + 1);
+    for (const member of known) {
+      if (!rest.startsWith(member.name)) continue;
+      const next = rest[member.name.length];
+      if (next !== undefined && MENTION_CONTINUATION.test(next)) continue;
+      matched.add(member.id);
+      break;
+    }
+  }
+  return matched;
 }
 
 export function buildPushPayload(row: MessageRow, agentId: string): PushPayload {
@@ -161,7 +198,8 @@ function postNotification(
 }
 
 /**
- * Best-effort push of one persisted message to every room member that has a
+ * Best-effort push of one persisted message to the room members it targets
+ * (mentioned agents in a group, the peer in a single chat) that have a
  * callback registered. The sender is never notified. Nothing here is awaited
  * by the send path: the caller persists first and this class schedules work
  * on the event loop, so a slow or offline receiver cannot delay or fail it.
@@ -180,9 +218,21 @@ export class PushDispatcher {
       if (this.closed || !this.config.pushEnabled) return;
       const members = this.store.listRoomMembers(row.room_id);
       if (members.length === 0) return;
+      const room = this.store.getRoom(row.room_id);
+      // Group chats only notify the agents that were mentioned; single chats
+      // keep notifying the peer no matter what the text says. The same rule
+      // applies to human and agent senders.
+      let targets = members.filter((member) => member.member_id !== row.sender_id);
+      if (room?.kind !== "single") {
+        const mentioned = mentionedMemberIds(
+          row.content,
+          members.map((member) => ({ id: member.member_id, name: member.member_name })),
+        );
+        targets = targets.filter((member) => mentioned.has(member.member_id));
+      }
+      if (targets.length === 0) return;
       const now = new Date().toISOString();
-      for (const member of members) {
-        if (member.member_id === row.sender_id) continue;
+      for (const member of targets) {
         const agent = this.config.agents.find((item) => item.id === member.member_id);
         if (!agent || (!agent.callbackUrl && !agent.callbackSocket)) continue;
         const secret = agent.callbackSecret || this.config.accessKey || agent.token;

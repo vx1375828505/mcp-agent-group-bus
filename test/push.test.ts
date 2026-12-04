@@ -6,7 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { MessageStore, openDatabase } from "../src/db.js";
-import { PushDispatcher, buildPushPayload, signPushBody } from "../src/push.js";
+import {
+  PushDispatcher,
+  buildPushPayload,
+  mentionedMemberIds,
+  signPushBody,
+} from "../src/push.js";
 import { MessageService } from "../src/service.js";
 import type { AgentConfig, BusConfig } from "../src/types.js";
 
@@ -78,10 +83,15 @@ function makeConfig(agents: AgentConfig[], overrides: Partial<BusConfig> = {}): 
   };
 }
 
-function seedRoom(store: MessageStore, roomId: string, members: AgentConfig[]): void {
+function seedRoom(
+  store: MessageStore,
+  roomId: string,
+  members: AgentConfig[],
+  kind: "group" | "single" = "group",
+): void {
   const now = new Date().toISOString();
   for (const member of members) store.ensureContact(member.id, member.name, "agent", now);
-  store.ensureRoom(roomId, roomId, "group", now);
+  store.ensureRoom(roomId, roomId, kind, now);
   for (const member of members) store.addRoomMember(roomId, member.id);
 }
 
@@ -148,7 +158,7 @@ describe("push delivery filtering", () => {
 
     const sent = service.sendMessage(sender, {
       room_id: "grp_room",
-      content: "hello",
+      content: "@Agent B hello",
     });
 
     await waitFor(() => receiver.requests.length === 1);
@@ -185,7 +195,7 @@ describe("push delivery filtering", () => {
     };
     const config = makeConfig([target]);
     store = new MessageStore(openDatabase(join(dir, "bus.db")));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     service = new MessageService(store, config);
 
     service.sendHumanMessage({ room_id: "main", content: "from the human" });
@@ -208,7 +218,7 @@ describe("push delivery filtering", () => {
     };
     const config = makeConfig([target]);
     store = new MessageStore(openDatabase(join(dir, "bus.db")));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     service = new MessageService(store, config);
 
     service.sendHumanMessage({ room_id: "main", content: "x".repeat(250) });
@@ -233,12 +243,167 @@ describe("push delivery filtering", () => {
     };
     const config = makeConfig([target], { pushEnabled: false });
     store = new MessageStore(openDatabase(join(dir, "bus.db")));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     service = new MessageService(store, config);
 
     service.sendHumanMessage({ room_id: "main", content: "ignored" });
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(receiver.requests).toHaveLength(0);
+  });
+});
+
+describe("mention parsing", () => {
+  it("matches display names including Chinese and multiple members", () => {
+    const members = [
+      { id: "hermes", name: "Hermes 运维" },
+      { id: "codex", name: "Codex 审核" },
+      { id: "xiaozhu", name: "小助手" },
+    ];
+    expect(
+      [...mentionedMemberIds("@Hermes 运维 和 @Codex 审核 看一下", members)].sort(),
+    ).toEqual(["codex", "hermes"]);
+    expect([...mentionedMemberIds("@小助手 在吗", members)]).toEqual(["xiaozhu"]);
+  });
+
+  it("prefers the longest name and does not match a prefix of a longer word", () => {
+    const members = [
+      { id: "short", name: "Hermes" },
+      { id: "long", name: "Hermes 运维" },
+      { id: "trae", name: "Trae" },
+    ];
+    expect([...mentionedMemberIds("@Hermes 运维 在吗", members)]).toEqual(["long"]);
+    expect(mentionedMemberIds("@Traefik 这个网关挺好用", members).size).toBe(0);
+    expect([...mentionedMemberIds("@Trae 在吗", members)]).toEqual(["trae"]);
+  });
+
+  it("returns nothing when there is no mention", () => {
+    const members = [{ id: "trae", name: "Trae 助手" }];
+    expect(mentionedMemberIds("大家好，随便聊聊", members).size).toBe(0);
+    expect(mentionedMemberIds("", members).size).toBe(0);
+  });
+});
+
+describe("group mention routing", () => {
+  let store: MessageStore;
+  let service: MessageService;
+  let receivers: Receiver[];
+  let dir: string;
+
+  afterEach(async () => {
+    service?.close();
+    store?.close();
+    await Promise.all((receivers ?? []).map((receiver) => receiver.close()));
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("pushes a group message only to the mentioned members", async () => {
+    dir = mkdtempSync(join(tmpdir(), "bus-push-"));
+    receivers = [await startReceiver(), await startReceiver(), await startReceiver()];
+    const sender: AgentConfig = { id: "sender", name: "Sender", token: "token-sender" };
+    const hermes: AgentConfig = {
+      id: "hermes",
+      name: "Hermes 运维",
+      token: "token-hermes",
+      callbackUrl: receivers[0].url,
+    };
+    const trae: AgentConfig = {
+      id: "trae",
+      name: "Trae 助手",
+      token: "token-trae",
+      callbackUrl: receivers[1].url,
+    };
+    const codex: AgentConfig = {
+      id: "codex",
+      name: "Codex 审核",
+      token: "token-codex",
+      callbackUrl: receivers[2].url,
+    };
+    const config = makeConfig([sender, hermes, trae, codex]);
+    store = new MessageStore(openDatabase(join(dir, "bus.db")));
+    seedRoom(store, "grp", [sender, hermes, trae, codex]);
+    service = new MessageService(store, config);
+
+    service.sendHumanMessage({
+      room_id: "grp",
+      content: "@Hermes 运维 @Trae 助手 一起看下",
+    });
+
+    await waitFor(
+      () => receivers[0].requests.length === 1 && receivers[1].requests.length === 1,
+    );
+    // Give the unmentioned member a chance to receive a stray push.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(receivers[0].requests).toHaveLength(1);
+    expect(receivers[1].requests).toHaveLength(1);
+    expect(receivers[2].requests).toHaveLength(0);
+    expect((JSON.parse(receivers[0].requests[0].body) as { agent_id: string }).agent_id).toBe(
+      "hermes",
+    );
+    expect((JSON.parse(receivers[1].requests[0].body) as { agent_id: string }).agent_id).toBe(
+      "trae",
+    );
+  });
+
+  it("pushes nothing to a group when no member is mentioned", async () => {
+    dir = mkdtempSync(join(tmpdir(), "bus-push-"));
+    receivers = [await startReceiver()];
+    const target: AgentConfig = {
+      id: "trae",
+      name: "Trae 助手",
+      token: "token-trae",
+      callbackUrl: receivers[0].url,
+    };
+    const config = makeConfig([target]);
+    store = new MessageStore(openDatabase(join(dir, "bus.db")));
+    seedRoom(store, "grp", [target]);
+    service = new MessageService(store, config);
+
+    service.sendHumanMessage({ room_id: "grp", content: "大家好，随便聊聊" });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(receivers[0].requests).toHaveLength(0);
+  });
+
+  it("still pushes the peer in a single chat without a mention", async () => {
+    dir = mkdtempSync(join(tmpdir(), "bus-push-"));
+    receivers = [await startReceiver()];
+    const target: AgentConfig = {
+      id: "trae",
+      name: "Trae 助手",
+      token: "token-trae",
+      callbackUrl: receivers[0].url,
+    };
+    const config = makeConfig([target]);
+    store = new MessageStore(openDatabase(join(dir, "bus.db")));
+    seedRoom(store, "dm", [target], "single");
+    service = new MessageService(store, config);
+
+    service.sendHumanMessage({ room_id: "dm", content: "单聊里没有 at 也要推送" });
+    await waitFor(() => receivers[0].requests.length === 1);
+    expect(receivers[0].requests).toHaveLength(1);
+  });
+
+  it("applies the same mention rule to agent senders", async () => {
+    dir = mkdtempSync(join(tmpdir(), "bus-push-"));
+    receivers = [await startReceiver()];
+    const sender: AgentConfig = { id: "sender", name: "Sender", token: "token-sender" };
+    const target: AgentConfig = {
+      id: "trae",
+      name: "Trae 助手",
+      token: "token-trae",
+      callbackUrl: receivers[0].url,
+    };
+    const config = makeConfig([sender, target]);
+    store = new MessageStore(openDatabase(join(dir, "bus.db")));
+    seedRoom(store, "grp", [sender, target]);
+    service = new MessageService(store, config);
+
+    service.sendMessage(sender, { room_id: "grp", content: "agent 之间随便聊" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(receivers[0].requests).toHaveLength(0);
+
+    service.sendMessage(sender, { room_id: "grp", content: "@Trae 助手 请看一下" });
+    await waitFor(() => receivers[0].requests.length === 1);
+    expect(receivers[0].requests).toHaveLength(1);
   });
 });
 
@@ -266,7 +431,7 @@ describe("push retry and delivery bookkeeping", () => {
     };
     const config = makeConfig([target]);
     store = new MessageStore(openDatabase(join(dir, "bus.db")));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     service = new MessageService(store, config);
 
     const sent = service.sendHumanMessage({ room_id: "main", content: "retry me" });
@@ -290,7 +455,7 @@ describe("push retry and delivery bookkeeping", () => {
     };
     const config = makeConfig([target], { pushMaxAttempts: 3 });
     store = new MessageStore(openDatabase(join(dir, "bus.db")));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     service = new MessageService(store, config);
 
     const startedAt = Date.now();
@@ -318,7 +483,7 @@ describe("push retry and delivery bookkeeping", () => {
     };
     const config = makeConfig([target]);
     store = new MessageStore(openDatabase(join(dir, "bus.db")));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     const { row } = store.insert({
       messageId: "msg_dedupe",
       roomId: "main",
@@ -403,7 +568,7 @@ describe("push protocol helpers", () => {
     };
     const config = makeConfig([target]);
     const store = new MessageStore(openDatabase(":memory:"));
-    seedRoom(store, "main", [target]);
+    seedRoom(store, "main", [target], "single");
     const service = new MessageService(store, config);
     try {
       service.sendHumanMessage({ room_id: "main", content: "via socket" });

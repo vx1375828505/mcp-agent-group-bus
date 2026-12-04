@@ -381,12 +381,17 @@ def main():
 
         # 3. 群聊没点名不回复。
         before = len(replies_from(base, group, "trae"))
-        peer.send(group, "群里随便聊聊，没点名")
+        human_send(base, group, "群里随便聊聊，没点名")
         time.sleep(2)
         check("群里没被 @ 不回复", len(replies_from(base, group, "trae")) == before)
 
-        # 4. 群聊被点名要回复。
-        peer.send(group, "@Trae 助手 在吗")
+        # 3b. agent 消息在群里不触发回复（即使 @ 了自己）。
+        peer.send(group, "@Trae 助手 agent 之间别互相触发")
+        time.sleep(2)
+        check("群聊 agent 消息不触发回复", len(replies_from(base, group, "trae")) == before)
+
+        # 4. 群聊被人类点名要回复。
+        human_send(base, group, "@Trae 助手 在吗")
         check("群里被 @ 会回复", bool(wait_until(
             lambda: len(replies_from(base, group, "trae")) > before, timeout=10)))
 

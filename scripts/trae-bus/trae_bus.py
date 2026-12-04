@@ -806,7 +806,15 @@ def process_room(env, bus, rid, room, wait=None):
                 "",
             )
             terms = mention_terms(self_id, self_name, extra_aliases)
-            candidates = [m for m in others if mentions_self(m.get("content"), terms)]
+            # Group chats only answer humans that mention this agent, and a
+            # message that happens to name it is not a reason to answer when
+            # no one was addressed: agent-to-agent chatter never triggers a
+            # group reply here.
+            candidates = [
+                m for m in others
+                if (m.get("sender") or {}).get("kind") == "human"
+                and mentions_self(m.get("content"), terms)
+            ]
         else:
             candidates = others
 

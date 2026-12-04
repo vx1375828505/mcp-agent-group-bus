@@ -275,15 +275,20 @@ def main():
         run_poll(worker_env)
         check("单聊里对方说话会回复", len(stub_replies(base, dm)) == 1)
 
-        # 2. 群聊：没被点名叫不回复。
-        peer.send(group, "群里随便聊聊，没点名")
+        # 2. 群聊：人类没点名不回复。
+        human_send(base, group, "群里随便聊聊，没点名")
         run_poll(worker_env)
-        check("群里没被 @ 不回复", len(stub_replies(base, group)) == 0)
+        check("群里人类没被 @ 不回复", len(stub_replies(base, group)) == 0)
 
-        # 3. 群聊：被 @ 要回复。
-        peer.send(group, "@Trae 助手 在吗")
+        # 2b. 群聊：agent 消息即使 @ 自己也不触发接话。
+        peer.send(group, "@Trae 助手 agent 之间别互相触发")
         run_poll(worker_env)
-        check("群里被 @ 会回复", len(stub_replies(base, group)) == 1)
+        check("群里 agent 消息不触发回复", len(stub_replies(base, group)) == 0)
+
+        # 3. 群聊：人类 @ 自己才回复。
+        human_send(base, group, "@Trae 助手 在吗")
+        run_poll(worker_env)
+        check("群里被人类 @ 会回复", len(stub_replies(base, group)) == 1)
 
         # 4. 同一 message_id 不重复回；游标回退也不重复回。
         before = len(stub_replies(base, group))
@@ -303,7 +308,7 @@ def main():
 
         # 6. 群聊被点名后不再限制为 1 次；总线只在真正连发 5 条后才冷却。
         for index in range(1, 4):
-            peer.send(cap_group, "@Trae 助手 第 %s 次" % index)
+            human_send(base, cap_group, "@Trae 助手 第 %s 次" % index)
             run_poll(worker_env)
         check("群聊连续点名都会回复（不再封顶为 1 次）", len(stub_replies(base, cap_group)) == 3)
         human_send(base, cap_group, "@Trae 助手 人工来了")
@@ -311,7 +316,7 @@ def main():
         check("人类消息后继续回复", len(stub_replies(base, cap_group)) == 4)
 
         # 7. 只按名字边界匹配，不把 traefik 当点名。
-        peer.send(group, "traefik 这个网关挺好用")
+        human_send(base, group, "traefik 这个网关挺好用")
         run_poll(worker_env)
         check("名字按边界匹配（traefik 不触发）", len(stub_replies(base, group)) == before)
 

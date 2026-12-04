@@ -754,34 +754,40 @@ def process_room(env, bus, rid, room, wait=25):
         nxt = max(int(m.get("seq") or 0) for m in msgs)
         human = [m for m in msgs if (m.get("sender") or {}).get("kind") == "human"]
         # Our own messages are never answered. In 1:1 rooms every peer
-        # agent message is in scope; in group rooms only messages that
-        # mention this agent are.
+        # agent message is in scope; group chats never answer agent messages.
         agents = [m for m in msgs
                   if (m.get("sender") or {}).get("kind") == "agent"
                   and (m.get("sender") or {}).get("id") != self_id]
         self_name = next((m.get("name") or "" for m in room.get("members", [])
                           if m.get("id") == self_id), "")
-        if human:
+        group = room.get("kind") == "group"
+        if group:
+            # Group chats only answer the human, and only when the message
+            # mentions this agent. Agent-to-agent chatter never triggers a
+            # group reply.
+            candidates = [m for m in human
+                          if mentions_self(m.get("content"), self_id, self_name)]
+            if not candidates:
+                log("group message in %s does not mention %s; skip seq<=%s"
+                    % (rid, self_id, nxt))
+                advance(rid, nxt, msgs)
+                return 0
+            trigger = candidates[-1]
+            body = "\n\n".join(m.get("content", "") for m in candidates
+                               if m.get("content"))[:8000]
+            reply_kind = "human"
+            prompt = human_prompt(rid, body, room)
+        elif human:
             trigger = human[-1]
             body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
             reply_kind = "human"
             prompt = human_prompt(rid, body, room)
-        elif agents and room.get("kind") in ("single", "group"):
-            if room.get("kind") == "group":
-                candidates = [m for m in agents
-                              if mentions_self(m.get("content"), self_id, self_name)]
-                if not candidates:
-                    log("group message in %s does not mention %s; skip seq<=%s"
-                        % (rid, self_id, nxt))
-                    advance(rid, nxt, msgs)
-                    return 0
-            else:
-                candidates = agents
+        elif agents:
             # The bus enforces the burst limit (N consecutive messages then
             # a cooldown) and resets it when the other side speaks, so the
             # bridge deliberately keeps no turn counter of its own.
             replied = replied_ids()
-            fresh = [m for m in candidates
+            fresh = [m for m in agents
                      if m.get("message_id") and m["message_id"] not in replied]
             if not fresh:
                 log("agent message already answered in %s; skip seq<=%s" % (rid, nxt))
@@ -791,7 +797,7 @@ def process_room(env, bus, rid, room, wait=25):
             body = (trigger.get("content") or "")[:8000]
             reply_kind = "agent"
             prompt = agent_prompt(rid, trigger.get("sender") or {}, body,
-                                  group=(room.get("kind") == "group"), room=room)
+                                  group=False, room=room)
         else:
             advance(rid, nxt, msgs)
             return 0
