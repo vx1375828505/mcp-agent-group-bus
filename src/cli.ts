@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { loadConfig, requireStdioAgent } from "./config.js";

@@ -137,6 +137,13 @@ npm test
 
 - `npm test`：Vitest，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、未授权拒绝、HTTP 身份不可伪造、长轮询。
 - `npm run dev`：`tsx` 直接跑源码。
+- 打包安装（已验证 `--version` / `--help` 可执行）：
+
+```bash
+npm pack
+npm install -g ./mcp-agent-group-bus-0.1.0.tgz
+mcp-agent-group-bus --version
+```
 - 本机 HTTP 调试：
 
 ```bash
