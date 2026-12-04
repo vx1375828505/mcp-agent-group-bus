@@ -230,6 +230,21 @@ describe("web page", () => {
     expect(total).toBeLessThan(200 * 1024);
   });
 
+  it("keeps a single copy entry in the add-agent card", async () => {
+    const html = await (await api("/")).text();
+    expect(html).toContain('id="copyAiPrompt"');
+    expect(html).toContain("生成接入说明并复制");
+    expect(html).not.toContain('id="copyJoinCommand"');
+    expect(html).not.toContain('id="copyMcpUrl"');
+    expect(html).not.toContain('id="joinCommand"');
+    expect(html).not.toContain('id="mcpUrl"');
+
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).not.toContain("copyJoinCommand");
+    expect(script).not.toContain("copyMcpUrl");
+    expect(script).not.toContain("复制命令");
+  });
+
   it("ships the mention picker markup without adding a wire format", async () => {
     const html = await (await api("/")).text();
     expect(html).toContain('id="mentionMenu"');

@@ -53,16 +53,12 @@
     authCancel: $("#authCancel"),
     contactsDialog: $("#contactsDialog"),
     contactsClose: $("#contactsClose"),
-    mcpUrl: $("#mcpUrl"),
-    copyMcpUrl: $("#copyMcpUrl"),
     enrollForm: $("#enrollForm"),
     enrollName: $("#enrollName"),
     enrollTtl: $("#enrollTtl"),
     enrollCreate: $("#enrollCreate"),
     enrollError: $("#enrollError"),
     enrollResult: $("#enrollResult"),
-    joinCommand: $("#joinCommand"),
-    copyJoinCommand: $("#copyJoinCommand"),
     enrollMeta: $("#enrollMeta"),
     inviteList: $("#inviteList"),
     copyAiPrompt: $("#copyAiPrompt"),
@@ -1030,11 +1026,6 @@
       const actions = document.createElement("div");
       actions.className = "invite-row-actions";
       if (invite.status === "pending") {
-        const copy = document.createElement("button");
-        copy.type = "button";
-        copy.className = "btn ghost";
-        copy.textContent = "复制命令";
-        copy.addEventListener("click", () => copyText(invite.join_command, "已复制邀请命令"));
         const revoke = document.createElement("button");
         revoke.type = "button";
         revoke.className = "btn danger";
@@ -1052,7 +1043,7 @@
             revoke.disabled = false;
           }
         });
-        actions.append(copy, revoke);
+        actions.append(revoke);
       }
       row.append(body, actions);
       els.inviteList.append(row);
@@ -1071,7 +1062,6 @@
   }
 
   function openContactsDialog() {
-    els.mcpUrl.textContent = `${window.location.origin}/mcp`;
     els.contactsDialog.hidden = false;
     renderContacts();
     renderInvites();
@@ -1864,10 +1854,6 @@
   els.contactsDialog.addEventListener("click", (event) => {
     if (event.target === els.contactsDialog) closeContactsDialog();
   });
-  els.copyMcpUrl.addEventListener("click", async () => {
-    await copyText(`${window.location.origin}/mcp`, "已复制 MCP 地址");
-  });
-
   els.enrollForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const name = els.enrollName.value.trim();
@@ -1889,7 +1875,6 @@
         },
       });
       const invite = payload.invite;
-      els.joinCommand.textContent = invite.join_command;
       els.enrollMeta.textContent = `邀请码 ${invite.invite_code} · ${formatTime(invite.expires_at)} 过期 · 一次性`;
       els.enrollResult.hidden = false;
       state.handoff = invite.ai_handoff || "";
@@ -1907,11 +1892,6 @@
     } finally {
       els.enrollCreate.disabled = false;
     }
-  });
-
-  els.copyJoinCommand.addEventListener("click", () => {
-    const command = els.joinCommand.textContent.trim();
-    if (command) void copyText(command, "已复制接入命令");
   });
 
   els.copyAiPrompt.addEventListener("click", async () => {

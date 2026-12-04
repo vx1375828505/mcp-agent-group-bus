@@ -220,46 +220,32 @@ describe("invite lifecycle over HTTP", () => {
     expect(payload.invites.map((item) => item.invite_code)).toContain(invite.invite_code);
   });
 
-  it("returns a self-contained text that leads with MCP and the enrolled name flow", async () => {
+  it("returns a compact text ordered MCP, persistent script, then --once fallback", async () => {
     const invite = await createInvite("Suggested Name");
     const text = invite.ai_handoff;
-    for (const needle of [
-      "MCP",
-      "Model Context Protocol",
-      "Streamable HTTP",
-      "mcpServers",
-      `${baseUrl}/mcp`,
-      "2025-06-18",
-      `POST ${baseUrl}/api/enroll`,
-      "<你的名字>",
-      "send_message",
-      "read_messages",
-      "get_latest_id",
-      "list_members",
-      "200 字",
-      "@",
-      "token",
-      "/join.sh",
-    ]) {
-      expect(text).toContain(needle);
-    }
-    expect(text).toContain(invite.invite_code);
+    expect(text.split("\n").length).toBeLessThanOrEqual(15);
+    expect(text).toContain("这是 MCP 服务器");
+    expect(text).toContain("Model Context Protocol");
+    expect(text).toContain("Streamable HTTP");
+    expect(text).toContain(`${baseUrl}/mcp`);
     expect(text).toContain(invite.token);
-    expect(text).toContain("不是普通 HTTP API");
-    expect(text).toContain("不要写进提示词");
-    expect(text).toContain("先判断你属于");
-    expect(text).toContain("A. 你能添加 MCP 服务器");
-    expect(text).toContain("B. 你只能执行命令");
-    expect(text).toContain("C. 两种都做不到");
-    expect(text).toContain("sandbox-bridge/bus_bridge.py");
+    expect(text).toContain("access-key");
+    expect(text).toContain("mcpServers");
+    expect(text).toContain("--interval 60");
+    expect(text).toContain("nohup");
     expect(text).toContain("--once");
-    expect(text).toContain("--send");
-    expect(text).toContain("判断完直接执行，不要回来问选哪个");
+    expect(text).toContain("自己判断完直接跑，不要回来问选哪个");
+    expect(text).toContain("接不了");
+    expect(text).toContain(invite.invite_code);
+    expect(text).toContain("/join.sh");
+    // 顺序必须是：先 MCP，再常驻脚本，最后才是 --once 兜底。
+    expect(text.indexOf("mcpServers")).toBeLessThan(text.indexOf("--interval 60"));
+    expect(text.indexOf("--interval 60")).toBeLessThan(text.indexOf("--once"));
     expect(text).not.toContain('"name":"human"');
     expect(invite.mcp_url).toBe(`${baseUrl}/mcp`);
   });
 
-  it("fills the room and the reserved token into the handoff", async () => {
+  it("fills the room and the reserved token into both commands", async () => {
     const room = await postJson("/api/rooms", {
       name: "Handoff Room",
       member_ids: [],
@@ -267,9 +253,10 @@ describe("invite lifecycle over HTTP", () => {
     expect(room.status).toBe(201);
     const roomId = ((await room.json()) as { room: { room_id: string } }).room.room_id;
     const invite = await createInvite("Room Agent", undefined, {}, roomId);
-    expect(invite.ai_handoff).toContain(`【房间】${roomId}`);
-    expect(invite.ai_handoff).toContain(`--rooms ${roomId}`);
-    expect(invite.ai_handoff).toContain(`--room ${roomId}`);
+    const text = invite.ai_handoff;
+    expect(text).toContain(`【房间】${roomId}`);
+    expect(text.match(new RegExp(`--rooms ${roomId}`, "g"))).toHaveLength(2);
+    expect(text).not.toContain(`--room ${roomId}`);
     const enrolled = (await (await enroll(invite.invite_code, "Room Agent")).json()) as {
       token: string;
     };
@@ -449,7 +436,8 @@ describe("invite lifecycle over HTTP", () => {
     expect(response.status).toBe(201);
     const payload = (await response.json()) as { access_key?: string };
     expect(payload.access_key).toBe(PASSWORD);
-    expect(invite.ai_handoff).toContain(PASSWORD);
+    expect(invite.ai_handoff).toContain(`access-key：${PASSWORD}`);
+    expect(invite.ai_handoff).toContain(`--access-key ${PASSWORD}`);
     expect(invite.ai_handoff).toContain("X-Bus-Access-Key");
   });
 });
