@@ -284,7 +284,7 @@ sudo dnf install -y docker
 sudo systemctl enable --now docker
 ```
 
-但 `docker compose` 插件可能仍需从 Docker CE 仓库补装；推荐直接用上面的 Docker CE 方案。
+但 `docker compose` 插件可能仍需从 Docker CE 仓库补装；推荐直接用上面的 Docker CE 方案。如果系统仓库没有 compose 插件，继续用 Docker CE 仓库安装 `docker-compose-plugin`，不要用已停止维护的 docker-compose v1。
 
 #### Ubuntu / Debian（apt）
 
@@ -375,6 +375,8 @@ docker compose logs -f --tail=100
 curl -sS http://127.0.0.1:8787/healthz
 ss -lnpt | grep 8787
 ```
+
+（改过 `BUS_PUBLISH_PORT` 就把这里的 8787 换成对应端口。）
 
 再从你的电脑访问：
 
@@ -488,6 +490,8 @@ sudo sed -i 's/^#\?Port .*/Port 2222/' /etc/ssh/sshd_config
 sudo sshd -t && sudo systemctl reload sshd
 ```
 
+同时要在安全组和主机防火墙放行 `2222/tcp`；firewalld 的 `ssh` 服务只代表 22，改端口后要显式加端口。Ubuntu/Debian 的 SSH 服务名是 `ssh`，把 `systemctl reload sshd` 换成 `systemctl reload ssh`，`sshd -T` 不变。
+
 确认生效：
 
 ```bash
@@ -537,6 +541,14 @@ sudo ufw status
 mkdir -p backup
 docker compose stop bus
 tar -czf "backup/bus-$(date +%F).tar.gz" -C . data
+docker compose start bus
+```
+
+恢复：
+
+```bash
+docker compose stop bus
+tar -xzf backup/bus-YYYY-MM-DD.tar.gz -C .
 docker compose start bus
 ```
 

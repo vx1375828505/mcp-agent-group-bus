@@ -5,7 +5,12 @@ WORKDIR /app
 
 # 国内构建用 npmmirror；better-sqlite3 优先用预编译包，缺失时用这里的工具链编译
 ENV npm_config_registry=https://registry.npmmirror.com
-RUN apt-get update \
+# 构建阶段的 Debian 软件包也走阿里云镜像，境外构建可传 --build-arg APT_MIRROR=deb.debian.org
+ARG APT_MIRROR=mirrors.aliyun.com
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
