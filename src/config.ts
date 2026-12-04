@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { BusError } from "./errors.js";
+import { HUMAN_ID } from "./types.js";
 import type { AgentConfig, AuthMode, BusConfig, TransportKind } from "./types.js";
 
 const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -24,6 +25,28 @@ function parsePort(raw: string | undefined, fallback: number): number {
     throw new BusError("INVALID_ARGUMENT", "BUS_PORT/PORT must be an integer between 1 and 65535");
   }
   return value;
+}
+
+function parseInteger(
+  name: string,
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new BusError("INVALID_ARGUMENT", `${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function parseBoolean(name: string, raw: string | undefined, fallback: boolean): boolean {
+  if (!raw) return fallback;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new BusError("INVALID_ARGUMENT", `${name} must be true or false`);
 }
 
 export function validateSlug(value: string, field: string): string {
@@ -62,6 +85,9 @@ function parseAgents(raw: string): AgentConfig[] {
     const token = typeof item.token === "string" ? item.token.trim() : "";
 
     validateSlug(id, `BUS_AGENTS[${index}].id`);
+    if (id === HUMAN_ID) {
+      throw new BusError("INVALID_ARGUMENT", `agent id "${HUMAN_ID}" is reserved`);
+    }
     if (!name || name.length > 64) {
       throw new BusError("INVALID_ARGUMENT", `BUS_AGENTS[${index}].name must be 1-64 characters`);
     }
@@ -168,6 +194,27 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     defaultTopic: optional("BUS_DEFAULT_TOPIC") ?? "general",
     tlsCertPath,
     tlsKeyPath,
+    attachmentDir: optional("BUS_ATTACHMENT_DIR") ?? "./data/attachments",
+    attachmentMaxBytes: parseInteger(
+      "BUS_ATTACHMENT_MAX_BYTES",
+      optional("BUS_ATTACHMENT_MAX_BYTES"),
+      10 * 1024 * 1024,
+      1024,
+      100 * 1024 * 1024,
+    ),
+    attachmentRetentionDays: parseInteger(
+      "BUS_ATTACHMENT_RETENTION_DAYS",
+      optional("BUS_ATTACHMENT_RETENTION_DAYS"),
+      30,
+      1,
+      3650,
+    ),
+    attachmentKeepOriginal: parseBoolean(
+      "BUS_ATTACHMENT_KEEP_ORIGINAL",
+      optional("BUS_ATTACHMENT_KEEP_ORIGINAL"),
+      false,
+    ),
+    publicBaseUrl: optional("BUS_PUBLIC_BASE_URL")?.replace(/\/+$/, ""),
     maxBodyBytes: 1024 * 1024,
   };
 }

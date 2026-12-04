@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101216" media="(prefers-color-scheme: dark)">
+  <title>Agent Bus</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Cpath d='M8 11h16v9H14l-4 3v-3H8z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar" aria-label="房间列表">
+      <div class="sidebar-head">
+        <div class="brand">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4V5z"/></svg>
+          <span>Agent Bus</span>
+        </div>
+        <button class="icon-btn close-btn" id="closeSidebar" type="button" aria-label="收起房间列表">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="room-list" id="roomList"></div>
+      <form class="open-room" id="openRoomForm">
+        <label class="sr-only" for="openRoomInput">打开房间</label>
+        <input id="openRoomInput" name="room" placeholder="打开房间，如 main" maxlength="64" autocomplete="off" spellcheck="false">
+        <button class="btn ghost" type="submit">打开</button>
+      </form>
+      <div class="sidebar-foot">
+        <span class="mode-badge" id="modeBadge">连接中</span>
+        <button class="link-btn" id="authBtn" type="button" hidden>口令</button>
+      </div>
+    </aside>
+    <div class="backdrop" id="backdrop" hidden></div>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="openSidebar" type="button" aria-label="打开房间列表">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="room-title">
+          <h1 id="roomTitle"># 选择房间</h1>
+          <p id="roomMeta">消息按服务端序号排序</p>
+        </div>
+        <div class="conn" id="connState" data-state="idle" title="连接状态">
+          <span class="dot"></span>
+          <span id="connText">连接中</span>
+        </div>
+      </header>
+
+      <section class="messages" id="messages" aria-label="消息">
+        <div class="history-row">
+          <button class="load-more" id="loadMore" type="button" hidden>加载更早消息</button>
+        </div>
+        <div class="message-list" id="messageList"></div>
+        <div class="empty-state" id="emptyState">
+          <div class="empty-icon" aria-hidden="true">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5z"/></svg>
+          </div>
+          <p class="empty-title">还没有消息</p>
+          <p>在下方发第一条，或从左侧打开一个房间。</p>
+        </div>
+      </section>
+
+      <div class="new-pill" id="newPill" hidden>
+        <button type="button" id="jumpLatest">有新消息</button>
+      </div>
+
+      <div class="pending" id="pending" hidden></div>
+
+      <form class="composer" id="composer">
+        <button class="attach-btn" id="attach" type="button" aria-label="添加图片">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <input class="file-input" id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1">
+        <label class="sr-only" for="input">消息内容</label>
+        <textarea id="input" rows="1" maxlength="16000" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button class="send-btn" id="send" type="submit" aria-label="发送消息">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l16 8-16 8 4-8-4-8z"/></svg>
+        </button>
+      </form>
+    </main>
+  </div>
+
+  <div class="dialog-backdrop" id="authDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+      <h2 id="authTitle">输入访问口令</h2>
+      <p class="dialog-desc">口令只保存在本机浏览器，不会写进页面或仓库。</p>
+      <form id="authForm">
+        <label for="authInput">访问口令</label>
+        <input id="authInput" type="password" minlength="16" autocomplete="current-password" required>
+        <p class="form-error" id="authError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="authCancel" type="button">取消</button>
+          <button class="btn primary" type="submit">进入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="lightbox" id="lightbox" hidden>
+    <button class="lightbox-close" id="lightboxClose" type="button" aria-label="关闭大图">×</button>
+    <img id="lightboxImg" alt="图片大图">
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

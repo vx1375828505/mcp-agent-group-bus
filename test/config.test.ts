@@ -22,6 +22,11 @@ beforeEach(() => {
   vi.stubEnv("BUS_DEFAULT_AGENT", "");
   vi.stubEnv("BUS_TLS_CERT", "");
   vi.stubEnv("BUS_TLS_KEY", "");
+  vi.stubEnv("BUS_ATTACHMENT_DIR", "");
+  vi.stubEnv("BUS_ATTACHMENT_MAX_BYTES", "");
+  vi.stubEnv("BUS_ATTACHMENT_RETENTION_DAYS", "");
+  vi.stubEnv("BUS_ATTACHMENT_KEEP_ORIGINAL", "");
+  vi.stubEnv("BUS_PUBLIC_BASE_URL", "");
 });
 
 afterEach(() => {

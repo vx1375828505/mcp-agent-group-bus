@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import type { Server } from "node:http";
+import { AttachmentService } from "./attachments.js";
 import { loadConfig, requireStdioAgent } from "./config.js";
 import { MessageStore, openDatabase } from "./db.js";
 import { BusError } from "./errors.js";
@@ -12,7 +13,7 @@ import { SERVER_NAME, SERVER_VERSION } from "./mcp.js";
 import type { BusConfig, TransportKind } from "./types.js";
 
 function usage(): string {
-  return `Usage: node dist/cli.js [--transport stdio|http]
+  return `Usage: node dist/cli.js [--transport stdio|http] [--cleanup-attachments]
 
 Environment:
   BUS_AGENTS            JSON array of {id,name,token} (required)
@@ -27,6 +28,11 @@ Environment:
   BUS_DEFAULT_TOPIC     Default topic (default general)
   BUS_TLS_CERT          TLS certificate path (optional)
   BUS_TLS_KEY           TLS private key path (optional)
+  BUS_ATTACHMENT_DIR    Image directory (default ./data/attachments)
+  BUS_ATTACHMENT_MAX_BYTES  Max uploaded image bytes (default 10485760)
+  BUS_ATTACHMENT_RETENTION_DAYS  Cleanup retention (default 30)
+  BUS_ATTACHMENT_KEEP_ORIGINAL   Keep original images (default false)
+  BUS_PUBLIC_BASE_URL   Public origin used in attachment URLs (optional)
 
 HTTP headers:
   Authorization: Bearer <agent token>
@@ -34,10 +40,16 @@ HTTP headers:
 `;
 }
 
-function parseArgs(argv: string[]): { transport?: TransportKind; help: boolean; version: boolean } {
+function parseArgs(argv: string[]): {
+  transport?: TransportKind;
+  help: boolean;
+  version: boolean;
+  cleanupAttachments: boolean;
+} {
   let transport: TransportKind | undefined;
   let help = false;
   let version = false;
+  let cleanupAttachments = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -47,6 +59,10 @@ function parseArgs(argv: string[]): { transport?: TransportKind; help: boolean; 
     }
     if (arg === "--version" || arg === "-v") {
       version = true;
+      continue;
+    }
+    if (arg === "--cleanup-attachments") {
+      cleanupAttachments = true;
       continue;
     }
     if (arg === "--transport") {
@@ -69,7 +85,7 @@ function parseArgs(argv: string[]): { transport?: TransportKind; help: boolean; 
     throw new BusError("INVALID_ARGUMENT", `unknown argument: ${arg}`);
   }
 
-  return { transport, help, version };
+  return { transport, help, version, cleanupAttachments };
 }
 
 function loadTls(config: BusConfig): { key: Buffer; cert: Buffer } | undefined {
@@ -108,7 +124,19 @@ async function main(): Promise<void> {
   const config = loadConfig(args.transport);
   const db = openDatabase(config.dbPath);
   const store = new MessageStore(db);
-  const service = new MessageService(store, config);
+  const attachments = new AttachmentService(store, config);
+  const service = new MessageService(store, config, attachments);
+
+  if (args.cleanupAttachments) {
+    const result = attachments.cleanup();
+    log("info", "attachments_cleanup", {
+      retention_days: config.attachmentRetentionDays,
+      deleted: result.deleted,
+      freed_bytes: result.freed_bytes,
+    });
+    store.close();
+    return;
+  }
 
   const shutdown = (server?: Server) => {
     const done = () => {
@@ -121,6 +149,7 @@ async function main(): Promise<void> {
     };
     if (server) {
       server.close(done);
+      server.closeAllConnections();
       setTimeout(() => process.exit(1), 5000).unref();
     } else {
       done();
@@ -148,7 +177,7 @@ async function main(): Promise<void> {
   }
 
   const tls = loadTls(config);
-  const server = createBusHttpServer(config, service, tls);
+  const server = createBusHttpServer(config, service, tls, attachments);
   await listen(server, config);
   const displayHost = config.host === "0.0.0.0" ? "127.0.0.1" : config.host;
   log("info", "startup", {

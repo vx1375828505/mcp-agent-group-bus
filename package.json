@@ -1,6 +1,6 @@
 {
   "name": "mcp-agent-group-bus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Minimal MCP message bus for multi-agent group chat over stdio and Streamable HTTP.",
@@ -13,6 +13,7 @@
   },
   "files": [
     "dist",
+    "web",
     "README.md",
     "LICENSE",
     ".env.example",
@@ -23,11 +24,13 @@
     "start": "node dist/cli.js",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "cleanup:attachments": "node dist/cli.js --cleanup-attachments"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "better-sqlite3": "^13.2.0",
+    "sharp": "^0.34.5",
     "uuid": "^14.0.3",
     "zod": "^4.6.7"
   },

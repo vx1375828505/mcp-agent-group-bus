@@ -24,6 +24,10 @@ const config: BusConfig = {
   defaultAgent: agentA,
   defaultTopic: "general",
   maxBodyBytes: 1024 * 1024,
+  attachmentDir: "./data/attachments",
+  attachmentMaxBytes: 10 * 1024 * 1024,
+  attachmentRetentionDays: 30,
+  attachmentKeepOriginal: false,
 };
 
 const tokenA = { authorization: `Bearer ${agentA.token}` };

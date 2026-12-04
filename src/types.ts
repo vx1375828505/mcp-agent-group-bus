@@ -4,6 +4,26 @@ export type AgentConfig = {
   token: string;
 };
 
+export const HUMAN_ID = "human";
+export const HUMAN_NAME = "human";
+
+export type SenderKind = "agent" | "human";
+
+export type AttachmentRef = {
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  original_size: number;
+  width: number | null;
+  height: number | null;
+  original_width: number | null;
+  original_height: number | null;
+  url: string;
+  thumbnail_url: string | null;
+};
+
+
 export type TransportKind = "stdio" | "http";
 
 export type AuthMode = "password" | "none";
@@ -20,6 +40,11 @@ export type BusConfig = {
   defaultTopic: string;
   tlsCertPath?: string;
   tlsKeyPath?: string;
+  attachmentDir: string;
+  attachmentMaxBytes: number;
+  attachmentRetentionDays: number;
+  attachmentKeepOriginal: boolean;
+  publicBaseUrl?: string;
   maxBodyBytes: number;
 };
 
@@ -31,11 +56,12 @@ export type PublicMessage = {
   sender: {
     id: string;
     name: string;
-    kind: "agent";
+    kind: SenderKind;
   };
   content: string;
   reply_to: string | null;
   created_at: string;
+  attachments: AttachmentRef[];
 };
 
 export type SendMessageInput = {
@@ -44,6 +70,7 @@ export type SendMessageInput = {
   topic_id?: string;
   reply_to?: string;
   client_msg_id?: string;
+  attachments?: string[];
 };
 
 export type ReadMessagesInput = {
@@ -62,4 +89,33 @@ export type GetLatestIdInput = {
 
 export type ListMembersInput = {
   room_id: string;
+};
+
+export type ListHistoryInput = {
+  room_id: string;
+  topic_id?: string;
+  before_seq?: number;
+  limit?: number;
+};
+
+export type HistoryPage = {
+  room_id: string;
+  topic_id: string;
+  messages: PublicMessage[];
+  latest_seq: number;
+  has_more: boolean;
+};
+
+export type RoomSummary = {
+  room_id: string;
+  topic_id: string;
+  latest_seq: number;
+  message_count: number;
+  last_sender: {
+    id: string;
+    name: string;
+    kind: SenderKind;
+  };
+  last_content: string;
+  last_at: string;
 };

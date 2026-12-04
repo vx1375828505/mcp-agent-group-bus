@@ -1,0 +1,433 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import sharp from "sharp";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AttachmentService } from "../src/attachments.js";
+import { MessageStore, openDatabase } from "../src/db.js";
+import { createBusHttpServer } from "../src/http.js";
+import { MessageService } from "../src/service.js";
+import type { AgentConfig, BusConfig } from "../src/types.js";
+
+const agentA: AgentConfig = { id: "agent-a", name: "Agent A", token: "token-agent-a-000001" };
+const PASSWORD = "test-access-key-0123456789";
+
+const baseConfig: BusConfig = {
+  transport: "http",
+  authMode: "none",
+  host: "127.0.0.1",
+  port: 0,
+  dbPath: ":memory:",
+  accessKey: undefined,
+  agents: [agentA],
+  defaultAgent: agentA,
+  defaultTopic: "general",
+  maxBodyBytes: 1024 * 1024,
+  attachmentDir: "./data/attachments",
+  attachmentMaxBytes: 10 * 1024 * 1024,
+  attachmentRetentionDays: 30,
+  attachmentKeepOriginal: false,
+};
+
+let dir: string;
+let store: MessageStore | undefined;
+let attachments: AttachmentService | undefined;
+let service: MessageService | undefined;
+let server: Server | undefined;
+let baseUrl: string;
+
+function api(path: string, options: RequestInit = {}): Promise<Response> {
+  return fetch(`${baseUrl}${path}`, options);
+}
+
+async function postJson(path: string, body: unknown, headers: Record<string, string> = {}) {
+  return api(path, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+async function callTool(name: string, args: unknown, headers: Record<string, string> = {}) {
+  const response = await api("/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...headers,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  expect(response.status).toBe(200);
+  const payload = (await response.json()) as {
+    result: { structuredContent: Record<string, unknown> };
+  };
+  return payload.result.structuredContent;
+}
+
+async function startServer(overrides: Partial<BusConfig> = {}): Promise<void> {
+  dir = mkdtempSync(join(tmpdir(), "bus-ui-"));
+  const db = openDatabase(join(dir, "bus.db"));
+  store = new MessageStore(db);
+  const config: BusConfig = {
+    ...baseConfig,
+    ...overrides,
+    attachmentDir: overrides.attachmentDir ?? join(dir, "attachments"),
+  };
+  attachments = new AttachmentService(store, config);
+  service = new MessageService(store, config, attachments);
+  server = createBusHttpServer(config, service, undefined, attachments);
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("failed to bind test server");
+  baseUrl = `http://127.0.0.1:${address.port}`;
+}
+
+async function stopServer(): Promise<void> {
+  if (server) {
+    const active = server;
+    await new Promise<void>((resolve) => {
+      active.close(() => resolve());
+      active.closeAllConnections();
+    });
+    server = undefined;
+  }
+  store?.close();
+  store = undefined;
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = "";
+}
+
+class SseReader {
+  private reader: ReadableStreamDefaultReader<Uint8Array>;
+  private decoder = new TextDecoder();
+  private buffer = "";
+
+  constructor(response: Response) {
+    if (!response.body) throw new Error("missing SSE body");
+    this.reader = response.body.getReader();
+  }
+
+  async nextMessage(timeoutMs = 8000): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const index = this.buffer.indexOf("\n\n");
+      if (index !== -1) {
+        const block = this.buffer.slice(0, index);
+        this.buffer = this.buffer.slice(index + 2);
+        const message = parseSse(block);
+        if (message) return message;
+        continue;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("SSE timeout");
+      let timer: NodeJS.Timeout;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("SSE timeout")), remaining);
+      });
+      try {
+        const { done, value } = await Promise.race([this.reader.read(), timeout]);
+        if (done) throw new Error("SSE closed");
+        this.buffer += this.decoder.decode(value, { stream: true });
+      } finally {
+        clearTimeout(timer!);
+      }
+    }
+  }
+
+  close(): void {
+    void this.reader.cancel().catch(() => undefined);
+  }
+}
+
+function parseSse(block: string): Record<string, unknown> | null {
+  let event = "message";
+  const data: string[] = [];
+  for (const line of block.split("\n")) {
+    if (!line || line.startsWith(":")) continue;
+    const index = line.indexOf(":");
+    if (index === -1) continue;
+    const field = line.slice(0, index);
+    let value = line.slice(index + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") event = value;
+    if (field === "data") data.push(value);
+  }
+  if (event !== "message" || data.length === 0) return null;
+  return JSON.parse(data.join("\n")) as Record<string, unknown>;
+}
+
+async function openStream(afterSeq: number): Promise<{ reader: SseReader; controller: AbortController }> {
+  const controller = new AbortController();
+  const response = await fetch(`${baseUrl}/api/rooms/main/stream?after_seq=${afterSeq}`, {
+    headers: { accept: "text/event-stream" },
+    signal: controller.signal,
+  });
+  expect(response.status).toBe(200);
+  return { reader: new SseReader(response), controller };
+}
+
+async function makePhoto(width = 2400, height = 1600): Promise<Buffer> {
+  const raw = Buffer.alloc(width * height * 3);
+  for (let i = 0; i < raw.length; i += 1) raw[i] = Math.floor(Math.random() * 256);
+  return sharp(raw, { raw: { width, height, channels: 3 } }).jpeg({ quality: 90 }).toBuffer();
+}
+
+beforeEach(async () => {
+  await startServer();
+});
+
+afterEach(async () => {
+  await stopServer();
+});
+
+describe("web page", () => {
+  it("serves the page and its native assets under 200 KB uncompressed", async () => {
+    const page = await api("/");
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
+    const pageText = await page.text();
+    expect(pageText).toContain("Agent Bus");
+
+    const css = await api("/ui/style.css");
+    const js = await api("/ui/app.js");
+    expect(css.status).toBe(200);
+    expect(js.status).toBe(200);
+    const total = Buffer.byteLength(pageText) +
+      Buffer.byteLength(await css.text()) +
+      Buffer.byteLength(await js.text());
+    expect(total).toBeLessThan(200 * 1024);
+  });
+
+  it("paginates history with before_seq and exposes both human and agent senders", async () => {
+    for (let index = 1; index <= 5; index += 1) {
+      service!.sendMessage(agentA, { room_id: "main", content: `agent-${index}` });
+    }
+    const human = await postJson("/api/rooms/main/messages", {
+      content: "from human",
+      client_msg_id: "human-1",
+    });
+    expect(human.status).toBe(201);
+    const humanPayload = (await human.json()) as {
+      message: { sender: { kind: string; id: string } };
+    };
+    expect(humanPayload.message.sender).toEqual({ id: "human", name: "human", kind: "human" });
+
+    const latest = await api("/api/rooms/main/messages?limit=3");
+    const latestPayload = (await latest.json()) as {
+      messages: Array<{ sender: { kind: string } }>;
+      latest_seq: number;
+      has_more: boolean;
+    };
+    expect(latestPayload.messages).toHaveLength(3);
+    expect(latestPayload.latest_seq).toBe(6);
+    expect(latestPayload.has_more).toBe(true);
+    expect(latestPayload.messages.some((message) => message.sender.kind === "human")).toBe(true);
+
+    const older = await api("/api/rooms/main/messages?before_seq=4&limit=2");
+    const olderPayload = (await older.json()) as {
+      messages: Array<{ seq: number }>;
+      has_more: boolean;
+    };
+    expect(olderPayload.messages.map((message) => message.seq)).toEqual([2, 3]);
+    expect(olderPayload.has_more).toBe(true);
+  });
+
+  it("receives new messages over SSE", async () => {
+    const stream = await openStream(0);
+    try {
+      const posted = await postJson("/api/rooms/main/messages", { content: "stream me" });
+      expect(posted.status).toBe(201);
+      const message = await stream.reader.nextMessage();
+      expect(message.content).toBe("stream me");
+      expect(message.seq).toBe(1);
+    } finally {
+      stream.reader.close();
+      stream.controller.abort();
+    }
+  });
+
+  it("backfills missed messages when reconnecting with a cursor", async () => {
+    service!.sendMessage(agentA, { room_id: "main", content: "one" });
+    service!.sendMessage(agentA, { room_id: "main", content: "two" });
+    const first = await openStream(0);
+    const firstMessage = await first.reader.nextMessage();
+    expect(firstMessage.seq).toBe(1);
+    first.reader.close();
+    first.controller.abort();
+
+    service!.sendMessage(agentA, { room_id: "main", content: "three" });
+    const second = await openStream(1);
+    try {
+      const messageTwo = await second.reader.nextMessage();
+      const messageThree = await second.reader.nextMessage();
+      expect([messageTwo.seq, messageThree.seq]).toEqual([2, 3]);
+    } finally {
+      second.reader.close();
+      second.controller.abort();
+    }
+  });
+});
+
+describe("attachments", () => {
+  it("compresses a large photo, creates a small thumbnail, and returns references in messages", async () => {
+    const photo = await makePhoto();
+    const upload = await api("/api/rooms/main/attachments", {
+      method: "POST",
+      headers: { "content-type": "image/jpeg", "x-filename": encodeURIComponent("photo.jpg") },
+      body: photo,
+    });
+    expect(upload.status).toBe(201);
+    const uploaded = (await upload.json()) as {
+      attachment: {
+        id: string;
+        mime: string;
+        size: number;
+        original_size: number;
+        width: number;
+        height: number;
+        original_width: number;
+        original_height: number;
+        thumbnail_url: string;
+        url: string;
+      };
+    };
+    expect(uploaded.attachment.mime).toBe("image/webp");
+    expect(uploaded.attachment.original_size).toBe(photo.length);
+    expect(uploaded.attachment.size).toBeLessThan(photo.length);
+    expect(uploaded.attachment.width).toBeLessThanOrEqual(1600);
+    expect(uploaded.attachment.height).toBeLessThanOrEqual(1600);
+    expect(uploaded.attachment.original_width).toBe(2400);
+    expect(uploaded.attachment.original_height).toBe(1600);
+
+    const thumbnail = await api(uploaded.attachment.thumbnail_url);
+    expect(thumbnail.status).toBe(200);
+    expect(thumbnail.headers.get("content-type")).toBe("image/webp");
+    const thumbnailMeta = await sharp(Buffer.from(await thumbnail.arrayBuffer())).metadata();
+    expect(thumbnailMeta.width).toBeLessThanOrEqual(320);
+    expect(thumbnailMeta.height).toBeLessThanOrEqual(320);
+
+    const sent = await postJson("/api/rooms/main/messages", {
+      content: "with photo",
+      attachment_ids: [uploaded.attachment.id],
+    });
+    expect(sent.status).toBe(201);
+    const sentPayload = (await sent.json()) as {
+      message: { attachments: Array<{ id: string; url: string }> };
+    };
+    expect(sentPayload.message.attachments[0].id).toBe(uploaded.attachment.id);
+
+    const history = await api("/api/rooms/main/messages");
+    const historyPayload = (await history.json()) as {
+      messages: Array<{ attachments: Array<{ id: string }> }>;
+    };
+    expect(historyPayload.messages[0].attachments[0].id).toBe(uploaded.attachment.id);
+  });
+
+  it("accepts a server-local image path through the MCP send_message tool", async () => {
+    const photo = await makePhoto(800, 600);
+    const filePath = join(dir, "local.jpg");
+    writeFileSync(filePath, photo);
+    const sent = await callTool("send_message", {
+      room_id: "main",
+      content: "",
+      attachments: [filePath],
+    });
+    const message = sent.message as {
+      sender: { id: string };
+      attachments: Array<{ id: string; width: number }>;
+    };
+    expect(message.sender.id).toBe("agent-a");
+    expect(message.attachments).toHaveLength(1);
+    expect(message.attachments[0].width).toBeLessThanOrEqual(1600);
+  });
+
+  it("rejects oversized images, non-images, and corrupt image data", async () => {
+    await stopServer();
+    await startServer({ attachmentMaxBytes: 2048 });
+
+    const photo = await makePhoto(600, 400);
+    const oversized = await api("/api/rooms/main/attachments", {
+      method: "POST",
+      headers: { "content-type": "image/jpeg" },
+      body: photo,
+    });
+    expect(oversized.status).toBe(413);
+
+    const text = await api("/api/rooms/main/attachments", {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "not an image",
+    });
+    expect(text.status).toBe(415);
+
+    const corrupt = await api("/api/rooms/main/attachments", {
+      method: "POST",
+      headers: { "content-type": "image/png" },
+      body: Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.alloc(64, 1),
+      ]),
+    });
+    expect(corrupt.status).toBe(415);
+  });
+
+  it("cleans attachments older than the retention window and removes files", async () => {
+    const photo = await makePhoto(400, 300);
+    const upload = await api("/api/rooms/main/attachments", {
+      method: "POST",
+      headers: { "content-type": "image/jpeg" },
+      body: photo,
+    });
+    const uploaded = (await upload.json()) as { attachment: { id: string } };
+    const row = attachments!.find(uploaded.attachment.id)!;
+    const file = attachments!.filePath(row, "stored");
+    expect(existsSync(file)).toBe(true);
+
+    store!.raw
+      .prepare("UPDATE attachments SET created_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString(), row.id);
+
+    const result = attachments!.cleanup();
+    expect(result.deleted).toBe(1);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("supports password mode and cookie access for <img> requests", async () => {
+    await stopServer();
+    await startServer({ authMode: "password", accessKey: PASSWORD });
+
+    const denied = await api("/api/rooms");
+    expect(denied.status).toBe(401);
+
+    const allowed = await api("/api/rooms", {
+      headers: { "x-bus-access-key": PASSWORD },
+    });
+    expect(allowed.status).toBe(200);
+    const cookie = allowed.headers.get("set-cookie")?.split(";")[0];
+    expect(cookie).toBeTruthy();
+
+    const photo = await makePhoto(300, 200);
+    const upload = await api("/api/rooms/main/attachments", {
+      method: "POST",
+      headers: {
+        "content-type": "image/jpeg",
+        "x-bus-access-key": PASSWORD,
+      },
+      body: photo,
+    });
+    expect(upload.status).toBe(201);
+    const uploaded = (await upload.json()) as { attachment: { url: string } };
+
+    const image = await api(uploaded.attachment.url, { headers: { cookie: cookie! } });
+    expect(image.status).toBe(200);
+    expect(image.headers.get("content-type")).toBe("image/webp");
+  });
+});

@@ -31,6 +31,10 @@ beforeEach(() => {
     defaultAgent: agentA,
     defaultTopic: "general",
     maxBodyBytes: 1024 * 1024,
+    attachmentDir: join(dir, "attachments"),
+    attachmentMaxBytes: 10 * 1024 * 1024,
+    attachmentRetentionDays: 30,
+    attachmentKeepOriginal: false,
   };
   service = new MessageService(store, config);
 });

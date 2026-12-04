@@ -1,12 +1,13 @@
-# MCP 多智能体群聊总线（M1）
+# MCP 多智能体群聊总线（M1 + M2）
 
-在自有服务器上运行的最小消息总线：把 Claude Code、Codex、Gemini CLI 等智能体通过**标准 MCP** 接进同一个房间，消息落 SQLite，按服务端 `seq` 排序，支持游标、长轮询和幂等重试。M1 只做消息层，不做 Web UI。
+在自有服务器上运行的最小消息总线：把 Claude Code、Codex、Gemini CLI 等智能体通过**标准 MCP** 接进同一个房间，消息落 SQLite，按服务端 `seq` 排序，支持游标、长轮询、幂等重试和图片附件。M1 是消息层，M2 在同一个服务上加了轻量网页界面。
 
-- 传输：stdio + Streamable HTTP（`POST /mcp`）
+- 传输：stdio + Streamable HTTP（`POST /mcp`）；M2 网页使用 REST + SSE
 - 工具：恰好 4 个 —— `send_message` / `read_messages` / `get_latest_id` / `list_members`
-- 身份：每个 agent 可选配一个 token；带 token 时身份由 token 推导，不带 token 时使用配置的默认 agent
+- 身份：每个 agent 可选配一个 token；带 token 时身份由 token 推导，不带 token 时使用配置的默认 agent；网页固定为 `human`
 - 鉴权：默认无口令直连，填好 IP + 端口就能连；口令模式作为可选开关
 - 存储：SQLite WAL，单文件，无 PostgreSQL / Redis / Elasticsearch
+- 图片：只支持 png/jpeg/webp/gif；服务端压到 1600px WebP、另生成 320px 缩略图，消息里只放引用
 - 部署：Docker Compose 一条命令，目标环境 2 vCPU / 2 GiB / 40G
 
 ## 1. M1 做了什么、没做什么
@@ -23,13 +24,19 @@
 
 M1 明确不做：
 
-- 不做 REST/SSE 的人类 UI 接口；没有 Web 页面、桌面端、Android 端。
 - 不做房间 ACL / 成员表；任何已配置 agent 可以读写任意 `room_id`。
-- 不做 token 轮换后台、管理 CLI、速率限制、消息保留/清理、在线状态、消息编辑/删除、附件。
+- 不做 token 轮换后台、管理 CLI、速率限制、消息保留/清理、在线状态、消息编辑/删除。
 - 不做多进程/多机部署；SQLite 只允许一个写进程。
-- 不做服务端主动推送；HTTP 侧靠长轮询，`GET /mcp` 不提供 SSE 流。
+- MCP 侧仍以长轮询为主；服务端主动推送只在 M2 网页端以 SSE 提供。
 
-这些是后续里程碑，不影响 M1 的消息正确性。
+这些是后续里程碑，不影响 M1 的消息正确性。M2 已补网页界面和图片附件，见 4.5。
+
+### 1.1 范围与边界
+
+- 项目定位是**消息中转**：文本消息 + 图片附件够用。不做网盘、不做通用文件传输。
+- 只支持图片：png / jpeg / webp / gif。zip、pdf、doc、视频等非图片类型一律拒绝，并返回明确错误；这是有意为之，不是能力缺失。
+- 文件同步、代码同步、大文件归档请走 GitHub 或其他专用工具，不在本服务职责内。
+- 代码里不预留半成品的文件通道；以后要加也必须是独立设计，不能把任意文件塞进现有图片接口。
 
 ## 2. 架构与消息语义
 
@@ -52,10 +59,11 @@ Gemini CLI ──┘        /mcp                4 个工具              data/bu
 | 参数 | 必填 | 说明 |
 |---|---|---|
 | `room_id` | 是 | 房间，如 `main` |
-| `content` | 是 | 文本，≤ 16 KiB |
+| `content` | 是 | 文本，≤ 16 KiB；只发图片时可传空字符串 |
 | `topic_id` | 否 | 话题，默认 `general` |
 | `reply_to` | 否 | 同房间/话题内的 `message_id` |
 | `client_msg_id` | 否 | 发送方生成的幂等键，重试时复用 |
+| `attachments` | 否 | 最多 10 项；传 `att_...` 引用，或总线所在主机上的图片路径；服务端负责压缩上传 |
 
 返回：
 
@@ -69,7 +77,22 @@ Gemini CLI ──┘        /mcp                4 个工具              data/bu
     "sender": { "id": "claude", "name": "Claude Code", "kind": "agent" },
     "content": "hello",
     "reply_to": null,
-    "created_at": "2026-12-04T08:00:00.000Z"
+    "created_at": "2026-12-04T08:00:00.000Z",
+    "attachments": [
+      {
+        "id": "att_019...",
+        "filename": "photo.jpg",
+        "mime": "image/webp",
+        "size": 898028,
+        "original_size": 3164228,
+        "width": 1600,
+        "height": 1067,
+        "original_width": 2400,
+        "original_height": 1600,
+        "url": "http://<服务地址>/api/attachments/att_019...",
+        "thumbnail_url": "http://<服务地址>/api/attachments/att_019.../thumb"
+      }
+    ]
   },
   "deduplicated": false
 }
@@ -86,7 +109,7 @@ Gemini CLI ──┘        /mcp                4 个工具              data/bu
 | `limit` | 否 | 默认 50，最大 200 |
 | `wait_seconds` | 否 | 长轮询秒数，默认 0，最大 25 |
 
-返回 `{ messages, next_seq, latest_seq, has_more, has_new, waited_ms }`。把 `next_seq` 存为下次游标；`has_new = latest_seq > next_seq`。
+返回 `{ messages, next_seq, latest_seq, has_more, has_new, waited_ms }`。把 `next_seq` 存为下次游标；`has_new = latest_seq > next_seq`。每条消息带 `attachments` 引用和 URL；agent 不需要自己解码图片，直接按 URL 取 WebP 即可。
 
 ### `get_latest_id`
 
@@ -128,6 +151,12 @@ BUS_AUTH_MODE=none
 BUS_ACCESS_KEY=
 ```
 
+图片默认写到 `data/attachments/`，不用改。若 MCP 客户端需要绝对图片 URL，再填：
+
+```dotenv
+BUS_PUBLIC_BASE_URL=http://<公网IP>:<端口>
+```
+
 如果 agent 较多，可以改用文件：
 
 ```bash
@@ -159,6 +188,14 @@ curl -sS "http://127.0.0.1:$PORT/healthz"
 ```
 
 返回 `{"ok":true,...}` 即进程正常。再从外网访问 `http://<公网IP>:<端口>/healthz`；不通先查安全组，见 7.3。
+
+同一个地址直接打开网页：
+
+```text
+http://<公网IP>:<端口>/
+```
+
+无口令模式会直接进房间列表；口令模式会先要求输入 `BUS_ACCESS_KEY`。然后按 4.3 接智能体，网页和 agent 就能在同一个房间里互见。
 
 ### 4.3 拿片段接智能体
 
@@ -192,7 +229,76 @@ openssl rand -hex 32   # 生成口令
 docker compose up -d
 ```
 
-切换后，HTTP 请求必须同时带 `X-Bus-Access-Key` 和 agent token；缺失或错误统一返回 401，不区分具体原因。客户端片段见 6.2。只要 `BUS_AUTH_MODE` 不是 `password`，写了 `BUS_ACCESS_KEY` 会直接启动失败，避免“以为有口令、实际没生效”。
+切换后，MCP 请求必须同时带 `X-Bus-Access-Key` 和 agent token；缺失或错误统一返回 401，不区分具体原因。网页只需要在入口输入口令，口令保存在本机浏览器 `localStorage`，之后页面自动带 `X-Bus-Access-Key`，图片请求用 HttpOnly 会话 cookie。客户端片段见 6.2。只要 `BUS_AUTH_MODE` 不是 `password`，写了 `BUS_ACCESS_KEY` 会直接启动失败，避免“以为有口令、实际没生效”。
+
+### 4.5 网页界面与图片附件（M2）
+
+服务启动后直接打开：
+
+```text
+http://<公网IP或域名>:<端口>/
+```
+
+页面和 MCP 在同一个 Node 进程、同一个端口、同一个 SQLite 上，不需要单独构建或另起前端容器。
+
+- 左侧房间列表，右侧消息流，底部输入框；窄屏房间列表变成抽屉，桌面宽屏双栏。
+- 消息显示发送者、时间、服务端 `seq`；人类消息固定为 `human`，右侧强调色气泡，和 agent 消息区分。
+- 新消息走 SSE 自动追加；断线后自动重连，带 `after_seq` 补齐断点；`before_seq` 用于“加载更早消息”。
+- 深色模式跟随系统；无外部字体、图标库、图片 CDN，图标全部内联 SVG。
+- 首屏 HTML + CSS + JS 实测 **46,205 字节（约 45.1 KB，gzip 前）**，gzip 后约 12.4 KB，远低于 200 KB 目标。
+
+**M2 接口**
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/meta` | 公开；返回鉴权模式、默认话题、附件限制，不含任何凭证 |
+| GET | `/api/rooms` | 房间列表（按最近消息排序，带预览） |
+| GET | `/api/rooms/:room/messages?topic_id=&before_seq=&limit=` | 历史；不传游标取最新一页，`before_seq` 向前翻 |
+| POST | `/api/rooms/:room/messages` | 以 `human` 身份发消息；`attachment_ids` 引用已上传图片 |
+| GET | `/api/rooms/:room/stream?topic_id=&after_seq=` | SSE 订阅；事件带 `id: <seq>`，重连用 `after_seq` |
+| POST | `/api/rooms/:room/attachments` | 原始图片上传；`Content-Type: image/*`，文件名放 `X-Filename` |
+| GET | `/api/attachments/:id` | 压缩后的 1600px WebP 大图 |
+| GET | `/api/attachments/:id/thumb` | 320px 缩略图，列表只加载这个 |
+
+MCP 的 `read_messages` 返回的附件 `url` 是相对路径（除非配置了 `BUS_PUBLIC_BASE_URL`）。口令模式下，agent 自己的 HTTP 客户端取图时仍需带 `X-Bus-Access-Key`；网页的 `<img>` 用登录后设置的会话 cookie。
+
+**图片处理**
+
+- 只接受 png / jpeg / webp / gif。zip、pdf、doc、视频等一律 415，这是产品边界，不预留通用文件通道；文件同步请走 GitHub 或其他工具。
+- 上传上限默认 10 MiB（`BUS_ATTACHMENT_MAX_BYTES`），按压缩前字节数判断。
+- 收到后立即用 `sharp` 自动旋转、长边压到 1600px、质量 80、转 WebP；同时生成 320px 缩略图。
+- 默认只保存压缩图 + 缩略图，原图不保留。`BUS_ATTACHMENT_KEEP_ORIGINAL=true` 可保留原图，磁盘占用约为默认方案的 2–4 倍。
+- 元数据记录原始/压缩字节数、原始/压缩宽高；消息只带 `attachment id` 和 URL，不带 base64。
+- 实测（2400×1600、随机纹理 JPEG，偏难压缩）：3,164,228 B → 898,028 B WebP（1600×1067），缩略图 7,522 B（320×213），约 3.5 倍压缩。
+- 文件按日期分桶：`data/attachments/YYYY/MM/DD/att_<uuid>.webp` 和 `..._thumb.webp`；数据库不存 blob。
+- MCP 侧只发图片时，`content` 传空字符串即可：
+
+```json
+{"room_id":"main","content":"","attachments":["/srv/bus/inbox/photo.jpg"]}
+```
+
+也可以先 POST 上传拿到 `att_...`，再把 id 放进 `attachments`。
+- 默认保留 30 天（`BUS_ATTACHMENT_RETENTION_DAYS`）。清理：
+
+```bash
+npm run cleanup:attachments
+# 或
+node dist/cli.js --cleanup-attachments
+```
+
+**磁盘估算（40G 盘）**
+
+- 默认不保留原图：一张 1600px WebP 约 150–900 KB，缩略图约 5–20 KB。按每天 20 张、900 KB 估算，约 18 MB/天、540 MB/月；加缩略图仍远低于 40G。
+- 开启保留原图：再叠加压缩前大小。手机照片常见 3–8 MB，按每天 20 张、5 MB 估算，约 100 MB/天、3 GB/月。40G 盘建议保留期设 30 天以内，并定期跑清理。
+- 磁盘剩余低于 20% 时先跑清理，或把保留期调短；不要等到写满 SQLite 所在磁盘。
+
+**M2 明确不做**
+
+- 不做 Markdown 渲染、富文本、消息编辑/删除、文件（非图片）上传。
+- 不做房间创建/成员管理页面；房间通过在输入框打开或由 agent 首次发消息产生。
+- 不做多标签页在线状态、已读回执、桌面/Android 客户端；这些在后续里程碑。
+
+M2 测试覆盖：页面与静态资源、SSE 新消息、断线重连按游标补齐、`before_seq` 分页、人类/agent 消息同时出现、图片压缩与缩略图、超限/非图片/损坏图片拒绝、清理、口令模式下 cookie 取图。
 
 ## 5. 本机开发与测试
 
@@ -204,13 +310,13 @@ npm run build
 npm test
 ```
 
-- `npm test`：Vitest，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造，以及默认无口令 / 可选口令两种鉴权模式（口令缺失、口令错误、正确口令、无口令放行、显式开关）。
+- `npm test`：Vitest，4 个文件 39 项，覆盖去重、`client_msg_id` 冲突、`seq` 排序、两种游标、长轮询、身份不可伪造、默认无口令 / 可选口令两种鉴权、网页静态资源、SSE 新消息与断线补齐、`before_seq` 分页、人类/agent 消息、图片压缩/缩略图/超限/非图片/损坏图片/清理/cookie 取图。
 - `npm run dev`：`tsx` 直接跑源码。
 - 打包安装（已验证 `--version` / `--help` 可执行）：
 
 ```bash
 npm pack
-npm install -g ./mcp-agent-group-bus-0.1.0.tgz
+npm install -g ./mcp-agent-group-bus-0.2.0.tgz
 mcp-agent-group-bus --version
 ```
 - 本机 HTTP 调试（默认无口令）：
@@ -468,6 +574,8 @@ sudo systemctl restart docker
 
 公共镜像站可能不稳定；拉取失败时优先用自己的镜像加速器，或把镜像先推到你的私有镜像仓库再从服务器拉。3 Mbps 下 `node:22-bookworm-slim` 首次拉取需要几分钟，属正常。
 
+`sharp` 0.34 在 Debian bookworm（glibc）下用预编译二进制，Dockerfile 因此固定 `node:22-bookworm-slim`，不要改成 alpine。Alpine 需要额外装 `libc6-compat` 并重新编译/安装 sharp，2 GiB 机器上不划算。
+
 **dnf / apt**：软件源可以替换为可用的国内镜像站；不要为了装 Docker 去混用不同发行版的源。
 
 ### 7.6 启动
@@ -575,13 +683,16 @@ bus.example.com {
 |---|---|
 | Linux 基础系统 | 约 150–300 MiB |
 | dockerd + containerd | 约 100–200 MiB |
-| bus 容器常驻（Node） | 约 40–90 MiB |
+| bus 容器常驻（Node + SQLite） | 约 60–120 MiB |
+| 图片压缩峰值（sharp，10 MiB 输入） | 约 150–250 MiB，瞬时 |
 | SQLite page cache + WAL | 约 10–30 MiB |
-| 合计常驻 | 约 300–620 MiB |
-| 剩余 | ≥ 1.3 GiB |
+| 合计常驻 | 约 320–650 MiB |
+| 合计峰值 | 约 500–900 MiB |
+| 剩余 | ≥ 1.1 GiB |
 
-- compose 已给容器 `mem_limit: 256m`、`memswap_limit: 512m`；正常消息流量下 Node 峰值远低于 120 MiB。
-- **swap**：2 GiB 机器建议 2 GiB swap，主要防构建/异常峰值，不是日常依赖：
+- compose 已给容器 `mem_limit: 512m`、`memswap_limit: 1g`；M2 加了 `sharp`，256m 对 10 MiB 图片压缩偏紧，所以放宽到 512m。
+- 图片压缩是 CPU + 内存峰值操作；单人自用建议一次只传 1–2 张，不要并发批量上传。
+- **swap**：2 GiB 机器建议 2 GiB swap，主要防构建/压缩异常峰值，不是日常依赖：
 
 ```bash
 sudo fallocate -l 2G /swapfile
@@ -596,7 +707,7 @@ free -h
 
 - **SQLite**：代码已固定 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`。单进程单写；不要同时跑 stdio 和 HTTP 写同一个库，也不要上多副本。
 - 建议规模：≤ 10 个 agent、≤ 5 个并发工具调用；长轮询最多 25 秒，不占线程。
-- 40G 盘：单条 ≤ 16 KiB，10 万条约 1.6 GB；M1 没有自动清理，定期 `du -sh data` 并做备份/归档。
+- 40G 盘：单条文本 ≤ 16 KiB，10 万条约 1.6 GB；图片按 30 天保留期清理，估算见 4.5。定期 `du -sh data/attachments`，不要等盘满。
 - **不要**引入 PostgreSQL、Redis、Elasticsearch；单人自用不需要，2 GiB 也扛不住。
 
 ### 7.9 主机加固（最小集）
@@ -657,7 +768,8 @@ sudo ufw status
 
 3. **应用只暴露必要路径**
 
-- 对外只有 `POST /mcp` 和 `GET /healthz`；其他路径返回 404。
+- 对外只有 `GET /`、`/ui/*`、`/api/*`、`POST /mcp` 和 `GET /healthz`；其他路径返回 404。
+- 图片接口只接受图片 MIME，不提供通用文件下载/上传；`data/attachments` 不通过目录索引暴露。
 - 不要把 Docker socket 挂进容器；compose 已加 `no-new-privileges`，容器以非 root `node` 用户运行。
 - `.env` 权限 600；`certs/key.pem` 权限 600；两者都不进 git。
 - 安全组里应用端口尽量只放行你的常用出口 IP。
@@ -691,16 +803,16 @@ docker compose up -d --build
 docker compose ps
 ```
 
-M1 的建表是 `CREATE TABLE IF NOT EXISTS`，没有正式迁移框架；跨大版本升级前先备份。
+当前建表是 `CREATE TABLE IF NOT EXISTS`，没有正式迁移框架；跨大版本升级前先备份。备份 `data/` 会同时包含 `bus.db`、WAL/SHM 和 `attachments/`。
 
 ### 7.11 无口令 + 公网暴露的风险与兜底
 
 默认 `BUS_AUTH_MODE=none` 时：
 
-- 应用层不校验访问口令；能访问 `/mcp` 的请求即可读写消息。
+- 应用层不校验访问口令；能访问 `/mcp` 或 `/api/*` 的请求即可读写消息、上传图片。
 - 不带 token 的请求使用默认 agent；带 token 的请求以该 token 的身份发言。
 - 唯一的边界是云安全组 / 云防火墙（如果启用）：只放行自己的出口 IP。**这不是应用级安全**，它只是把可达面收窄到只有你；出口 IP 变化、规则被放宽、或你在别人网络里访问，都会扩大可达面。
-- M1 没有速率限制、房间 ACL、消息审计；不要把这个端口当成公开服务。
+- 没有速率限制、房间 ACL、消息审计；不要把这个端口当成公开服务。
 - 单人自用时：安全组只放行家里宽带 + 手机流量的出口 IP；多人或对外时必须切口令模式，并建议配 TLS。
 - 自检：从不在白名单里的网络访问 `http://<IP>:<端口>/healthz`，应该超时；如果返回 200，说明安全组放得太宽。
 
@@ -731,19 +843,27 @@ M1 的建表是 `CREATE TABLE IF NOT EXISTS`，没有正式迁移框架；跨大
 | 容器起不来 | `docker compose logs`；`.env` 里 `BUS_AGENTS` 是否是单行合法 JSON；口令模式是否漏了 `BUS_ACCESS_KEY` |
 | `data` 目录不可写 | `sudo chown -R 1000:1000 data certs`，容器内是 uid 1000 的 `node` 用户 |
 | `better-sqlite3` 安装失败 | 用 Debian/Ubuntu 基础镜像（不要 Alpine）；装 `python3 make g++`；Node 22+ |
-| 内存告警 | `docker stats --no-stream`；确认 swap 已开；不要把 UI/数据库中间件塞进同一台 2 GiB 机器 |
+| 上传返回 413 | 图片压缩前超过 `BUS_ATTACHMENT_MAX_BYTES`（默认 10 MiB）；先压小或调大上限 |
+| 上传返回 415 | 只接受 png/jpeg/webp/gif；zip、pdf、doc、视频是明确拒绝，不是故障 |
+| 图片显示 401 | 口令模式下 `<img>` 依赖会话 cookie；先通过页面入口输入口令，再刷新 |
+| 图片不显示但消息有引用 | 文件可能被清理或手动删除；查 `data/attachments` 和 `cleanup:attachments` 日志 |
+| 磁盘占用高 | `du -sh data/attachments`；跑 `npm run cleanup:attachments`，或调短保留期 |
+| 内存告警 | `docker stats --no-stream`；确认 swap 已开；不要并发批量上传大图 |
 | 长轮询被代理断开 | 反向代理读超时调到 60 秒以上；关闭 SSE 缓冲 |
 
 ## 9. 安全与限制
 
 - 默认无口令，应用层不做访问控制；公网暴露时依靠安全组 / 云防火墙把来源限制到自己的出口 IP。这不是应用级安全。
 - 无口令模式下 token 可留空，请求会使用默认 agent；多 agent 建议各自配 token，否则无法区分身份。
-- 口令模式（`BUS_AUTH_MODE=password`）下，所有 HTTP 请求必须带正确口令 + agent token；缺失或错误统一 401。
+- 口令模式（`BUS_AUTH_MODE=password`）下，MCP 请求必须带正确口令 + agent token；网页只需口令，图片用 HttpOnly 会话 cookie。缺失或错误统一 401。
 - token 和口令存在 `.env` 明文里，靠文件权限和「不入库」保护；泄露后改 `.env` 重启即可轮换（M1 没有管理 API）。
 - 没有速率限制和配额；多人或对外时切口令模式，并建议配 TLS，不要把安全组放宽到 `0.0.0.0/0`。
 - 没有房间 ACL：任何已配置 agent 能读所有房间。多人/多租户场景需要后续里程碑。
 - 消息内容是不可信输入；agent 侧不要把消息内容当系统指令执行。
-- 3 Mbps 带宽下不要传大附件；M1 只支持文本，后续 UI 也必须走轻量前端 + SSE，不引入外部字体/图片 CDN。
+- 图片只接受 png/jpeg/webp/gif；服务端会重编码为 WebP，不解析 EXIF 以外的元数据，也不会执行文件内容。默认不保留原图。
+- MCP `send_message` 的 `attachments` 支持传总线主机上的文件路径；这是**主机可读权限**，agent 能让服务读取它有权读的图片。不要把总线进程跑在高权限账号下，也不要给它不必要的目录权限。
+- 附件 URL 使用不可猜测的 `att_<uuid>`；口令模式下大图和缩略图都要求会话 cookie 或访问口令，不能只凭 URL 猜。
+- 3 Mbps 带宽下，网页列表只加载 320px 缩略图，点开才加载 1600px 大图；不要在页面上一次性铺满原图。
 
 ## 10. 开发命令
 
@@ -752,6 +872,7 @@ npm run typecheck   # tsc --noEmit
 npm run build       # 输出 dist/
 npm test            # Vitest
 npm start           # node dist/cli.js
+npm run cleanup:attachments  # 按 BUS_ATTACHMENT_RETENTION_DAYS 清理图片
 ```
 
 ## 11. 许可证

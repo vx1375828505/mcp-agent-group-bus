@@ -3,6 +3,9 @@ export type ErrorCode =
   | "UNAUTHORIZED"
   | "MESSAGE_NOT_FOUND"
   | "CLIENT_MSG_ID_CONFLICT"
+  | "ATTACHMENT_TOO_LARGE"
+  | "UNSUPPORTED_MEDIA_TYPE"
+  | "NOT_FOUND"
   | "INTERNAL";
 
 export class BusError extends Error {

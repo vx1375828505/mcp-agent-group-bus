@@ -1,20 +1,32 @@
 import { v7 as uuidv7 } from "uuid";
 import { validateSlug } from "./config.js";
-import { MessageStore, toPublicMessage } from "./db.js";
+import { MessageStore, senderKind, toPublicMessage } from "./db.js";
 import type { MessageRow } from "./db.js";
+import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
+import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
   BusConfig,
   GetLatestIdInput,
+  HistoryPage,
+  ListHistoryInput,
   ListMembersInput,
   PublicMessage,
   ReadMessagesInput,
+  RoomSummary,
   SendMessageInput,
 } from "./types.js";
 
 const MAX_CONTENT_BYTES = 16 * 1024;
 const MAX_ID_LENGTH = 128;
+const MAX_ATTACHMENTS = 10;
+
+export const HUMAN_AGENT: AgentConfig = {
+  id: HUMAN_ID,
+  name: HUMAN_NAME,
+  token: "",
+};
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -48,6 +60,14 @@ function asCursor(value: number | undefined): number {
   return value;
 }
 
+function asBeforeSeq(value: number | undefined): number | null {
+  if (value === undefined) return null;
+  if (!Number.isInteger(value) || value < 0) {
+    throw new BusError("INVALID_ARGUMENT", "before_seq must be a non-negative integer");
+  }
+  return value;
+}
+
 function asId(value: string | undefined, field: string): string | undefined {
   if (value === undefined) return undefined;
   if (!value || value.length > MAX_ID_LENGTH) {
@@ -59,21 +79,56 @@ function asId(value: string | undefined, field: string): string | undefined {
 export class MessageService {
   private readonly store: MessageStore;
   private readonly config: BusConfig;
+  private readonly attachments?: AttachmentService;
 
-  constructor(store: MessageStore, config: BusConfig) {
+  constructor(store: MessageStore, config: BusConfig, attachments?: AttachmentService) {
     this.store = store;
     this.config = config;
+    this.attachments = attachments;
+  }
+
+  async prepareAttachments(roomId: string, refs: string[] | undefined): Promise<string[]> {
+    if (!refs || refs.length === 0) return [];
+    if (!this.attachments) {
+      throw new BusError("INVALID_ARGUMENT", "attachments are not enabled on this server");
+    }
+    if (refs.length > MAX_ATTACHMENTS) {
+      throw new BusError("INVALID_ARGUMENT", `at most ${MAX_ATTACHMENTS} attachments per message`);
+    }
+    const validRoom = validateSlug(roomId, "room_id");
+    return this.attachments.resolveRefs(validRoom, refs);
   }
 
   sendMessage(agent: AgentConfig, input: SendMessageInput): {
     message: PublicMessage;
     deduplicated: boolean;
   } {
+    return this.send(agent, input);
+  }
+
+  sendHumanMessage(input: SendMessageInput): {
+    message: PublicMessage;
+    deduplicated: boolean;
+  } {
+    return this.send(HUMAN_AGENT, input);
+  }
+
+  private send(sender: AgentConfig, input: SendMessageInput): {
+    message: PublicMessage;
+    deduplicated: boolean;
+  } {
     const roomId = validateSlug(input.room_id, "room_id");
     const topicId = asTopic(input.topic_id, this.config.defaultTopic);
-    const content = input.content;
-    if (typeof content !== "string" || content.trim().length === 0) {
-      throw new BusError("INVALID_ARGUMENT", "content must be a non-empty string");
+    const content = input.content ?? "";
+    const attachmentIds = [...new Set(input.attachments ?? [])];
+    if (attachmentIds.length > MAX_ATTACHMENTS) {
+      throw new BusError("INVALID_ARGUMENT", `at most ${MAX_ATTACHMENTS} attachments per message`);
+    }
+    if (typeof content !== "string") {
+      throw new BusError("INVALID_ARGUMENT", "content must be a string");
+    }
+    if (content.trim().length === 0 && attachmentIds.length === 0) {
+      throw new BusError("INVALID_ARGUMENT", "content or at least one attachment is required");
     }
     if (Buffer.byteLength(content, "utf8") > MAX_CONTENT_BYTES) {
       throw new BusError("INVALID_ARGUMENT", `content must be <= ${MAX_CONTENT_BYTES} bytes`);
@@ -93,9 +148,16 @@ export class MessageService {
     }
 
     if (clientMsgId) {
-      const existing = this.store.findByClientMsgId(agent.id, clientMsgId);
+      const existing = this.store.findByClientMsgId(sender.id, clientMsgId);
       if (existing) {
-        return this.resolveDuplicate(existing, { roomId, topicId, content, replyTo, clientMsgId });
+        return this.resolveDuplicate(existing, {
+          roomId,
+          topicId,
+          content,
+          replyTo,
+          clientMsgId,
+          attachmentIds,
+        });
       }
     }
 
@@ -103,19 +165,27 @@ export class MessageService {
       messageId: `msg_${uuidv7()}`,
       roomId,
       topicId,
-      senderId: agent.id,
-      senderName: agent.name,
+      senderId: sender.id,
+      senderName: sender.name,
       content,
       replyTo,
       clientMsgId,
       createdAt: new Date().toISOString(),
+      attachmentIds,
     });
 
     if (deduplicated) {
-      return this.resolveDuplicate(row, { roomId, topicId, content, replyTo, clientMsgId });
+      return this.resolveDuplicate(row, {
+        roomId,
+        topicId,
+        content,
+        replyTo,
+        clientMsgId,
+        attachmentIds,
+      });
     }
 
-    return { message: toPublicMessage(row), deduplicated: false };
+    return { message: this.toMessage(row), deduplicated: false };
   }
 
   private resolveDuplicate(
@@ -126,14 +196,18 @@ export class MessageService {
       content: string;
       replyTo: string | null;
       clientMsgId: string | null;
+      attachmentIds: string[];
     },
   ): { message: PublicMessage; deduplicated: boolean } {
+    const existingAttachments = this.store.listAttachmentIds(row.message_id);
     const same =
       row.room_id === input.roomId &&
       row.topic_id === input.topicId &&
       row.content === input.content &&
       row.reply_to === input.replyTo &&
-      row.client_msg_id === input.clientMsgId;
+      row.client_msg_id === input.clientMsgId &&
+      existingAttachments.length === input.attachmentIds.length &&
+      existingAttachments.every((id, index) => id === input.attachmentIds[index]);
 
     if (!same) {
       throw new BusError(
@@ -142,7 +216,11 @@ export class MessageService {
         409,
       );
     }
-    return { message: toPublicMessage(row), deduplicated: true };
+    return { message: this.toMessage(row), deduplicated: true };
+  }
+
+  private toMessage(row: MessageRow): PublicMessage {
+    return toPublicMessage(row, this.attachments?.listForMessage(row.message_id) ?? []);
   }
 
   async readMessages(agent: AgentConfig, input: ReadMessagesInput): Promise<{
@@ -188,13 +266,47 @@ export class MessageService {
     const nextSeq = page.length > 0 ? page[page.length - 1].seq : cursor;
 
     return {
-      messages: page.map(toPublicMessage),
+      messages: page.map((row) => this.toMessage(row)),
       next_seq: nextSeq,
       latest_seq: latestSeq,
       has_more: hasMore,
       has_new: latestSeq > nextSeq,
       waited_ms: Date.now() - startedAt,
     };
+  }
+
+  listHistory(input: ListHistoryInput): HistoryPage {
+    const roomId = validateSlug(input.room_id, "room_id");
+    const topicId = asTopic(input.topic_id, this.config.defaultTopic);
+    const limit = asLimit(input.limit);
+    const beforeSeq = asBeforeSeq(input.before_seq);
+    const rows = this.store.listRecent(roomId, topicId, beforeSeq, limit + 1);
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(1) : rows;
+    const latest = this.store.getLatest(roomId, topicId);
+    return {
+      room_id: roomId,
+      topic_id: topicId,
+      messages: page.map((row) => this.toMessage(row)),
+      latest_seq: latest?.seq ?? 0,
+      has_more: hasMore,
+    };
+  }
+
+  listRooms(): RoomSummary[] {
+    return this.store.listRooms().map((row) => ({
+      room_id: row.room_id,
+      topic_id: row.topic_id,
+      latest_seq: row.latest_seq,
+      message_count: row.message_count,
+      last_sender: {
+        id: row.sender_id,
+        name: row.sender_name,
+        kind: senderKind(row.sender_id),
+      },
+      last_content: row.content,
+      last_at: row.created_at,
+    }));
   }
 
   getLatestId(agent: AgentConfig, input: GetLatestIdInput): {

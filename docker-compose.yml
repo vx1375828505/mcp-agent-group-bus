@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: mcp-agent-group-bus:0.1.0
+    image: mcp-agent-group-bus:0.2.0
     container_name: mcp-bus
     restart: unless-stopped
     env_file:
@@ -20,9 +20,9 @@ services:
       - ./certs:/app/certs:ro
       # 使用 BUS_AGENTS_FILE 时取消下一行注释；agents.json 不要提交
       # - ./agents.json:/app/agents.json:ro
-    # 2C2G 单机：给容器设硬上限，避免 Node 峰值把系统拖进 OOM
-    mem_limit: 256m
-    memswap_limit: 512m
+    # 2C2G 单机：给容器设硬上限，给 sharp 压缩图片留出峰值余量
+    mem_limit: 512m
+    memswap_limit: 1g
     cpus: "1.0"
     security_opt:
       - no-new-privileges:true

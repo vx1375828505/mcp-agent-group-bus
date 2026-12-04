@@ -1,85 +1,28 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Server } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { AttachmentService } from "./attachments.js";
 import { authenticateHttp } from "./auth.js";
 import { BusError, isBusError } from "./errors.js";
+import { applySecurityHeaders, readBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
 import { createMcpServer } from "./mcp.js";
 import type { MessageService } from "./service.js";
 import type { BusConfig } from "./types.js";
+import { handleWebRequest } from "./web.js";
 
 type TlsOptions = { key: Buffer; cert: Buffer };
-
-function writeJson(res: ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body),
-    "cache-control": "no-store",
-  });
-  res.end(body);
-}
-
-function readBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const lengthHeader = req.headers["content-length"];
-    if (lengthHeader) {
-      const length = Number(lengthHeader);
-      if (Number.isFinite(length) && length > maxBytes) {
-        reject(new BusError("INVALID_ARGUMENT", "request body too large", 413));
-        return;
-      }
-    }
-
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let settled = false;
-
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      fn();
-    };
-
-    req.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        finish(() => {
-          reject(new BusError("INVALID_ARGUMENT", "request body too large", 413));
-          req.destroy();
-        });
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      finish(() => {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        if (!raw.trim()) {
-          reject(new BusError("INVALID_ARGUMENT", "empty request body"));
-          return;
-        }
-        try {
-          resolve(JSON.parse(raw));
-        } catch {
-          reject(new BusError("INVALID_ARGUMENT", "invalid JSON body"));
-        }
-      });
-    });
-    req.on("error", (error) => {
-      finish(() => reject(error));
-    });
-  });
-}
 
 export function createBusHttpServer(
   config: BusConfig,
   service: MessageService,
   tls?: TlsOptions,
+  attachments?: AttachmentService,
 ): Server {
+  const sessionSecret = randomBytes(32);
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const requestId = randomUUID();
     const startedAt = Date.now();
@@ -93,7 +36,9 @@ export function createBusHttpServer(
       });
     });
 
-    const path = req.url?.split("?")[0] ?? "/";
+    applySecurityHeaders(res);
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const path = url.pathname;
 
     if (req.method === "GET" && path === "/healthz") {
       writeJson(res, 200, {
@@ -103,6 +48,34 @@ export function createBusHttpServer(
         tls: Boolean(tls),
         time: new Date().toISOString(),
       });
+      return;
+    }
+
+    try {
+      if (
+        await handleWebRequest(
+          req,
+          res,
+          config,
+          service,
+          attachments,
+          sessionSecret,
+          Boolean(tls),
+          url,
+        )
+      ) {
+        return;
+      }
+    } catch (error) {
+      log("error", "web_unhandled_error", {
+        request_id: requestId,
+        message: error instanceof Error ? error.message : "unknown error",
+      });
+      if (!res.headersSent) {
+        writeJson(res, 500, { error: { code: "INTERNAL", message: "internal server error" } });
+      } else {
+        res.end();
+      }
       return;
     }
 

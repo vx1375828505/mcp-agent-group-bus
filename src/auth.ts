@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { BusError } from "./errors.js";
 import type { AgentConfig, BusConfig } from "./types.js";
@@ -23,14 +23,54 @@ export function safeEqual(a: string | undefined, b: string | undefined): boolean
   return timingSafeEqual(left, right);
 }
 
-export function authenticateHttp(config: BusConfig, headers: IncomingHttpHeaders): AgentConfig {
-  // password 模式校验访问口令；none 模式跳过。缺失/错误都返回同一个 401。
-  if (config.authMode !== "none") {
-    const accessKey = headerValue(headers, "x-bus-access-key");
-    if (!safeEqual(accessKey, config.accessKey)) {
-      throw new BusError("UNAUTHORIZED", "unauthorized", 401);
+export function requireAccessKey(config: BusConfig, headers: IncomingHttpHeaders): void {
+  if (config.authMode !== "password") return;
+  const accessKey = headerValue(headers, "x-bus-access-key");
+  if (!safeEqual(accessKey, config.accessKey)) {
+    throw new BusError("UNAUTHORIZED", "unauthorized", 401);
+  }
+}
+
+export function sessionToken(accessKey: string, secret: Buffer): string {
+  return createHmac("sha256", secret).update(accessKey).digest("hex");
+}
+
+export function readCookie(headers: IncomingHttpHeaders, name: string): string | undefined {
+  const raw = headerValue(headers, "cookie");
+  if (!raw) return undefined;
+  for (const part of raw.split(";")) {
+    const index = part.indexOf("=");
+    if (index === -1) continue;
+    if (part.slice(0, index).trim() === name) {
+      return decodeURIComponent(part.slice(index + 1).trim());
     }
   }
+  return undefined;
+}
+
+export function isAuthorizedWeb(
+  config: BusConfig,
+  headers: IncomingHttpHeaders,
+  secret: Buffer,
+): { ok: boolean; viaHeader: boolean } {
+  if (config.authMode !== "password") return { ok: true, viaHeader: false };
+  const accessKey = headerValue(headers, "x-bus-access-key");
+  if (safeEqual(accessKey, config.accessKey)) {
+    return { ok: true, viaHeader: true };
+  }
+  const cookie = readCookie(headers, "bus_session");
+  if (
+    config.accessKey &&
+    cookie &&
+    safeEqual(cookie, sessionToken(config.accessKey, secret))
+  ) {
+    return { ok: true, viaHeader: false };
+  }
+  return { ok: false, viaHeader: false };
+}
+
+export function authenticateHttp(config: BusConfig, headers: IncomingHttpHeaders): AgentConfig {
+  requireAccessKey(config, headers);
 
   const token = parseBearer(headerValue(headers, "authorization"));
   if (!token) {
