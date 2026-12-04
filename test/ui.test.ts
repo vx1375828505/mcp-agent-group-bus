@@ -337,7 +337,7 @@ describe("contacts and conversations", () => {
   it("creates a single chat, reuses it, and fills an empty group later", async () => {
     await callTool("send_message", { room_id: "seed-room", content: "hello" });
 
-    const single = await postJson("/api/rooms", { name: "", member_ids: ["agent-a"] });
+    const single = await postJson("/api/rooms", { name: "你好", member_ids: ["agent-a"] });
     expect(single.status).toBe(201);
     const singleRoom = (await single.json()) as {
       room: { room_id: string; kind: string; name: string; members: Array<{ id: string }> };

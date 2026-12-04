@@ -300,6 +300,9 @@
   }
 
   function roomTitleOf(room) {
+    if (room?.kind === "single" && room.members?.[0]?.name) {
+      return room.members[0].name;
+    }
     return room?.name || room?.room_id || "会话";
   }
 
@@ -544,6 +547,13 @@
     return `群聊 · ${count + 1} 人`;
   }
 
+  function syncNewChatNameState() {
+    const single = state.newChatSelected.size === 1;
+    els.newChatName.disabled = single;
+    els.newChatName.placeholder = single ? "单聊自动使用对方名字" : "留空则自动取名";
+    if (single) els.newChatName.value = "";
+  }
+
   function renderNewChatMembers() {
     els.newChatMembers.replaceChildren();
     const candidates = state.contacts.filter((contact) => contact.kind === "agent");
@@ -557,11 +567,14 @@
       els.newChatMembers.append(memberOption(contact, state.newChatSelected.has(contact.id)));
     }
     els.newChatKind.textContent = newChatKindLabel(state.newChatSelected.size);
+    syncNewChatNameState();
   }
 
   function openNewChat() {
     state.newChatSelected = new Set();
     els.newChatName.value = "";
+    els.newChatName.disabled = false;
+    els.newChatName.placeholder = "留空则自动取名";
     els.newChatError.hidden = true;
     els.newChatDialog.hidden = false;
     renderNewChatMembers();
@@ -1171,6 +1184,7 @@
     if (input.checked) state.newChatSelected.add(input.value);
     else state.newChatSelected.delete(input.value);
     els.newChatKind.textContent = newChatKindLabel(state.newChatSelected.size);
+    syncNewChatNameState();
   });
   els.newChatForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1180,7 +1194,7 @@
       const payload = await api("/api/rooms", {
         method: "POST",
         body: {
-          name: els.newChatName.value.trim(),
+          name: els.newChatName.disabled ? "" : els.newChatName.value.trim(),
           member_ids: [...state.newChatSelected],
         },
       });

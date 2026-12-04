@@ -228,16 +228,25 @@ export class MessageService {
     }
 
     const kind: RoomKind = members.length === 1 ? "single" : "group";
-    const name = typedName || (members.length === 0
-      ? DEFAULT_EMPTY_GROUP_NAME
-      : truncateName(members.map((member) => member.name).join("、")));
+    const name = kind === "single"
+      ? members[0].name
+      : (typedName || (members.length === 0
+        ? DEFAULT_EMPTY_GROUP_NAME
+        : truncateName(members.map((member) => member.name).join("、"))));
     const createdAt = new Date().toISOString();
 
     let roomId: string;
     if (kind === "single") {
       roomId = `dm_${createHash("sha256").update(members[0].id).digest("hex").slice(0, 16)}`;
       const existing = this.store.getRoom(roomId);
-      if (existing) return this.buildRoomSummary(existing);
+      if (existing) {
+        const singleName = members[0].name;
+        if (existing.name !== singleName) {
+          this.store.updateRoomName(roomId, singleName);
+          existing.name = singleName;
+        }
+        return this.buildRoomSummary(existing);
+      }
     } else {
       do {
         roomId = `grp_${randomBytes(6).toString("hex")}`;
@@ -341,15 +350,21 @@ export class MessageService {
     }));
   }
 
+  private roomDisplayName(room: RoomRow, members: RoomMember[]): string {
+    if (room.kind === "single" && members.length > 0) return members[0].name;
+    return room.name;
+  }
+
   private buildRoomSummary(room: RoomRow): RoomSummary {
     const stats = this.store.getRoomStats(room.room_id, this.config.defaultTopic);
     const state = this.topicState(room.room_id, this.config.defaultTopic);
+    const members = this.roomMembers(room.room_id);
     return {
       room_id: room.room_id,
       topic_id: this.config.defaultTopic,
-      name: room.name,
+      name: this.roomDisplayName(room, members),
       kind: room.kind === "single" ? "single" : "group",
-      members: this.roomMembers(room.room_id),
+      members,
       latest_seq: stats?.latest_seq ?? 0,
       message_count: stats?.message_count ?? 0,
       paused: state.paused,
@@ -609,13 +624,17 @@ export class MessageService {
     for (const row of this.store.listRooms()) {
       const info = meta.get(row.room_id);
       const state = this.topicState(row.room_id, row.topic_id);
+      const members = this.roomMembers(row.room_id);
+      const kind = info?.kind === "single" ? "single" : "group";
       withMessages.add(row.room_id);
       result.set(key(row.room_id, row.topic_id), {
         room_id: row.room_id,
         topic_id: row.topic_id,
-        name: info?.name ?? row.room_id,
-        kind: info?.kind === "single" ? "single" : "group",
-        members: this.roomMembers(row.room_id),
+        name: kind === "single" && members.length > 0
+          ? members[0].name
+          : (info?.name ?? row.room_id),
+        kind,
+        members,
         latest_seq: row.latest_seq,
         message_count: row.message_count,
         paused: state.paused,

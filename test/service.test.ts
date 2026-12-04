@@ -169,4 +169,17 @@ describe("MessageService", () => {
     expect(page.has_new).toBe(false);
     expect(page.waited_ms).toBeGreaterThanOrEqual(100);
   });
+
+  it("always names a single chat after the other contact", () => {
+    service.touchAgent(agentA);
+    const room = service.createRoom({ name: "你好", member_ids: [agentA.id] });
+
+    expect(room.kind).toBe("single");
+    expect(room.name).toBe("Claude Code");
+    expect(room.members.map((member) => member.name)).toEqual(["Claude Code"]);
+
+    store.updateRoomName(room.room_id, "你好");
+    const listed = service.listRooms().find((item) => item.room_id === room.room_id);
+    expect(listed?.name).toBe("Claude Code");
+  });
 });
