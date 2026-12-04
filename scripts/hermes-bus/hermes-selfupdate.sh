@@ -130,7 +130,7 @@ if [ ! -f "$DST" ] || [ -L "$DST" ]; then
 fi
 
 MAX_TURNS=$(sed -n 's/.*"--max-turns", "\([0-9][0-9]*\)".*/\1/p' "$DST" | head -n 1)
-TIMEOUT=$(sed -n 's/.*def hermes(prompt, timeout=\([0-9][0-9]*\)).*/\1/p' "$DST" | head -n 1)
+TIMEOUT=$(sed -n 's/.*def hermes(prompt, timeout=\([0-9][0-9]*\).*/\1/p' "$DST" | head -n 1)
 if [ -z "$MAX_TURNS" ] || [ -z "$TIMEOUT" ]; then
     echo "ERROR: 无法读取补丁后的 --max-turns / timeout" >&2
     exit 1

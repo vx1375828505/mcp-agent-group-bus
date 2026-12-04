@@ -7,11 +7,15 @@ modes:
   serve   long-poll every room this agent is a member of. In 1:1 rooms answer
           human and peer-agent messages; in group rooms answer human messages
           and peer-agent messages that mention this agent (with a lower turn
-          cap). Rooms without this agent are ignored.
+          cap). Rooms without this agent are ignored. Every room owns one
+          persisted Hermes session (state/sessions.json) and one worker thread;
+          sessions are isolated per room and serialized within a room. Context
+          growth is bounded by Hermes' built-in compression (enabled by
+          default), so each room compresses its own session independently.
   patrol  cheap one-shot health checks; wake Hermes only on anomaly/recovery and
           post the result to the same 1:1 room. Silent while healthy.
 """
-import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request
+import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 BASE = Path(os.environ.get("HERMES_BUS_HOME", "/opt/hermes-bus"))
@@ -22,8 +26,13 @@ CURSOR = STATE / "cursors.json"
 PATROL = STATE / "patrol.json"
 REPLIED = STATE / "replied.json"
 AGENT_TURNS = STATE / "agent_turns.json"
+SESSIONS = STATE / "sessions.json"
 LOGF = STATE / "agent.log"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# One worker thread per room; guards the JSON state files they share.
+STATE_LOCK = threading.Lock()
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
 
 
 def log(msg):
@@ -92,6 +101,66 @@ def wj(path, value):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _int_item(path, key):
+    with STATE_LOCK:
+        try:
+            return int(rj(path, {}).get(key, 0) or 0)
+        except Exception:
+            return 0
+
+
+def _set_item(path, key, value):
+    with STATE_LOCK:
+        data = rj(path, {})
+        if value:
+            data[key] = value
+        else:
+            data.pop(key, None)
+        wj(path, data)
+
+
+def get_cursor(rid):
+    return _int_item(CURSOR, rid)
+
+
+def set_cursor(rid, seq):
+    _set_item(CURSOR, rid, int(seq))
+
+
+def get_turns(rid):
+    return _int_item(AGENT_TURNS, rid)
+
+
+def set_turns(rid, value):
+    _set_item(AGENT_TURNS, rid, int(value))
+
+
+def get_session(rid):
+    with STATE_LOCK:
+        value = rj(SESSIONS, {}).get(rid)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def set_session(rid, sid):
+    if sid:
+        _set_item(SESSIONS, rid, sid)
+
+
+def reply_limits(env):
+    def env_limit(key, default):
+        raw = (os.environ.get(key) or env.get(key) or "").strip()
+        try:
+            return max(0, int(raw)) if raw else default
+        except ValueError:
+            return default
+
+    agent_limit = env_limit("HERMES_AGENT_REPLY_LIMIT", 3)
+    # Group rooms are noisier, so default to a single agent reply until a
+    # human message resets the counter.
+    group_agent_limit = env_limit("HERMES_GROUP_AGENT_REPLY_LIMIT", min(agent_limit, 1))
+    return agent_limit, group_agent_limit
 
 
 def http(url, payload=None, headers=None, method=None, timeout=30):
@@ -185,20 +254,44 @@ def mentions_self(content, self_id, name):
     return any(term in text for term in mention_terms(self_id, name))
 
 
-def hermes(prompt, timeout=300):
+SID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
+
+
+def _hermes_once(prompt, timeout, session_id=None):
     exe = shutil.which("hermes") or "/usr/local/bin/hermes"
     env = dict(os.environ, HERMES_HOME=str(HOME), HOME=str(BASE), TERMINAL_CWD=str(HOME),
                NO_COLOR="1", PYTHONUNBUFFERED="1")
+    args = [exe, "chat", "-Q", "-q", prompt, "--max-turns", "8"]
+    if session_id:
+        args += ["--resume", session_id]
     try:
-        p = subprocess.run([exe, "chat", "-Q", "-q", prompt, "--max-turns", "8"],
-                           input="", capture_output=True, text=True, timeout=timeout,
+        p = subprocess.run(args, input="", capture_output=True, text=True, timeout=timeout,
                            cwd=str(HOME), env=env)
     except subprocess.TimeoutExpired:
-        return "", "Hermes 超时(%ss)" % timeout
-    out, err = clean(p.stdout), clean(p.stderr)
+        return "", "Hermes 超时(%ss)" % timeout, "", True
+    raw_err = p.stderr or ""
+    m = SID_RE.search(raw_err)
+    sid = m.group(1) if m else ""
+    out, err = clean(p.stdout), clean(raw_err)
     if p.returncode != 0 and not out:
-        return "", "Hermes 退出码 %s: %s" % (p.returncode, err[-800:])
-    return (out, "") if out else ("", err[-800:] or "Hermes 没有输出")
+        return "", "Hermes 退出码 %s: %s" % (p.returncode, err[-800:]), sid, False
+    if out:
+        return out, "", sid, False
+    return "", err[-800:] or "Hermes 没有输出", sid, False
+
+
+def hermes(prompt, timeout=300, session_id=None):
+    """Run one chat turn, resuming session_id when given.
+
+    Hermes prints `session_id: <id>` on stderr in quiet mode. A mapped session
+    can disappear when its SQLite state is deleted or corrupted; in that case
+    retry once with a brand-new session so the message is never dropped.
+    """
+    out, err, sid, timed_out = _hermes_once(prompt, timeout, session_id)
+    if session_id and not out and not timed_out:
+        log("session %s unusable; starting a fresh one" % session_id)
+        out, err, sid, _ = _hermes_once(prompt, timeout, None)
+    return out, err, sid
 
 
 def send(bus, room, text, reply_to=None, key=None):
@@ -265,149 +358,178 @@ def agent_prompt(rid, sender, body, group=False, room=None):
 
 
 def replied_ids():
-    data = rj(REPLIED, {})
+    with STATE_LOCK:
+        data = rj(REPLIED, {})
     return set(i for i in (data.get("ids") or []) if isinstance(i, str))
 
 
 def remember_reply(message_id):
     if not message_id:
         return
-    data = rj(REPLIED, {})
-    ids = [i for i in (data.get("ids") or []) if isinstance(i, str) and i != message_id]
-    ids.append(message_id)
-    wj(REPLIED, {"ids": ids[-2000:]})
+    with STATE_LOCK:
+        data = rj(REPLIED, {})
+        ids = [i for i in (data.get("ids") or []) if isinstance(i, str) and i != message_id]
+        ids.append(message_id)
+        wj(REPLIED, {"ids": ids[-2000:]})
+
+
+def room_loop(env, rid):
+    """Serve one room on its own thread.
+
+    A room's message is processed to completion (including the Hermes call)
+    before the next poll, so two turns can never write the same session at
+    once. Different rooms have independent threads and sessions.
+    """
+    bus = Bus(env)
+    self_id = env["BUS_AGENT_ID"]
+    agent_limit, group_agent_limit = reply_limits(env)
+    cursor = get_cursor(rid)
+    log("room worker start %s from seq=%s" % (rid, cursor))
+    while True:
+        with ROOMS_LOCK:
+            room = ROOMS.get(rid)
+        if room is None:
+            log("room %s no longer visible; worker stop" % rid)
+            return
+        try:
+            res = bus.call("read_messages", {"room_id": rid, "after_seq": cursor,
+                                             "limit": 50, "wait_seconds": 25})
+            msgs = res.get("messages", [])
+            if not msgs:
+                continue
+            nxt = max(int(m.get("seq") or 0) for m in msgs)
+            human = [m for m in msgs if (m.get("sender") or {}).get("kind") == "human"]
+            # Our own messages are never answered. In 1:1 rooms every peer
+            # agent message is in scope; in group rooms only messages that
+            # mention this agent are.
+            agents = [m for m in msgs
+                      if (m.get("sender") or {}).get("kind") == "agent"
+                      and (m.get("sender") or {}).get("id") != self_id]
+            self_name = next((m.get("name") or "" for m in room.get("members", [])
+                              if m.get("id") == self_id), "")
+            if human:
+                if get_turns(rid):
+                    set_turns(rid, 0)
+                trigger = human[-1]
+                body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
+                reply_kind = "human"
+                prompt = human_prompt(rid, body, room)
+            elif agents and room.get("kind") in ("single", "group"):
+                if room.get("kind") == "group":
+                    candidates = [m for m in agents
+                                  if mentions_self(m.get("content"), self_id, self_name)]
+                    if not candidates:
+                        log("group message in %s does not mention %s; skip seq<=%s"
+                            % (rid, self_id, nxt))
+                        cursor = nxt
+                        set_cursor(rid, nxt)
+                        continue
+                    limit = group_agent_limit
+                else:
+                    candidates = agents
+                    limit = agent_limit
+                turns = get_turns(rid)
+                if turns >= limit:
+                    log("agent loop capped %s turns=%s/%s; skip seq<=%s"
+                        % (rid, turns, limit, nxt))
+                    cursor = nxt
+                    set_cursor(rid, nxt)
+                    continue
+                replied = replied_ids()
+                fresh = [m for m in candidates
+                         if m.get("message_id") and m["message_id"] not in replied]
+                if not fresh:
+                    log("agent message already answered in %s; skip seq<=%s" % (rid, nxt))
+                    cursor = nxt
+                    set_cursor(rid, nxt)
+                    continue
+                trigger = fresh[-1]
+                body = (trigger.get("content") or "")[:8000]
+                reply_kind = "agent"
+                prompt = agent_prompt(rid, trigger.get("sender") or {}, body,
+                                      group=(room.get("kind") == "group"), room=room)
+            else:
+                cursor = nxt
+                set_cursor(rid, nxt)
+                continue
+            if not body.strip():
+                cursor = nxt
+                set_cursor(rid, nxt)
+                continue
+            log("message %s seq=%s from=%s len=%s"
+                % (rid, trigger.get("seq"), reply_kind, len(body)))
+            sid = get_session(rid)
+            answer, err, new_sid = hermes(prompt, session_id=sid)
+            if new_sid:
+                set_session(rid, new_sid)
+                if new_sid != sid:
+                    log("session %s -> %s for room %s" % (sid or "(new)", new_sid, rid))
+            if err and not answer:
+                answer = "执行失败：" + err
+            pending = ""
+            if reply_kind == "human":
+                with STATE_LOCK:
+                    pending = str(rj(PATROL, {}).get("pending") or "").strip()
+                if pending:
+                    answer = "[此前巡检告警]\n" + pending + "\n\n[对当前消息的回复]\n" + answer
+            try:
+                send(bus, rid, answer, trigger.get("message_id"),
+                     "hermes-%s-%s" % (rid, trigger.get("seq")))
+            except Exception as e:
+                if "CLIENT_MSG_ID_CONFLICT" not in str(e):
+                    raise
+                log("reply already sent (dedupe) %s seq=%s" % (rid, trigger.get("seq")))
+            remember_reply(trigger.get("message_id"))
+            if reply_kind == "human":
+                if pending:
+                    with STATE_LOCK:
+                        ps = rj(PATROL, {})
+                        ps["pending"] = ""
+                        wj(PATROL, ps)
+            else:
+                set_turns(rid, get_turns(rid) + 1)
+            cursor = nxt
+            set_cursor(rid, nxt)
+            log("replied %s seq=%s kind=%s" % (rid, trigger.get("seq"), reply_kind))
+        except urllib.error.HTTPError as e:
+            log("http %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:300]))
+            time.sleep(10)
+        except Exception as e:
+            log("room %s error: %s" % (rid, e))
+            time.sleep(10)
 
 
 def serve(env):
     bus = Bus(env)
     self_id = env["BUS_AGENT_ID"]
-
-    def env_limit(key, default):
-        raw = (os.environ.get(key) or env.get(key) or "").strip()
-        try:
-            return max(0, int(raw)) if raw else default
-        except ValueError:
-            return default
-
-    agent_limit = env_limit("HERMES_AGENT_REPLY_LIMIT", 3)
-    # Group rooms are noisier, so default to a single agent reply until a
-    # human message resets the counter.
-    group_agent_limit = env_limit("HERMES_GROUP_AGENT_REPLY_LIMIT", min(agent_limit, 1))
+    agent_limit, group_agent_limit = reply_limits(env)
     log("listener start url=%s agent=%s single_agent_reply_limit=%s group_agent_reply_limit=%s"
         % (env["BUS_URL"], self_id, agent_limit, group_agent_limit))
+    workers = {}
     while True:
         try:
             rooms = my_rooms(bus)
+            with ROOMS_LOCK:
+                ROOMS.clear()
+                for room in rooms:
+                    ROOMS[room["room_id"]] = room
             if not rooms:
                 log("no room with %s; retry 15s" % self_id)
                 time.sleep(15)
                 continue
-            cursors = rj(CURSOR, {})
-            turns = rj(AGENT_TURNS, {})
-            replied = replied_ids()
             for room in rooms:
                 rid = room["room_id"]
-                if rid not in cursors:
-                    # A newly discovered room is normally empty; start at 0 so
-                    # the very first message is never missed if it arrived
-                    # before the listener noticed the room.
-                    cursors[rid] = 0
-                    wj(CURSOR, cursors)
-                    log("anchor %s seq=0" % rid)
-                res = bus.call("read_messages", {"room_id": rid, "after_seq": cursors[rid],
-                                                 "limit": 50, "wait_seconds": 25})
-                msgs = res.get("messages", [])
-                if not msgs:
-                    continue
-                nxt = max(int(m.get("seq") or 0) for m in msgs)
-                human = [m for m in msgs if (m.get("sender") or {}).get("kind") == "human"]
-                # Our own messages are never answered. In 1:1 rooms every peer
-                # agent message is in scope; in group rooms only messages that
-                # mention this agent are.
-                agents = [m for m in msgs
-                          if (m.get("sender") or {}).get("kind") == "agent"
-                          and (m.get("sender") or {}).get("id") != self_id]
-                self_name = next((m.get("name") or "" for m in room.get("members", [])
-                                  if m.get("id") == self_id), "")
-                if human:
-                    if turns.get(rid):
-                        turns[rid] = 0
-                        wj(AGENT_TURNS, turns)
-                    trigger = human[-1]
-                    body = "\n\n".join(m.get("content", "") for m in human if m.get("content"))[:8000]
-                    reply_kind = "human"
-                    prompt = human_prompt(rid, body, room)
-                elif agents and room.get("kind") in ("single", "group"):
-                    if room.get("kind") == "group":
-                        candidates = [m for m in agents
-                                      if mentions_self(m.get("content"), self_id, self_name)]
-                        if not candidates:
-                            log("group message in %s does not mention %s; skip seq<=%s"
-                                % (rid, self_id, nxt))
-                            cursors[rid] = nxt
-                            wj(CURSOR, cursors)
-                            continue
-                        limit = group_agent_limit
-                    else:
-                        candidates = agents
-                        limit = agent_limit
-                    if turns.get(rid, 0) >= limit:
-                        log("agent loop capped %s turns=%s/%s; skip seq<=%s"
-                            % (rid, turns.get(rid, 0), limit, nxt))
-                        cursors[rid] = nxt
-                        wj(CURSOR, cursors)
-                        continue
-                    fresh = [m for m in candidates
-                             if m.get("message_id") and m["message_id"] not in replied]
-                    if not fresh:
-                        log("agent message already answered in %s; skip seq<=%s" % (rid, nxt))
-                        cursors[rid] = nxt
-                        wj(CURSOR, cursors)
-                        continue
-                    trigger = fresh[-1]
-                    body = (trigger.get("content") or "")[:8000]
-                    reply_kind = "agent"
-                    prompt = agent_prompt(rid, trigger.get("sender") or {}, body,
-                                          group=(room.get("kind") == "group"), room=room)
-                else:
-                    cursors[rid] = nxt
-                    wj(CURSOR, cursors)
-                    continue
-                if not body.strip():
-                    cursors[rid] = nxt
-                    wj(CURSOR, cursors)
-                    continue
-                log("message %s seq=%s from=%s len=%s"
-                    % (rid, trigger.get("seq"), reply_kind, len(body)))
-                answer, err = hermes(prompt)
-                if err and not answer:
-                    answer = "执行失败：" + err
-                pending = ""
-                if reply_kind == "human":
-                    ps = rj(PATROL, {})
-                    pending = str(ps.get("pending") or "").strip()
-                    if pending:
-                        answer = "[此前巡检告警]\n" + pending + "\n\n[对当前消息的回复]\n" + answer
-                try:
-                    send(bus, rid, answer, trigger.get("message_id"),
-                         "hermes-%s-%s" % (rid, trigger.get("seq")))
-                except Exception as e:
-                    if "CLIENT_MSG_ID_CONFLICT" not in str(e):
-                        raise
-                    log("reply already sent (dedupe) %s seq=%s" % (rid, trigger.get("seq")))
-                remember_reply(trigger.get("message_id"))
-                if trigger.get("message_id"):
-                    replied.add(trigger["message_id"])
-                if reply_kind == "human":
-                    if pending:
-                        ps["pending"] = ""
-                        wj(PATROL, ps)
-                else:
-                    turns[rid] = turns.get(rid, 0) + 1
-                    wj(AGENT_TURNS, turns)
-                cursors[rid] = nxt
-                wj(CURSOR, cursors)
-                log("replied %s seq=%s kind=%s" % (rid, trigger.get("seq"), reply_kind))
+                worker = workers.get(rid)
+                if worker is None or not worker.is_alive():
+                    if rid not in workers:
+                        # A newly discovered room is normally empty; start at
+                        # 0 so the very first message is never missed.
+                        log("anchor %s seq=%s" % (rid, get_cursor(rid)))
+                    worker = threading.Thread(target=room_loop, args=(env, rid),
+                                              name="room-%s" % rid, daemon=True)
+                    worker.start()
+                    workers[rid] = worker
+            time.sleep(30)
         except urllib.error.HTTPError as e:
             log("http %s: %s" % (e.code, e.read().decode("utf-8", "replace")[:300]))
             time.sleep(10)
@@ -499,7 +621,7 @@ def patrol(env):
 - 内存低：只报告，不要 kill 进程。
 - 日志报错：journalctl -u mcp-agent-group-bus --since '-20 min' --no-pager 查因；不要改代码或配置。
 输出：结论、已执行命令、关键输出、是否恢复、建议。只输出正文，不要调用 send_message。"""
-        text, err = hermes(prompt, 420)
+        text, err, _ = hermes(prompt, 420)
         if err and not text:
             text = "巡检异常（%s）：\n%s\n\n自动处理失败：%s" % (status, summary, err)
     stamp = time.strftime("%Y%m%d%H%M")
