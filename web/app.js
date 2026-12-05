@@ -1034,49 +1034,38 @@
     }
   }
 
+  // 成员页最上方固定展示主人（human）：最高权限，不提供删除、撤销或清理入口。
   function renderContacts() {
     els.contactList.replaceChildren();
-    if (state.contacts.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "contact-empty";
-      empty.textContent = "还没有成员。生成接入码并让智能体接入后，这里只显示成员名字。";
-      els.contactList.append(empty);
-      return;
-    }
-    for (const contact of state.contacts) {
-      const row = document.createElement("div");
-      row.className = "contact-item";
+    const humanContact = state.contacts.find((contact) => contact.kind === "human");
+    const name = humanContact?.name || state.meta?.human?.name || "human";
+    const row = document.createElement("div");
+    row.className = "contact-item member-owner";
+    row.dataset.memberId = "human";
+    row.dataset.memberKind = "human";
 
-      const avatar = createAvatar(contact.name, contact.id, "contact-avatar");
-      const body = document.createElement("div");
-      body.className = "contact-body";
-      const name = document.createElement("span");
-      name.className = "contact-name";
-      name.textContent = contact.name;
-      if (contact.kind === "human") {
-        const chip = document.createElement("span");
-        chip.className = "contact-chip";
-        chip.textContent = "你";
-        name.append(chip);
-      }
-      body.append(name);
-      row.append(avatar, body);
-
-      // 人类自己不能删；其他成员在右侧提供独立的删除入口。
-      if (contact.kind !== "human") {
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "contact-delete";
-        remove.setAttribute("aria-label", `删除成员 ${contact.name}`);
-        remove.title = "删除成员";
-        remove.innerHTML =
-          '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V5h6v2"/></svg>';
-        remove.addEventListener("click", () => openDeleteContact(contact));
-        row.append(remove);
-      }
-
-      els.contactList.append(row);
-    }
+    const avatar = createAvatar(name, "human", "contact-avatar");
+    const body = document.createElement("div");
+    body.className = "contact-body";
+    const top = document.createElement("div");
+    top.className = "contact-top";
+    const title = document.createElement("span");
+    title.className = "contact-name";
+    title.textContent = name;
+    const chip = document.createElement("span");
+    chip.className = "contact-chip";
+    chip.textContent = "你";
+    title.append(chip);
+    const badge = document.createElement("span");
+    badge.className = "member-owner-badge";
+    badge.textContent = "主人 · 最高权限";
+    top.append(title, badge);
+    const role = document.createElement("span");
+    role.className = "contact-role";
+    role.textContent = "固定成员 · 不可删除 / 撤销 / 清理";
+    body.append(top, role);
+    row.append(avatar, body);
+    els.contactList.append(row);
   }
 
   async function refreshContacts() {
@@ -1168,43 +1157,74 @@
     }
   }
 
+  function renderMemberRowAvatar(name, id) {
+    const avatar = createAvatar(name, id, "member-avatar");
+    avatar.classList.add("invite-row-avatar");
+    return avatar;
+  }
+
+  function appendMemberMeta(body, createdAt, expiresAt, lastUsedAt) {
+    const meta = document.createElement("span");
+    meta.className = "invite-row-meta";
+    meta.textContent =
+      `创建 ${createdAt ? formatDateTime(createdAt) : "—"}` +
+      ` · 过期 ${expiresAt ? formatDateTime(expiresAt) : "长期有效"}` +
+      ` · 最近使用 ${lastUsedAt ? formatDateTime(lastUsedAt) : "从未"}`;
+    body.append(meta);
+  }
+
   function renderInvites() {
     els.inviteList.replaceChildren();
     const invites = state.invites.filter(
       (invite) => !state.inviteStatus || invite.status === state.inviteStatus,
     );
-    if (invites.length === 0) {
+    // 已绑定的成员由接入码行展示；没有接入码记录的手工成员单独补一行，避免从成员页消失。
+    const boundIds = new Set(
+      state.invites.filter((invite) => invite.used_by).map((invite) => invite.used_by),
+    );
+    const standalone =
+      !state.inviteStatus || state.inviteStatus === "active"
+        ? state.contacts.filter(
+            (contact) => contact.kind === "agent" && !boundIds.has(contact.id),
+          )
+        : [];
+    if (invites.length === 0 && standalone.length === 0) {
       const empty = document.createElement("p");
       empty.className = "dialog-hint";
       empty.textContent = state.inviteStatus
         ? `没有${inviteStatusLabel(state.inviteStatus)}的接入码。`
-        : "还没有接入码。填写名字并选择有效期即可生成。";
+        : "还没有临时接入的 AI。填写名字并选择有效期即可生成接入码。";
       els.inviteList.append(empty);
       return;
     }
+
     for (const invite of invites) {
       const row = document.createElement("div");
       row.className = "invite-row";
+      row.dataset.status = invite.status;
 
       const body = document.createElement("div");
       body.className = "invite-row-body";
+      const top = document.createElement("div");
+      top.className = "invite-row-top";
       const title = document.createElement("strong");
-      title.textContent = invite.name || "未命名接入码";
-      const code = document.createElement("span");
-      code.className = "invite-row-code";
-      code.textContent = invite.invite_code;
+      title.textContent = invite.member_name || invite.name || "未命名成员";
+      const type = document.createElement("span");
+      type.className = "member-type";
+      type.textContent = "AI 智能体";
       const status = document.createElement("span");
       status.className = `invite-status status-${invite.status}`;
-      status.textContent = inviteStatusLabel(invite.status);
-      const meta = document.createElement("span");
-      meta.className = "invite-row-meta";
-      meta.textContent =
-        `创建 ${formatDateTime(invite.created_at)} · 有效期至 ${formatDateTime(invite.expires_at)}` +
-        ` · 最近使用 ${invite.last_used_at ? formatDateTime(invite.last_used_at) : "从未"}`;
+      status.textContent = `${inviteStatusLabel(invite.status)} · ${invite.status}`;
+      top.append(title, type, status);
+
+      const code = document.createElement("span");
+      code.className = "invite-row-code";
+      code.textContent = `接入码 ${invite.invite_code}`;
       const owner = document.createElement("span");
       owner.className = "invite-row-owner";
       owner.textContent = `归属成员：${memberNameForInvite(invite)}`;
-      body.append(title, code, status, meta, owner);
+      body.append(top, code, owner);
+      appendMemberMeta(body, invite.created_at, invite.expires_at, invite.last_used_at);
 
       const actions = document.createElement("div");
       actions.className = "invite-row-actions";
@@ -1228,7 +1248,46 @@
       remove.textContent = "删除";
       remove.addEventListener("click", () => requestDeleteInvite(invite));
       actions.append(remove);
-      row.append(body, actions);
+      row.append(renderMemberRowAvatar(title.textContent, invite.used_by || invite.invite_id), body, actions);
+      els.inviteList.append(row);
+    }
+
+    for (const contact of standalone) {
+      const row = document.createElement("div");
+      row.className = "invite-row";
+      row.dataset.status = "active";
+
+      const body = document.createElement("div");
+      body.className = "invite-row-body";
+      const top = document.createElement("div");
+      top.className = "invite-row-top";
+      const title = document.createElement("strong");
+      title.textContent = contact.name;
+      const type = document.createElement("span");
+      type.className = "member-type";
+      type.textContent = "AI 智能体";
+      const status = document.createElement("span");
+      status.className = "invite-status status-active";
+      status.textContent = "已接入 · active";
+      top.append(title, type, status);
+      const code = document.createElement("span");
+      code.className = "invite-row-code";
+      code.textContent = "接入码 —";
+      body.append(top, code);
+      appendMemberMeta(body, contact.first_seen, null, contact.last_seen);
+
+      const actions = document.createElement("div");
+      actions.className = "invite-row-actions";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "contact-delete";
+      remove.setAttribute("aria-label", `删除成员 ${contact.name}`);
+      remove.title = "删除成员";
+      remove.innerHTML =
+        '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V5h6v2"/></svg>';
+      remove.addEventListener("click", () => openDeleteContact(contact));
+      actions.append(remove);
+      row.append(renderMemberRowAvatar(contact.name, contact.id), body, actions);
       els.inviteList.append(row);
     }
   }
@@ -1264,9 +1323,9 @@
     els.pausedBanner.hidden = true;
     els.loadMore.hidden = true;
     els.roomMembersBtn.hidden = true;
-    els.roomTitle.textContent = "接入与密钥";
-    els.roomMeta.textContent = "一次性接入码 · 有效期 · 撤销与清理";
-    setConnection("idle", "接入与密钥");
+    els.roomTitle.textContent = "成员";
+    els.roomMeta.textContent = "主人 · 临时接入 AI · 接入码状态";
+    setConnection("idle", "成员");
     renderInviteStatusTabs();
     renderContacts();
     renderInvites();
@@ -1843,7 +1902,7 @@
       if (!state.contactsLoaded) await refreshContacts();
       const contact = state.contacts.find((item) => /运维|ops|hermes/i.test(item.name));
       if (!contact) {
-        toast("还没有运维单聊：先在接入与密钥页添加并接入运维 Agent");
+        toast("还没有运维单聊：先在成员页添加并接入运维 Agent");
         await showInvitesView();
         return;
       }

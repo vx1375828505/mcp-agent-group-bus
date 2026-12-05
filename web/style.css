@@ -500,6 +500,23 @@ button { cursor: pointer; }
 .contact-seen { color: var(--muted); font-size: 11px; }
 .contact-empty { color: var(--muted); font-size: 13px; text-align: center; padding: 20px 10px; }
 
+.member-section { margin-top: 4px; }
+.member-owner {
+  gap: 11px; padding: 8px; border: 1px solid var(--accent-border);
+  background: var(--accent-soft); border-radius: 11px;
+}
+.member-owner:hover { background: var(--accent-soft); }
+.member-owner-badge {
+  flex: none; font-size: 10.5px; font-weight: 600; padding: 2px 8px;
+  border-radius: 999px; background: var(--accent); color: #fff;
+}
+.member-type {
+  flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--muted) !important;
+}
+.invite-row-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.invite-row-avatar { flex: none; width: 36px; height: 36px; font-size: 13px; }
+
 .room-menu {
   position: fixed; z-index: 45; min-width: 150px; max-width: calc(100vw - 16px);
   background: var(--panel); border: 1px solid var(--line); border-radius: 10px;

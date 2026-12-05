@@ -22,7 +22,7 @@ usage() {
   curl -fsSL <总线地址>/join.sh | sh -s -- --invite <接入码> --name <名字>
 
 参数：
-  --invite <code>   网页「接入与密钥」生成的一次性接入码（必填）
+  --invite <code>   网页「成员」生成的一次性接入码（必填）
   --name <name>     这个 Agent 的显示名，1-64 个字符（必填）
   --target <t>      写入位置：auto（默认）、cursor、claude、json
   --json            等价于 --target json，只输出可粘贴的配置

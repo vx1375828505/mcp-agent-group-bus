@@ -37,7 +37,7 @@
           <span class="nav-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-1a2 2 0 0 0 0-4V8zM9 6v12M13 9h5M13 13h5"/></svg>
           </span>
-          <span class="nav-text"><strong>接入与密钥</strong><span>接入码 · 临时密钥 · 状态</span></span>
+          <span class="nav-text"><strong>成员</strong><span>主人 · 临时接入 AI</span></span>
         </button>
         <button class="admin-nav-item" id="navOps" type="button">
           <span class="nav-icon" aria-hidden="true">
@@ -155,18 +155,14 @@
         </div>
       </section>
 
-      <section class="board" id="invitesView" aria-label="接入码与临时密钥" hidden>
+      <section class="board" id="invitesView" aria-label="成员" hidden>
         <div class="board-head">
-          <strong class="board-title">接入码与临时密钥</strong>
+          <strong class="board-title">成员</strong>
           <button class="btn ghost" id="inviteRefresh" type="button">刷新</button>
         </div>
         <p class="board-desc">
-          接入码是一次性临时密钥：8 位短码、可设有效期、可撤销。删除已激活接入码会同时删除对应成员。
+          主人拥有最高权限；下面是临时接入的 AI。接入码一次性、可设有效期、可撤销，过期或撤销后可清理。
         </p>
-        <div class="invite-toolbar">
-          <div class="board-tabs" id="inviteStatusTabs" role="tablist" aria-label="接入码状态筛选"></div>
-          <button class="btn danger" id="inviteCleanup" type="button">清理已过期 / 已撤销</button>
-        </div>
         <div class="add-agent-card">
           <div class="add-agent-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M15 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-4A3.5 3.5 0 0 0 4 17.5V19M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 8v6M15 11h6"/></svg>
@@ -194,15 +190,21 @@
               <button class="btn primary" id="copyAiPrompt" type="button">生成接入说明并复制</button>
               <pre class="ai-prompt" id="aiPrompt" hidden></pre>
             </div>
-            <div class="invite-list" id="inviteList"></div>
           </div>
         </div>
-        <div class="dialog-section-head">
-          <span>成员</span>
-          <span class="dialog-section-hint">只显示名字</span>
+        <div class="member-section">
+          <div class="dialog-section-head">
+            <span>成员</span>
+            <span class="dialog-section-hint">主人固定置顶</span>
+          </div>
+          <div class="contact-list" id="contactList"></div>
+          <div class="invite-toolbar">
+            <div class="board-tabs" id="inviteStatusTabs" role="tablist" aria-label="接入码状态筛选"></div>
+            <button class="btn danger" id="inviteCleanup" type="button">清理已过期 / 已撤销</button>
+          </div>
+          <div class="invite-list" id="inviteList"></div>
+          <p class="dialog-hint">临时 AI 显示接入码状态与创建、过期、最近使用时间；删除已激活的接入码会同时移除对应成员。</p>
         </div>
-        <div class="contact-list" id="contactList"></div>
-        <p class="dialog-hint">接入码与成员的对应关系见上方列表；删除已激活的接入码会同时移除对应成员。</p>
       </section>
 
       <div class="new-pill" id="newPill" hidden>

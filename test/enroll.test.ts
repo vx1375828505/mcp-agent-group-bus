@@ -538,6 +538,33 @@ describe("invite lifecycle over HTTP", () => {
     expect(listed.find((item) => item.invite_id === revoked.invite_id)?.status).toBe("revoked");
   });
 
+  it("forbids agents from listing, creating, revoking, deleting and cleaning invites", async () => {
+    const invite = await createInvite("Guarded Agent");
+    const headers = { authorization: `Bearer ${agentA.token}` };
+    const attempts = await Promise.all([
+      fetch(`${baseUrl}/api/invites`, { headers }),
+      fetch(`${baseUrl}/api/contacts`, { headers }),
+      postJson("/api/invites", { name: "Agent Made" }, headers),
+      postJson(`/api/invites/${invite.invite_id}/revoke`, {}, headers),
+      fetch(`${baseUrl}/api/invites/${invite.invite_id}`, { method: "DELETE", headers }),
+      postJson("/api/invites/cleanup", {}, headers),
+    ]);
+    for (const response of attempts) {
+      expect(response.status).toBe(403);
+      const payload = (await response.json()) as { error: { code: string } };
+      expect(payload.error.code).toBe("FORBIDDEN");
+    }
+
+    // 越权请求不能改变任何状态：接入码仍待使用，也没有替 agent 新建成员。
+    const listed = await listInvites();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      invite_id: invite.invite_id,
+      status: "pending",
+    });
+    expect(config.agents.map((agent) => agent.id)).toEqual(["agent-a"]);
+  });
+
   it("deletes the bound member when its access code is deleted", async () => {
     const invite = await createInvite("Delete Me");
     const enrolled = (await (await enroll(invite.invite_code, "Delete Me")).json()) as EnrolledAgent;

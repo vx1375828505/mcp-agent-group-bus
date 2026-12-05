@@ -223,6 +223,10 @@ function resolveApiIdentity(req: IncomingMessage, config: BusConfig): AgentConfi
   throw new BusError("UNAUTHORIZED", "unauthorized", 401);
 }
 
+/**
+ * 权限写死：删除、撤销、清理、推主干等破坏性操作只允许主人（固定 id "human"）。
+ * 这是统一的检查点；所有执行上述动作的 /api 分支都必须先调用它，agent 一律 403。
+ */
 function requireHuman(agent: AgentConfig): void {
   if (agent.id !== HUMAN_ID) {
     throw new BusError("FORBIDDEN", "forbidden", 403);

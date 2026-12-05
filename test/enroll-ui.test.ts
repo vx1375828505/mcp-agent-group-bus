@@ -387,6 +387,48 @@ describe.skipIf(!chromePath)("add-agent invite result UI at 320px", () => {
   );
 
   it(
+    "renames the page to members and pins the human owner without actions",
+    async () => {
+      const client = await openContacts();
+      await waitForCondition(
+        client,
+        `Boolean(document.querySelector('#contactList .member-owner-badge'))`,
+      );
+      const snapshot = await evaluate<{
+        navText: string;
+        title: string;
+        meta: string;
+        ownerText: string;
+        ownerActions: number;
+        ownerFirst: boolean;
+      }>(
+        client,
+        `(() => {
+          const nav = document.querySelector('#navInvites');
+          const owner = document.querySelector('#contactList .member-owner');
+          const firstRow = document.querySelector('#inviteList .invite-row');
+          return {
+            navText: nav ? nav.innerText : '',
+            title: document.querySelector('#roomTitle').textContent,
+            meta: document.querySelector('#roomMeta').textContent,
+            ownerText: owner ? owner.innerText : '',
+            ownerActions: document.querySelectorAll('#contactList button').length,
+            ownerFirst: Boolean(owner && (!firstRow || (owner.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)),
+          };
+        })()`,
+      );
+
+      expect(snapshot.navText).toContain("成员");
+      expect(snapshot.title).toBe("成员");
+      expect(snapshot.meta).toContain("主人");
+      expect(snapshot.ownerText).toContain("主人 · 最高权限");
+      expect(snapshot.ownerActions).toBe(0);
+      expect(snapshot.ownerFirst).toBe(true);
+    },
+    40000,
+  );
+
+  it(
     "shows an explicit error and clears the stale result when generation fails",
     async () => {
       const client = await openContacts();

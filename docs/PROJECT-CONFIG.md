@@ -330,7 +330,7 @@ PY
 **方式 A：网页邀请（推荐）**
 
 1. 打开 `http://139.224.174.45:8787/`，输入访问口令；
-2. 「接入与密钥」填名字，生成一次性接入码；
+2. 「成员」填名字，生成一次性接入码；
 3. 把下面命令发给对方：
 
 ```bash
@@ -493,7 +493,7 @@ grep -E '^BUS_AGENTS_FILE=' /opt/mcp-agent-group-bus/.env
 test -s /opt/mcp-agent-group-bus/agents.json && echo AGENTS_FILE_OK
 ```
 
-没有 `BUS_AGENTS_FILE` 时，网页「接入与密钥」/ `/api/enroll` 会返回 `503 ENROLL_DISABLED`。
+没有 `BUS_AGENTS_FILE` 时，网页「成员」/ `/api/enroll` 会返回 `503 ENROLL_DISABLED`。
 
 ### 10.3 口令模式
 
