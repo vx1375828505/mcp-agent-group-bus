@@ -71,14 +71,11 @@
     copyAiPrompt: $("#copyAiPrompt"),
     aiPrompt: $("#aiPrompt"),
     contactList: $("#contactList"),
-    contactEditDialog: $("#contactEditDialog"),
-    contactEditTitle: $("#contactEditTitle"),
-    contactEditMeta: $("#contactEditMeta"),
-    contactEditForm: $("#contactEditForm"),
-    contactName: $("#contactName"),
-    contactRole: $("#contactRole"),
-    contactEditError: $("#contactEditError"),
-    contactEditCancel: $("#contactEditCancel"),
+    deleteInviteDialog: $("#deleteInviteDialog"),
+    deleteInviteTitle: $("#deleteInviteTitle"),
+    deleteInviteDesc: $("#deleteInviteDesc"),
+    deleteInviteCancel: $("#deleteInviteCancel"),
+    deleteInviteConfirm: $("#deleteInviteConfirm"),
     deleteContactDialog: $("#deleteContactDialog"),
     deleteContactTitle: $("#deleteContactTitle"),
     deleteContactCancel: $("#deleteContactCancel"),
@@ -102,7 +99,9 @@
     lightboxImg: $("#lightboxImg"),
     lightboxClose: $("#lightboxClose"),
     toast: $("#toast"),
-    boardEntry: $("#boardEntry"),
+    navProjects: $("#navProjects"),
+    navInvites: $("#navInvites"),
+    navOps: $("#navOps"),
     boardView: $("#boardView"),
     boardSelect: $("#boardSelect"),
     boardNewBtn: $("#boardNewBtn"),
@@ -167,6 +166,7 @@
     rooms: [],
     archivedRooms: [],
     contacts: [],
+    contactsLoaded: false,
     invites: [],
     handoff: "",
     roomQuery: "",
@@ -195,8 +195,9 @@
     historyToken: 0,
     newChatSelected: new Set(),
     inviteSelected: new Set(),
-    editingContactId: null,
     deleteTarget: null,
+    deleteInviteTarget: null,
+    view: "project",
     mention: {
       open: false,
       query: "",
@@ -288,6 +289,7 @@
   }
 
   let toastTimer = 0;
+  let inviteRequest = 0;
   function toast(message) {
     els.toast.textContent = message;
     els.toast.hidden = false;
@@ -346,6 +348,13 @@
     return `${date.getMonth() + 1}/${date.getDate()}`;
   }
 
+  function formatDateTime(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
   function formatLastSeen(iso) {
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return "未知";
@@ -354,6 +363,7 @@
     if (diff < 60 * 60 * 1000) return `${Math.floor(diff / 60000)} 分钟前`;
     return formatTime(iso);
   }
+
 
   function formatBytes(value) {
     if (!Number.isFinite(value) || value <= 0) return "0 B";
@@ -646,9 +656,9 @@
     const label = document.createElement("span");
     label.className = "add-agent-row-label";
     const title = document.createElement("strong");
-    title.textContent = "添加 Agent";
+    title.textContent = "接入码";
     const hint = document.createElement("span");
-    hint.textContent = "通讯录 · 身份卡 · 接入地址";
+    hint.textContent = "生成 · 管理 · 删除";
     label.append(title, hint);
     button.append(icon, label);
     button.addEventListener("click", () => openContactsDialog());
@@ -822,6 +832,7 @@
     if (top + menuRect.height > window.innerHeight - 8) {
       top = Math.max(8, rect.top - menuRect.height - 4);
     }
+    top = Math.min(Math.max(8, top), Math.max(8, window.innerHeight - menuRect.height - 8));
     els.roomMenu.style.left = `${left}px`;
     els.roomMenu.style.top = `${top}px`;
   }
@@ -1021,7 +1032,7 @@
     if (state.contacts.length === 0) {
       const empty = document.createElement("div");
       empty.className = "contact-empty";
-      empty.textContent = "通讯录还是空的。让智能体通过 MCP 接入后，它会自动出现在这里。";
+      empty.textContent = "还没有成员。生成接入码并让智能体接入后，这里只显示成员名字。";
       els.contactList.append(empty);
       return;
     }
@@ -1029,15 +1040,9 @@
       const row = document.createElement("div");
       row.className = "contact-item";
 
-      const open = document.createElement("button");
-      open.type = "button";
-      open.className = "contact-open";
-
       const avatar = createAvatar(contact.name, contact.id, "contact-avatar");
-      const body = document.createElement("span");
+      const body = document.createElement("div");
       body.className = "contact-body";
-      const top = document.createElement("span");
-      top.className = "contact-top";
       const name = document.createElement("span");
       name.className = "contact-name";
       name.textContent = contact.name;
@@ -1047,22 +1052,8 @@
         chip.textContent = "你";
         name.append(chip);
       }
-      const status = document.createElement("span");
-      status.className = `contact-status ${contact.online ? "online" : "offline"}`;
-      status.textContent = contact.online ? "在线" : "离线";
-      top.append(name, status);
-
-      const role = document.createElement("span");
-      role.className = "contact-role";
-      role.textContent = contact.role || (contact.kind === "human" ? "人类用户" : "智能体");
-      const seen = document.createElement("span");
-      seen.className = "contact-seen";
-      seen.textContent = `最近活跃 ${formatLastSeen(contact.last_seen)}`;
-
-      body.append(top, role, seen);
-      open.append(avatar, body);
-      open.addEventListener("click", () => openContactEdit(contact));
-      row.append(open);
+      body.append(name);
+      row.append(avatar, body);
 
       // 人类自己不能删；其他成员在右侧提供独立的删除入口。
       if (contact.kind !== "human") {
@@ -1085,6 +1076,7 @@
     try {
       const payload = await api("/api/contacts");
       state.contacts = payload.contacts || [];
+      state.contactsLoaded = true;
       if (!els.contactsDialog.hidden) renderContacts();
       return state.contacts;
     } catch {
@@ -1129,18 +1121,38 @@
       case "pending": return "未使用";
       case "used": return "已使用";
       case "expired": return "已过期";
-      case "revoked": return "已撤销";
+      case "revoked": return "已删除";
       default: return status || "";
     }
   }
 
+  function memberNameForInvite(invite) {
+    if (invite.used_by) {
+      const contact = state.contacts.find((item) => item.id === invite.used_by);
+      if (contact) return contact.name;
+    }
+    return invite.name || invite.used_by || "未命名成员";
+  }
+
   function renderInvites() {
     els.inviteList.replaceChildren();
-    const invites = state.invites.slice(0, 8);
+    const invites = state.invites
+      .filter((invite) => invite.status !== "revoked")
+      // 成员被删除后，它用过的那条接入码在网页上也一并隐藏，避免出现悬空映射。
+      .filter(
+        (invite) =>
+          !(
+            state.contactsLoaded &&
+            invite.status === "used" &&
+            invite.used_by &&
+            !state.contacts.some((contact) => contact.id === invite.used_by)
+          ),
+      )
+      .slice(0, 20);
     if (invites.length === 0) {
       const empty = document.createElement("p");
       empty.className = "dialog-hint";
-      empty.textContent = "没有未使用的邀请码。";
+      empty.textContent = "还没有接入码。填写名字并选择有效期即可生成。";
       els.inviteList.append(empty);
       return;
     }
@@ -1151,41 +1163,38 @@
       const body = document.createElement("div");
       body.className = "invite-row-body";
       const title = document.createElement("strong");
-      title.textContent = invite.name || "未命名 Agent";
+      title.textContent = invite.name || "未命名接入码";
+      const code = document.createElement("span");
+      code.className = "invite-row-code";
+      code.textContent = invite.invite_code;
       const meta = document.createElement("span");
-      meta.textContent = `${invite.invite_code} · ${inviteStatusLabel(invite.status)} · ${formatTime(invite.expires_at)} 过期`;
-      body.append(title, meta);
+      meta.textContent =
+        `${inviteStatusLabel(invite.status)} · 有效期至 ${formatDateTime(invite.expires_at)}`;
+      const owner = document.createElement("span");
+      owner.className = "invite-row-owner";
+      owner.textContent = invite.status === "used"
+        ? `成员：${memberNameForInvite(invite)}`
+        : `待接入：${invite.name || "未命名"}`;
+      body.append(title, code, meta, owner);
 
       const actions = document.createElement("div");
       actions.className = "invite-row-actions";
-      if (invite.status === "pending") {
-        const revoke = document.createElement("button");
-        revoke.type = "button";
-        revoke.className = "btn danger";
-        revoke.textContent = "撤销";
-        revoke.addEventListener("click", async () => {
-          revoke.disabled = true;
-          try {
-            await api(`/api/invites/${encodeURIComponent(invite.invite_id)}`, {
-              method: "DELETE",
-            });
-            toast("邀请码已撤销");
-            await refreshInvites();
-          } catch (error) {
-            if (error.status !== 401) toast(error.message || "撤销失败");
-            revoke.disabled = false;
-          }
-        });
-        actions.append(revoke);
-      }
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn danger";
+      remove.textContent = "删除";
+      remove.addEventListener("click", () => requestDeleteInvite(invite));
+      actions.append(remove);
       row.append(body, actions);
       els.inviteList.append(row);
     }
   }
 
   async function refreshInvites() {
+    const token = ++inviteRequest;
     try {
       const payload = await api("/api/invites");
+      if (token !== inviteRequest) return state.invites;
       state.invites = payload.invites || [];
       if (!els.contactsDialog.hidden) renderInvites();
       return state.invites;
@@ -1196,34 +1205,70 @@
 
   function openContactsDialog() {
     els.contactsDialog.hidden = false;
+    updateNavActive("invites");
     renderContacts();
     renderInvites();
-    void refreshContacts();
-    void refreshInvites();
+    void Promise.all([refreshContacts(), refreshInvites()]).then(() => {
+      renderContacts();
+      renderInvites();
+    });
   }
 
   function closeContactsDialog() {
     els.contactsDialog.hidden = true;
+    if (!els.deleteInviteDialog.hidden) return;
+    updateNavActive(state.board.active ? "project" : "ops");
   }
 
-  function openContactEdit(contact) {
-    state.editingContactId = contact.id;
-    els.contactEditTitle.textContent = contact.kind === "human" ? "我的身份卡" : "身份卡";
-    els.contactEditMeta.textContent = [
-      contact.kind === "human" ? "人类用户" : "智能体",
-      contact.online ? "在线" : "离线",
-      `最近活跃 ${formatLastSeen(contact.last_seen)}`,
-    ].join(" · ");
-    els.contactName.value = contact.name;
-    els.contactRole.value = contact.role || "";
-    els.contactEditError.hidden = true;
-    els.contactEditDialog.hidden = false;
-    setTimeout(() => els.contactName.focus(), 30);
+  function requestDeleteInvite(invite) {
+    state.deleteInviteTarget = invite;
+    const used = invite.status === "used";
+    els.deleteInviteTitle.textContent = `删除接入码「${invite.invite_code}」？`;
+    els.deleteInviteDesc.textContent = used
+      ? `该接入码已绑定成员「${memberNameForInvite(invite)}」。删除接入码会同时移除该成员：token 立即失效、会从所有房间移除；聊天记录保留。此操作不可撤销。`
+      : "删除后该接入码立即失效，无法再用于接入。此操作不可撤销。";
+    els.deleteInviteConfirm.textContent = used ? "删除接入码和成员" : "删除接入码";
+    els.deleteInviteDialog.hidden = false;
+    els.deleteInviteConfirm.focus();
   }
 
-  function closeContactEdit() {
-    els.contactEditDialog.hidden = true;
-    state.editingContactId = null;
+  function closeDeleteInvite() {
+    els.deleteInviteDialog.hidden = true;
+    state.deleteInviteTarget = null;
+  }
+
+  async function confirmDeleteInvite() {
+    const invite = state.deleteInviteTarget;
+    if (!invite) return;
+    els.deleteInviteConfirm.disabled = true;
+    try {
+      await api(`/api/invites/${encodeURIComponent(invite.invite_id)}`, {
+        method: "DELETE",
+      });
+      // 删码即删人：已使用的接入码绑定了成员，删除时一并移除该成员。
+      if (invite.status === "used" && invite.used_by) {
+        try {
+          await api(`/api/contacts/${encodeURIComponent(invite.used_by)}`, {
+            method: "DELETE",
+          });
+          state.contacts = state.contacts.filter((item) => item.id !== invite.used_by);
+        } catch (error) {
+          if (error.status !== 401 && error.status !== 404) throw error;
+        }
+      }
+      state.invites = state.invites.filter(
+        (item) => item.invite_id !== invite.invite_id && item.status !== "revoked",
+      );
+      closeDeleteInvite();
+      renderInvites();
+      renderContacts();
+      await refreshRooms();
+      toast(invite.status === "used" ? "已删除接入码和成员" : "已删除接入码");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
+    } finally {
+      els.deleteInviteConfirm.disabled = false;
+    }
   }
 
   function openDeleteContact(contact) {
@@ -1270,10 +1315,7 @@
     const name = document.createElement("span");
     name.className = "member-name";
     name.textContent = contact.name;
-    const role = document.createElement("span");
-    role.className = "member-role";
-    role.textContent = contact.role || (contact.online ? "在线" : "离线");
-    body.append(name, role);
+    body.append(name);
     label.append(checkbox, avatar, body);
     return label;
   }
@@ -1297,7 +1339,7 @@
     if (candidates.length === 0) {
       const empty = document.createElement("div");
       empty.className = "contact-empty";
-      empty.textContent = "通讯录里还没有 Agent。先让智能体通过 MCP 接入。";
+      empty.textContent = "还没有可选的成员。先让智能体通过接入码接入。";
       els.newChatMembers.append(empty);
     }
     for (const contact of candidates) {
@@ -1337,7 +1379,7 @@
     const candidates = inviteCandidates();
     const room = currentRoom();
     els.inviteDesc.textContent = room
-      ? `把通讯录成员拉进「${roomTitleOf(room)}」。`
+      ? `把成员拉进「${roomTitleOf(room)}」。`
       : "";
     if (candidates.length === 0) {
       const empty = document.createElement("div");
@@ -1488,6 +1530,7 @@
   }
 
   function setRoomHeader() {
+    if (state.board.active) return;
     if (!state.roomId) {
       els.roomTitle.textContent = "聊天";
       els.roomMeta.textContent = "选择一个会话开始聊天";
@@ -1684,9 +1727,46 @@
     return category ? category.label : slug;
   }
 
+  function opsRoom() {
+    const singles = state.rooms.filter((room) => room.kind === "single");
+    return (
+      singles.find((room) =>
+        (room.members || []).some((member) => /运维|ops|hermes/i.test(member.name)),
+      ) ||
+      singles[0] ||
+      null
+    );
+  }
+
+  async function openOpsChat() {
+    if (state.rooms.length === 0) await refreshRooms();
+    const room = opsRoom();
+    if (!room) {
+      toast("还没有运维单聊：先在接入码页添加并接入运维 Agent");
+      openContactsDialog();
+      return;
+    }
+    await selectRoom(room.room_id, room.topic_id);
+  }
+
+  function updateNavActive(view) {
+    state.view = view;
+    const items = [
+      [els.navProjects, "project"],
+      [els.navInvites, "invites"],
+      [els.navOps, "ops"],
+    ];
+    for (const [element, key] of items) {
+      if (!element) continue;
+      if (key === view) element.setAttribute("aria-current", "page");
+      else element.removeAttribute("aria-current");
+    }
+  }
+
   function showChatView() {
     if (!state.board.active) return;
     state.board.active = false;
+    updateNavActive("ops");
     els.boardView.hidden = true;
     els.messages.hidden = false;
     els.composer.hidden = false;
@@ -1698,6 +1778,7 @@
 
   async function showBoardView() {
     state.board.active = true;
+    updateNavActive("project");
     closeSidebar();
     closeStream();
     state.reconnectTimer = null;
@@ -1709,9 +1790,9 @@
     els.pausedBanner.hidden = true;
     els.loadMore.hidden = true;
     els.roomMembersBtn.hidden = true;
-    els.roomTitle.textContent = "留言板";
-    els.roomMeta.textContent = "项目板 · 板块 · 任务认领";
-    setConnection("idle", "留言板");
+    els.roomTitle.textContent = "项目";
+    els.roomMeta.textContent = "每个项目一块留言板 · 任务单人认领";
+    setConnection("idle", "项目");
     await refreshBoardAll();
   }
 
@@ -1828,15 +1909,21 @@
       const status = document.createElement("span");
       status.className = `board-chip status-${post.status}`;
       status.textContent = BOARD_STATUS_LABELS[post.status] || post.status;
-      const time = document.createElement("span");
-      time.className = "board-time";
-      time.textContent = formatRoomTime(post.created_at);
-      head.append(kind, category, status, time);
+      head.append(kind, category, status);
 
       const title = document.createElement("h3");
       title.className = "board-card-title";
       title.textContent = post.title;
-      card.append(head, title);
+      const byline = document.createElement("p");
+      byline.className = "board-byline";
+      const author = document.createElement("strong");
+      author.textContent = post.created_by_name || post.created_by;
+      const created = document.createElement("time");
+      created.dateTime = post.created_at;
+      created.textContent = formatDateTime(post.created_at);
+      created.title = post.created_at;
+      byline.append(author, document.createTextNode(" · "), created);
+      card.append(head, title, byline);
 
       if (post.body) {
         const body = document.createElement("p");
@@ -1859,9 +1946,10 @@
       foot.className = "board-card-foot";
       const meta = document.createElement("span");
       meta.className = "board-meta";
-      const parts = [`由 ${post.created_by_name || post.created_by} 发布`];
+      const parts = [];
       if (post.claimed_by_name) parts.push(`认领人 ${post.claimed_by_name}`);
       meta.textContent = parts.join(" · ");
+      if (!parts.length) meta.hidden = true;
       foot.append(meta);
 
       const actions = document.createElement("div");
@@ -2224,6 +2312,7 @@
       return;
     }
     showChatView();
+    updateNavActive("ops");
     const nextTopic = topicId || state.defaultTopic;
     if (state.roomId === roomId && state.topicId === nextTopic && state.messages.length > 0) {
       closeSidebar();
@@ -2282,13 +2371,13 @@
     const url = new URL(window.location.href);
     const wantedRoom = state.roomId || url.searchParams.get("room");
     const wantedTopic = state.topicId || url.searchParams.get("topic") || state.defaultTopic;
-    const found =
-      state.rooms.find(
-        (room) => room.room_id === wantedRoom && room.topic_id === wantedTopic,
-      ) ||
-      state.rooms.find((room) => room.room_id === wantedRoom) ||
-      state.rooms[0] ||
-      null;
+    const found = wantedRoom
+      ? state.rooms.find(
+          (room) => room.room_id === wantedRoom && room.topic_id === wantedTopic,
+        ) ||
+        state.rooms.find((room) => room.room_id === wantedRoom) ||
+        null
+      : null;
 
     if (found) {
       await selectRoom(found.room_id, found.topic_id);
@@ -2297,13 +2386,8 @@
 
     state.roomId = null;
     state.topicId = null;
-    setRoomHeader();
-    renderEmpty(
-      "开始聊天",
-      "让 Agent 通过 MCP 接入，或直接新建一个空群聊。",
-      true,
-    );
-    setConnection("idle", "待连接");
+    // 没有指定房间时进入后台首页：项目留言板。
+    await showBoardView();
   }
 
   function showAuth(message) {
@@ -2473,7 +2557,15 @@
     renderRooms();
   });
 
-  els.boardEntry.addEventListener("click", () => void showBoardView());
+  els.navProjects.addEventListener("click", () => {
+    closeContactsDialog();
+    void showBoardView();
+  });
+  els.navInvites.addEventListener("click", () => openContactsDialog());
+  els.navOps.addEventListener("click", () => {
+    closeContactsDialog();
+    void openOpsChat();
+  });
   els.boardSelect.addEventListener("change", () => {
     state.board.boardId = els.boardSelect.value;
     state.board.category = "";
@@ -2647,6 +2739,8 @@
         ...state.invites.filter((item) => item && item.invite_id !== invite.invite_id),
       ];
       renderInvites();
+      // 以服务端列表为准重新拉一次，避免打开面板时的旧请求把刚生成的接入码覆盖掉。
+      void refreshInvites();
       toast("邀请码已生成，可复制发给对方");
       requestAnimationFrame(() => {
         if (els.enrollResult.hidden) return;
@@ -2689,10 +2783,6 @@
     await copyText(state.handoff, "已复制，粘贴给任意 AI 即可");
   });
 
-  els.contactEditCancel.addEventListener("click", closeContactEdit);
-  els.contactEditDialog.addEventListener("click", (event) => {
-    if (event.target === els.contactEditDialog) closeContactEdit();
-  });
   els.deleteContactCancel.addEventListener("click", closeDeleteContact);
   els.deleteContactDialog.addEventListener("click", (event) => {
     if (event.target === els.deleteContactDialog) closeDeleteContact();
@@ -2700,34 +2790,12 @@
   els.deleteContactConfirm.addEventListener("click", () => {
     void confirmDeleteContact();
   });
-  els.contactEditForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!state.editingContactId) return;
-    els.contactEditError.hidden = true;
-    try {
-      const payload = await api(
-        `/api/contacts/${encodeURIComponent(state.editingContactId)}`,
-        {
-          method: "PATCH",
-          body: {
-            name: els.contactName.value.trim(),
-            role: els.contactRole.value.trim(),
-          },
-        },
-      );
-      const updated = payload.contact;
-      state.contacts = state.contacts.map((contact) =>
-        contact.id === updated.id ? updated : contact,
-      );
-      renderContacts();
-      closeContactEdit();
-      await refreshRooms();
-    } catch (error) {
-      if (error.status !== 401) {
-        els.contactEditError.hidden = false;
-        els.contactEditError.textContent = error.message || "保存失败";
-      }
-    }
+  els.deleteInviteCancel.addEventListener("click", closeDeleteInvite);
+  els.deleteInviteDialog.addEventListener("click", (event) => {
+    if (event.target === els.deleteInviteDialog) closeDeleteInvite();
+  });
+  els.deleteInviteConfirm.addEventListener("click", () => {
+    void confirmDeleteInvite();
   });
 
   els.roomMembersBtn.addEventListener("click", openInvite);
@@ -2906,7 +2974,7 @@
       state.deleteTarget = null;
       els.deleteDialog.hidden = true;
     } else if (!els.deleteContactDialog.hidden) closeDeleteContact();
-    else if (!els.contactEditDialog.hidden) closeContactEdit();
+    else if (!els.deleteInviteDialog.hidden) closeDeleteInvite();
     else if (!els.inviteDialog.hidden) closeInvite();
     else if (!els.newChatDialog.hidden) closeNewChat();
     else if (!els.contactsDialog.hidden) closeContactsDialog();
@@ -2940,6 +3008,7 @@
     // 新成员注册后会自动生成单聊，会话列表需要轮询才能自动出现，不必手动刷新页面。
     void refreshRooms();
     void refreshContacts();
+    if (!els.contactsDialog.hidden) void refreshInvites();
     if (state.board.active) void refreshBoardPosts();
   }, 20000);
 
