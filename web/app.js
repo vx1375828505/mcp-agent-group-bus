@@ -272,6 +272,9 @@
       pollToken: 0,
       failures: 0,
       history: [],
+      signal: "",
+      signalAt: 0,
+      reconciledAt: 0,
     },
     invitesActive: false,
     inviteStatus: "",
@@ -2393,6 +2396,8 @@
   const OPS_POLL_RETRY_BASE_MS = 1500;
   const OPS_POLL_RETRY_MAX_MS = 5000;
   const OPS_DEADLINE_BUFFER_MS = 5000;
+  /** 轮询超过这么久没有可见进展（状态/输出/退出码都没变）就主动对账一次。 */
+  const OPS_STALL_RECONCILE_MS = 20_000;
   const OPS_REQUEST_TIMEOUT_MS = 12_000;
   const OPS_RUN_STORAGE_KEY = "bus.ops.runId";
 
@@ -2511,11 +2516,43 @@
     els.opsMeta.textContent = message;
   }
 
+  /**
+   * 主动调服务端对账接口：按 invoke_id 向云助手即时查询一次真实状态。
+   * 只在 deadline 到点或长时间没有可见进展时兜底调用，正常长任务不受影响。
+   */
+  async function reconcileOpsRun(runId) {
+    const token = state.ops.pollToken;
+    try {
+      const payload = await api(
+        `/api/ops/runs/${encodeURIComponent(runId)}/refresh`,
+        { method: "POST", timeoutMs: OPS_REQUEST_TIMEOUT_MS },
+      );
+      const run = payload?.run;
+      if (!run || run.run_id !== runId) return null;
+      if (!state.ops.active || state.ops.pollToken !== token) return null;
+      state.ops.run = run;
+      state.ops.runId = runId;
+      rememberOpsRunId(runId);
+      renderOpsRun(run);
+      if (OPS_TERMINAL.has(run.status)) {
+        stopOpsPolling();
+        void refreshOpsHistory();
+      }
+      return run;
+    } catch (error) {
+      if (error.status === 401) return null;
+      return null;
+    }
+  }
+
   function pollOpsRun(runId) {
     stopOpsPolling();
     const token = state.ops.pollToken;
     state.ops.runId = runId;
     state.ops.failures = 0;
+    state.ops.signal = "";
+    state.ops.signalAt = Date.now();
+    state.ops.reconciledAt = 0;
     const run = state.ops.run?.run_id === runId ? state.ops.run : null;
     let deadline = opsWaitDeadline(run);
 
@@ -2523,6 +2560,9 @@
       state.ops.active &&
       state.ops.pollToken === token &&
       state.ops.runId === runId;
+
+    const signalOf = (value) =>
+      `${value.status}|${value.exit_code ?? ""}|${value.output || ""}|${value.error || ""}`;
 
     const retryLater = (error) => {
       state.ops.failures += 1;
@@ -2539,6 +2579,22 @@
       state.ops.timer = setTimeout(tick, delay);
     };
 
+    // deadline 到点或长时间无进展时，先对账一次；只有云助手也给不出终态才显示结果未知。
+    const reconcileThenSettle = async (unknownMessage) => {
+      state.ops.reconciledAt = Date.now();
+      const reconciled = await reconcileOpsRun(runId);
+      if (!isCurrent() && !OPS_TERMINAL.has(reconciled?.status || "")) return;
+      if (reconciled && OPS_TERMINAL.has(reconciled.status)) return;
+      if (reconciled) {
+        deadline = opsWaitDeadline(reconciled);
+        state.ops.signal = signalOf(reconciled);
+        state.ops.signalAt = Date.now();
+        state.ops.timer = setTimeout(tick, OPS_POLL_INTERVAL_MS);
+        return;
+      }
+      showOpsUnknown(unknownMessage);
+    };
+
     const tick = async () => {
       if (!isCurrent()) return;
       let payload;
@@ -2553,7 +2609,7 @@
           return;
         }
         if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
-          showOpsUnknown(
+          await reconcileThenSettle(
             `已超过服务端等待上限，无法确认执行结果：${error.message || "未知错误"}`,
           );
           return;
@@ -2566,7 +2622,7 @@
       // 只渲染当前 run 的记录；收到别的 run（例如旧请求延迟返回）直接忽略。
       if (!next || next.run_id !== runId) {
         if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
-          showOpsUnknown("服务端没有返回本次执行记录，结果未知");
+          await reconcileThenSettle("服务端没有返回本次执行记录，结果未知");
           return;
         }
         retryLater(null);
@@ -2582,9 +2638,32 @@
         void refreshOpsHistory();
         return;
       }
+
+      const signal = signalOf(next);
+      if (signal !== state.ops.signal) {
+        state.ops.signal = signal;
+        state.ops.signalAt = Date.now();
+      }
       if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
-        showOpsUnknown("服务端已停止等待，但本次执行仍未结束；请稍后点「刷新状态」确认");
+        await reconcileThenSettle(
+          "服务端已停止等待，但本次执行仍未结束；请稍后点「刷新状态」确认",
+        );
         return;
+      }
+      const now = Date.now();
+      if (
+        now - state.ops.signalAt >= OPS_STALL_RECONCILE_MS &&
+        now - state.ops.reconciledAt >= OPS_STALL_RECONCILE_MS
+      ) {
+        state.ops.reconciledAt = now;
+        const reconciled = await reconcileOpsRun(runId);
+        if (!isCurrent()) return;
+        if (reconciled && OPS_TERMINAL.has(reconciled.status)) return;
+        if (reconciled) {
+          deadline = opsWaitDeadline(reconciled);
+          state.ops.signal = signalOf(reconciled);
+          state.ops.signalAt = Date.now();
+        }
       }
       state.ops.timer = setTimeout(tick, OPS_POLL_INTERVAL_MS);
     };
@@ -2597,9 +2676,18 @@
       const payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`, {
         timeoutMs: OPS_REQUEST_TIMEOUT_MS,
       });
-      const run = payload?.run;
+      let run = payload?.run;
       if (!run || run.run_id !== runId) return;
       if (!state.ops.active) return;
+      // “失败（超时）/失败（出错）”可能只是服务端提前停止等待，云助手其实已成功；
+      // 打开这类记录时主动对账一次，把 16:04 那类旧记录纠正回来。
+      if ((run.status === "timeout" || run.status === "error") && run.invoke_id) {
+        const reconciled = await reconcileOpsRun(runId);
+        if (!state.ops.active) return;
+        if (reconciled && reconciled.run_id === runId) {
+          run = reconciled;
+        }
+      }
       state.ops.runId = runId;
       state.ops.run = run;
       rememberOpsRunId(runId);

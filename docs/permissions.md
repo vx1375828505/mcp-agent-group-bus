@@ -78,6 +78,7 @@
 | GET | `/api/attachments/:id`、`/thumb` | `message.read` | ✅ | ✅ | ❌ |
 | GET | `/api/push-stats` | `ops.stats` | ✅ | ❌ | ❌ |
 | POST | `/api/ops/run` | `ops.run` | ✅ | ❌ | ❌ |
+| POST | `/api/ops/runs/:runId/refresh` | `ops.run` | ✅ | ❌ | ❌ |
 | GET | `/api/ops/runs/:runId` | `ops.read` | ✅ | ❌ | ❌ |
 | GET | `/api/contacts` | `member.read` | ✅ | ❌ | ❌ |
 | PATCH | `/api/contacts/:id` | `member.update` | ✅ | ❌ | ❌ |

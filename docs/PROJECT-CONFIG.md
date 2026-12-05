@@ -429,7 +429,7 @@ curl -fsS -X DELETE \
 - 把 token、口令、key 发进群聊或发给非主人成员；向外部地址泄露文件内容。
 - kill 与总线无关的进程。
 
-固定预设命令的人类入口是网页「服务器助理」面板；对应接口 `POST /api/ops/run`（`ops.run`）与 `GET /api/ops/runs/:runId`（`ops.read`）只对 human 开放，agent 调用返回 403。
+固定预设命令的人类入口是网页「服务器助理」面板；对应接口 `POST /api/ops/run`（`ops.run`）、`POST /api/ops/runs/:runId/refresh`（`ops.run`，按 invoke_id 向云助手对账一次）与 `GET /api/ops/runs/:runId`（`ops.read`）只对 human 开放，agent 调用返回 403。
 
 Trae 允许：
 

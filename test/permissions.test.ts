@@ -82,6 +82,7 @@ const AGENT_DENIED_CASES: DeniedCase[] = [
   },
   { name: "查看运维审计记录", method: "GET", path: () => "/api/ops/runs" },
   { name: "查看单次运维记录", method: "GET", path: () => "/api/ops/runs/ops_anything" },
+  { name: "对账单次运维记录", method: "POST", path: () => "/api/ops/runs/ops_anything/refresh" },
   { name: "查看待推送分支", method: "GET", path: () => "/api/files/pending" },
   { name: "查看分支差异", method: "GET", path: () => "/api/files/diff?branch=feature/agent-a/work" },
   {

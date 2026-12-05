@@ -17,6 +17,7 @@ import { BusError } from "../src/errors.js";
 import { createBusHttpServer } from "../src/http.js";
 import { HUMAN_AGENT, MessageService } from "../src/service.js";
 import type { AgentConfig, BusConfig } from "../src/types.js";
+import type { OpsAuditStore } from "../src/types.js";
 
 const agentA: AgentConfig = {
   id: "agent-a",
@@ -429,6 +430,209 @@ describe("CloudAssistService", () => {
     expect(run.invoke_id).toBe("inv-resume");
   });
 
+  it("执行中进程被杀后，重启服务会按已落库的 invoke_id 补写成功结果", async () => {
+    const dbFile = join(dir, "ops-recovery.db");
+    const firstStore = new MessageStore(openDatabase(dbFile));
+    const first = new CloudAssistService({
+      audit: firstStore,
+      env: CREDS_ENV,
+      client: {
+        async runCommand() {
+          return "inv-killed";
+        },
+        async describeInvocationResults() {
+          return {
+            status: "Running",
+            exitCode: null,
+            output: "",
+            finishedAt: null,
+          };
+        },
+      },
+      // 模拟进程在轮询中途被杀：这个 sleep 永不返回，后续不会再写库。
+      sleep: () => new Promise<void>(() => undefined),
+      pollIntervalMs: 1,
+    });
+
+    const started = first.start(HUMAN_AGENT, "deploy");
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (firstStore.getOpsRun(started.run_id)?.invoke_id === "inv-killed") break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const killedRow = firstStore.getOpsRun(started.run_id)!;
+    expect(killedRow.status).toBe("running");
+    // RunCommand 返回后立刻落库，进程被杀也不丢 invoke_id。
+    expect(killedRow.invoke_id).toBe("inv-killed");
+    firstStore.close();
+
+    const secondStore = new MessageStore(openDatabase(dbFile));
+    const second = new CloudAssistService({
+      audit: secondStore,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    await second.waitFor(started.run_id);
+    const run = second.get(started.run_id)!;
+    expect(run.status).toBe("success");
+    expect(run.invoke_id).toBe("inv-killed");
+    expect(run.exit_code).toBe(0);
+    expect(run.output).toBe("deployed ok\n");
+    expect(run.finished_at).toBeTruthy();
+    secondStore.close();
+  });
+
+  it("启动恢复扫描遇到临时数据库错误会重试，不会静默放弃", async () => {
+    const runId = "ops_recovery_retry";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "restart",
+      command: OPS_COMMANDS.restart.command,
+      status: "running",
+      invoke_id: "inv-retry",
+      exit_code: null,
+      output: "",
+      error: null,
+      started_at: new Date(Date.now() - 1_000).toISOString(),
+      finished_at: null,
+    });
+
+    let failures = 1;
+    const flakyAudit: OpsAuditStore = {
+      createOpsRun: (run) => store!.createOpsRun(run),
+      updateOpsRun: (id, patch) => store!.updateOpsRun(id, patch),
+      getOpsRun: (id) => store!.getOpsRun(id),
+      listRunningOpsRuns: () => {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("SQLITE_BUSY");
+        }
+        return store!.listRunningOpsRuns();
+      },
+      listOpsRuns: (limit) => store!.listOpsRuns(limit),
+    };
+
+    const cloud = new CloudAssistService({
+      audit: flakyAudit,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (store!.getOpsRun(runId)?.status === "success") break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const run = store!.getOpsRun(runId)!;
+    expect(run.status).toBe("success");
+    expect(run.output).toBe("deployed ok\n");
+    expect(failures).toBe(0);
+    // 恢复任务已结束，避免测试结束时还有后台轮询。
+    await cloud.waitFor(runId);
+  });
+
+  it("对账接口按 invoke_id 把已超时记录纠正为成功，终态不重复写", async () => {
+    const runId = "ops_reconcile_timeout";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "deploy",
+      command: OPS_COMMANDS.deploy.command,
+      status: "timeout",
+      invoke_id: "inv-reconcile",
+      exit_code: null,
+      output: "",
+      error: "命令在 900 秒内未完成，服务端已停止等待",
+      started_at: new Date(Date.now() - 5_000).toISOString(),
+      finished_at: new Date().toISOString(),
+    });
+
+    let calls = 0;
+    const client: EcsClient = {
+      async runCommand() {
+        return "unused";
+      },
+      async describeInvocationResults(invokeId) {
+        calls += 1;
+        expect(invokeId).toBe("inv-reconcile");
+        return {
+          status: "Finished",
+          exitCode: 0,
+          output: "deployed ok\n",
+          finishedAt: "2026-12-05T08:46:30Z",
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    const refreshed = await cloud.refresh(runId);
+    expect(refreshed?.status).toBe("success");
+    expect(refreshed?.exit_code).toBe(0);
+    expect(refreshed?.output).toBe("deployed ok\n");
+    expect(refreshed?.finished_at).toBe("2026-12-05T08:46:30Z");
+    expect(refreshed?.error).toBeNull();
+    expect(calls).toBe(1);
+
+    // success 是权威终态，再次对账不再查询、不重复写。
+    const again = await cloud.refresh(runId);
+    expect(again?.status).toBe("success");
+    expect(calls).toBe(1);
+  });
+
+  it("对账查到仍在运行时保留原超时状态，不把记录改回执行中", async () => {
+    const runId = "ops_reconcile_still_running";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "restart",
+      command: OPS_COMMANDS.restart.command,
+      status: "timeout",
+      invoke_id: "inv-still-running",
+      exit_code: null,
+      output: "",
+      error: "命令在 120 秒内未完成，服务端已停止等待",
+      started_at: new Date(Date.now() - 200_000).toISOString(),
+      finished_at: new Date(Date.now() - 1_000).toISOString(),
+    });
+
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: {
+        async runCommand() {
+          return "unused";
+        },
+        async describeInvocationResults() {
+          return {
+            status: "Running",
+            exitCode: null,
+            output: "still working\n",
+            finishedAt: null,
+          };
+        },
+      },
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    const refreshed = await cloud.refresh(runId);
+    expect(refreshed?.status).toBe("timeout");
+    expect(refreshed?.output).toBe("still working\n");
+  });
+
   it("进程重启时还没拿到 invoke_id 的执行标记为可读的出错原因", () => {
     const runId = "ops_resume_no_invoke";
     store!.createOpsRun({
@@ -743,6 +947,60 @@ describe("HTTP 运维接口", () => {
     expect(payload.run.deadline_at).toBeTruthy();
 
     const missing = await fetch(`${baseUrl}/api/ops/runs/ops_not_found`);
+    expect(missing.status).toBe(404);
+  });
+
+  it("human 可调用对账接口纠正超时记录，agent 调用返回 403", async () => {
+    const runId = "ops_http_refresh";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "deploy",
+      command: OPS_COMMANDS.deploy.command,
+      status: "timeout",
+      invoke_id: "inv-http-refresh",
+      exit_code: null,
+      output: "",
+      error: "命令在 900 秒内未完成，服务端已停止等待",
+      started_at: new Date(Date.now() - 5_000).toISOString(),
+      finished_at: new Date().toISOString(),
+    });
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    await startServer(cloud);
+
+    const denied = await fetch(
+      `${baseUrl}/api/ops/runs/${encodeURIComponent(runId)}/refresh`,
+      { method: "POST", headers: bearer(agentA.token) },
+    );
+    expect(denied.status).toBe(403);
+
+    const methodNotAllowed = await fetch(
+      `${baseUrl}/api/ops/runs/${encodeURIComponent(runId)}/refresh`,
+    );
+    expect(methodNotAllowed.status).toBe(405);
+
+    const reconciled = await fetch(
+      `${baseUrl}/api/ops/runs/${encodeURIComponent(runId)}/refresh`,
+      { method: "POST" },
+    );
+    expect(reconciled.status).toBe(200);
+    const payload = (await reconciled.json()) as {
+      run: { status: string; exit_code: number; output: string };
+    };
+    expect(payload.run.status).toBe("success");
+    expect(payload.run.exit_code).toBe(0);
+    expect(payload.run.output).toBe("deployed ok\n");
+
+    const missing = await fetch(`${baseUrl}/api/ops/runs/ops_missing/refresh`, {
+      method: "POST",
+    });
     expect(missing.status).toBe(404);
   });
 

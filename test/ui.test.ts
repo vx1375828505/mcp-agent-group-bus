@@ -249,6 +249,8 @@ describe("web page", () => {
     for (const token of [
       "/api/ops/command",
       "/api/ops/runs?limit=50",
+      "/refresh",
+      "reconcileOpsRun",
       "runOpsFreeCommand",
       "copyOpsRun",
       "opsRunText",

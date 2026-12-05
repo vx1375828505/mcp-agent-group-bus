@@ -640,6 +640,27 @@ async function handleApi(
     return true;
   }
 
+  // 对账：按 invoke_id 向云助手即时查询一次真实状态并回写。
+  // 用于服务端已停止等待（timeout/error）或前端轮询无进展时的最后兜底。
+  const opsRunRefreshMatch = /^\/api\/ops\/runs\/([^/]+)\/refresh$/.exec(pathname);
+  if (opsRunRefreshMatch) {
+    requirePermission(identity, "ops.run");
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    if (!cloudAssist) {
+      throw new BusError("INTERNAL", "ops runner is not configured", 503);
+    }
+    const run = await cloudAssist.refresh(decodeURIComponent(opsRunRefreshMatch[1]));
+    if (!run) {
+      throw new BusError("NOT_FOUND", "ops run not found", 404);
+    }
+    writeJson(res, 200, { run });
+    return true;
+  }
+
   const opsRunMatch = /^\/api\/ops\/runs\/([^/]+)$/.exec(pathname);
   if (opsRunMatch) {
     requirePermission(identity, "ops.read");

@@ -2,7 +2,12 @@ import { createHmac, randomUUID } from "node:crypto";
 import { BusError } from "./errors.js";
 import { actorKind } from "./permissions.js";
 import type { PermissionActor } from "./permissions.js";
-import type { OpsAuditStore, OpsRunRecord, OpsRunView } from "./types.js";
+import type {
+  OpsAuditStore,
+  OpsRunPatch,
+  OpsRunRecord,
+  OpsRunView,
+} from "./types.js";
 
 /**
  * 服务器助理面板有两种执行入口：
@@ -192,7 +197,7 @@ export interface EcsClient {
 
 export type FetchLike = (
   input: string,
-  init?: { method?: string; headers?: Record<string, string> },
+  init?: { method?: string; headers?: Record<string, string>; signal?: AbortSignal },
 ) => Promise<{
   ok: boolean;
   status: number;
@@ -202,9 +207,13 @@ export type FetchLike = (
 export type AliyunClientOptions = {
   fetch?: FetchLike;
   now?: () => Date;
+  /** 单次云助手 HTTP 请求超时；避免接口挂起时轮询永远不返回、记录一直停在 running。 */
+  requestTimeoutMs?: number;
 };
 
 const ECS_API_VERSION = "2014-05-26";
+/** 云助手 API 单次请求上限：远小于命令超时，挂起时会失败重试而不是一直卡住。 */
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const ECS_ENDPOINT_PREFIX = "https://ecs.";
 const ECS_ENDPOINT_SUFFIX = ".aliyuncs.com/";
 
@@ -243,6 +252,7 @@ export function createAliyunEcsClient(
 ): EcsClient {
   const fetcher = options.fetch ?? fetch;
   const now = options.now ?? (() => new Date());
+  const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   async function request(
     action: string,
@@ -273,47 +283,60 @@ export function createAliyunEcsClient(
     const url = `${ECS_ENDPOINT_PREFIX}${credentials.regionId}${ECS_ENDPOINT_SUFFIX}?${query}`;
 
     let response: Awaited<ReturnType<FetchLike>>;
+    // 没有超时的 fetch 一旦卡住，轮询就再也不会检查 deadline，记录会永远停在 running。
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
-      response = await fetcher(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-      });
-    } catch (error) {
-      throw new BusError(
-        "INTERNAL",
-        `Aliyun ${action} request failed: ${
-          error instanceof Error ? error.message : "network error"
-        }`,
-        502,
-      );
-    }
-
-    const text = await response.text();
-    let payload: Record<string, unknown> = {};
-    if (text.trim()) {
       try {
-        payload = JSON.parse(text) as Record<string, unknown>;
-      } catch {
+        response = await fetcher(url, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+      } catch (error) {
+        const aborted = controller.signal.aborted;
         throw new BusError(
           "INTERNAL",
-          `Aliyun ${action} returned a non-JSON response`,
+          `Aliyun ${action} request failed: ${
+            aborted
+              ? `timeout after ${requestTimeoutMs}ms`
+              : error instanceof Error
+                ? error.message
+                : "network error"
+          }`,
           502,
-          { status: response.status },
         );
       }
-    }
 
-    if (!response.ok) {
-      const code = String(payload.Code ?? payload.code ?? response.status);
-      const message = String(payload.Message ?? payload.message ?? "");
-      throw new BusError(
-        "INTERNAL",
-        `Aliyun ${action} failed: ${code}${message ? `: ${message}` : ""}`,
-        502,
-        { status: response.status, code },
-      );
+      const text = await response.text();
+      let payload: Record<string, unknown> = {};
+      if (text.trim()) {
+        try {
+          payload = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          throw new BusError(
+            "INTERNAL",
+            `Aliyun ${action} returned a non-JSON response`,
+            502,
+            { status: response.status },
+          );
+        }
+      }
+
+      if (!response.ok) {
+        const code = String(payload.Code ?? payload.code ?? response.status);
+        const message = String(payload.Message ?? payload.message ?? "");
+        throw new BusError(
+          "INTERNAL",
+          `Aliyun ${action} failed: ${code}${message ? `: ${message}` : ""}`,
+          502,
+          { status: response.status, code },
+        );
+      }
+      return payload;
+    } finally {
+      clearTimeout(timer);
     }
-    return payload;
   }
 
   return {
@@ -394,6 +417,9 @@ const TERMINAL_STATUSES = new Set([
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const POLL_GRACE_MS = 30_000;
 const MAX_DESCRIBE_FAILURES = 3;
+/** 启动恢复扫描遇到临时错误时的退避重试次数与基数。 */
+const MAX_RECOVERY_ATTEMPTS = 5;
+const RECOVERY_RETRY_BASE_MS = 500;
 
 /** 预设命令用各自的超时；自由命令用统一的 600 秒。 */
 function timeoutFor(commandId: string): number {
@@ -471,6 +497,8 @@ export class CloudAssistService {
   private readonly pollIntervalMs: number;
   private readonly now: () => Date;
   private readonly tasks = new Map<string, Promise<void>>();
+  private recoveryAttempts = 0;
+  private recoveryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(options: CloudAssistOptions) {
     this.audit = options.audit;
@@ -577,14 +605,20 @@ export class CloudAssistService {
    * 重启/部署会打断正在执行命令的总线进程。进程重启后，数据库里仍会留下
    * status=running 的记录和 invoke_id；这里接着用 invoke_id 轮询云助手，
    * 让前端重连后能看到真实结果，而不是永远停在“执行中”。
+   *
+   * 恢复扫描本身也可能撞上启动瞬间的 SQLITE_BUSY 等临时错误；旧实现直接
+   * `catch { return }` 吞掉，之后再无重试，记录就会永远停在 running。这里
+   * 改成有限次退避重试，确保扫描失败不会变成“静默放弃”。
    */
   private recoverInterruptedRuns(): void {
     let rows: OpsRunRecord[];
     try {
       rows = this.audit.listRunningOpsRuns();
     } catch {
+      this.scheduleRecoveryRetry();
       return;
     }
+    this.recoveryAttempts = 0;
     if (rows.length === 0) return;
 
     let client: EcsClient | undefined;
@@ -626,6 +660,55 @@ export class CloudAssistService {
       });
       this.tasks.set(row.run_id, task);
     }
+  }
+
+  private scheduleRecoveryRetry(): void {
+    if (this.recoveryTimer || this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) return;
+    this.recoveryAttempts += 1;
+    const delay = RECOVERY_RETRY_BASE_MS * this.recoveryAttempts;
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = undefined;
+      this.recoverInterruptedRuns();
+    }, delay);
+    // 只为补扫，不因为它阻止进程正常退出。
+    this.recoveryTimer.unref?.();
+  }
+
+  /**
+   * 按 invoke_id 向云助手即时查询一次真实状态并回写。
+   * - success / failed 是权威终态，不重复查询、不重复写；
+   * - timeout / error / running 且已有 invoke_id 时才查询，用于纠正
+   *   “服务端已停止等待，但云助手其实已经成功/失败”的旧记录；
+   * - 查询失败或没有 invoke_id 时原样返回，前端再显示“结果未知”。
+   */
+  async refresh(runId: string): Promise<OpsRunView | undefined> {
+    const row = this.audit.getOpsRun(runId);
+    if (!row) return undefined;
+    if (row.status === "success" || row.status === "failed") return this.view(row);
+    if (!row.invoke_id) return this.view(row);
+
+    let client: EcsClient | undefined;
+    try {
+      client = this.client ?? this.createClient(readAliyunCredentials(this.env));
+    } catch {
+      client = undefined;
+    }
+    if (!client) return this.view(row);
+
+    const timeoutSeconds = timeoutFor(row.command_id);
+    try {
+      const snapshot = await client.describeInvocationResults(row.invoke_id);
+      this.applySnapshot(
+        runId,
+        timeoutSeconds,
+        snapshot,
+        deadlineFor(row.started_at, timeoutSeconds),
+      );
+    } catch {
+      // 查询失败保留原记录，由前端显示“结果未知”作为最后兜底。
+    }
+    const updated = this.audit.getOpsRun(runId);
+    return updated ? this.view(updated) : undefined;
   }
 
   private markInterrupted(runId: string, reason: string): void {
@@ -686,6 +769,8 @@ export class CloudAssistService {
     );
 
     try {
+      // RunCommand 返回后第一时间把 invoke_id 落库；之后即使命令自身的
+      // systemctl restart 杀掉本进程，新进程也能凭这条记录继续查询云助手。
       const invokeId = await client.runCommand(command, timeoutSeconds);
       this.audit.updateOpsRun(runId, { invoke_id: invokeId });
       await this.poll(runId, timeoutSeconds, client, invokeId, deadline);
@@ -726,35 +811,78 @@ export class CloudAssistService {
         continue;
       }
 
-      const status = snapshot.status.toLowerCase();
-      if (TERMINAL_STATUSES.has(status)) {
-        const succeeded = invocationSucceeded(snapshot);
-        this.audit.updateOpsRun(runId, {
-          status: succeeded ? "success" : status === "timeout" ? "timeout" : "failed",
-          exit_code: snapshot.exitCode,
-          output: snapshot.output,
-          error: succeeded ? null : describeInvocationFailure(snapshot),
-          finished_at: snapshot.finishedAt ?? this.now().toISOString(),
-        });
-        return;
-      }
-
-      this.audit.updateOpsRun(runId, {
-        status: "running",
-        output: snapshot.output,
-        error: null,
-      });
-
-      if (this.now().getTime() >= deadline) {
-        this.audit.updateOpsRun(runId, {
-          status: "timeout",
-          error: `命令在 ${timeoutSeconds} 秒内未完成，服务端已停止等待（云助手最终状态 ${snapshot.status || "Unknown"}）`,
-          finished_at: this.now().toISOString(),
-        });
-        return;
-      }
-
+      const terminal = this.applySnapshot(
+        runId,
+        timeoutSeconds,
+        snapshot,
+        deadline,
+      );
+      if (terminal || this.now().getTime() >= deadline) return;
       await this.sleep(this.pollIntervalMs);
     }
+  }
+
+  /**
+   * 把一次云助手快照写回审计记录。返回是否已进入终态。
+   * 写回本身幂等：值没变就不写，避免恢复任务和前端对账同时命中时重复更新。
+   */
+  private applySnapshot(
+    runId: string,
+    timeoutSeconds: number,
+    snapshot: InvocationSnapshot,
+    deadline: number,
+  ): boolean {
+    const status = snapshot.status.toLowerCase();
+    if (TERMINAL_STATUSES.has(status)) {
+      const succeeded = invocationSucceeded(snapshot);
+      this.writeIfChanged(runId, {
+        status: succeeded ? "success" : status === "timeout" ? "timeout" : "failed",
+        exit_code: snapshot.exitCode,
+        output: snapshot.output,
+        error: succeeded ? null : describeInvocationFailure(snapshot),
+        finished_at: snapshot.finishedAt ?? this.now().toISOString(),
+      });
+      return true;
+    }
+
+    if (this.now().getTime() >= deadline) {
+      const current = this.audit.getOpsRun(runId);
+      if (current && (current.status === "timeout" || current.status === "error")) {
+        // 已经判定“停止等待”的记录只补最新输出，不把终态改回 running。
+        this.writeIfChanged(runId, { output: snapshot.output });
+      } else {
+        this.writeIfChanged(runId, {
+          status: "timeout",
+          output: snapshot.output,
+          error: `命令在 ${timeoutSeconds} 秒内未完成，服务端已停止等待（云助手最终状态 ${snapshot.status || "Unknown"}）`,
+          finished_at: current?.finished_at ?? this.now().toISOString(),
+        });
+      }
+      return true;
+    }
+
+    const current = this.audit.getOpsRun(runId);
+    if (current && (current.status === "timeout" || current.status === "error")) {
+      // 对账时即使还没到 deadline，也不把“已停止等待”的记录改回执行中。
+      this.writeIfChanged(runId, { output: snapshot.output });
+      return true;
+    }
+
+    this.writeIfChanged(runId, {
+      status: "running",
+      output: snapshot.output,
+      error: null,
+    });
+    return false;
+  }
+
+  private writeIfChanged(runId: string, patch: OpsRunPatch): void {
+    const current = this.audit.getOpsRun(runId);
+    if (!current) return;
+    const record = current as unknown as Record<string, unknown>;
+    const changed = Object.entries(patch).some(
+      ([key, value]) => record[key] !== value,
+    );
+    if (changed) this.audit.updateOpsRun(runId, patch);
   }
 }
