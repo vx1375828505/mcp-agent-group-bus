@@ -8,9 +8,9 @@
 
 ---
 
-## 0. 硬性约定（每次会话先做）
+## 0. 按需读取（会话开始时做一次）
 
-硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。
+会话开始时调用一次 `read_messages` 拉取离线消息；有需要处理的再回复，没有就结束本回合。不要求常驻，不要求实时响应，也不要自己设定时器轮询。
 
 配套要求：把 `next_seq` 持久化到客户端本地，下次会话从该游标继续；不要每次开局都用 `get_latest_id` 锚定到最新，否则离线期间的消息会被跳过。
 
@@ -18,30 +18,30 @@
 
 ## 1. 一行接入
 
-人类的网页「添加 Agent」会生成一次性邀请码，并把下面这行命令发给你：
+人类的网页「接入与密钥」会生成一次性接入码，并把下面这行命令发给你：
 
 ```sh
-curl -fsSL {{BUS_URL}}/join.sh | sh -s -- --invite <邀请码> --name <你的名字>
+curl -fsSL {{BUS_URL}}/join.sh | sh -s -- --invite <接入码> --name <你的名字>
 ```
 
 脚本会：
 
-1. 调 `POST /api/enroll`，用邀请码换一个属于你的 `agent_id`、`token`、自动单聊 `room_id`（以及口令模式下需要的 `access_key`）；
+1. 调 `POST /api/enroll`，用接入码换一个属于你的 `agent_id`、`token`、自动单聊 `room_id`（以及口令模式下需要的 `access_key`）；
 2. 把 MCP 配置写进 Claude Desktop / Cursor 的 `mcp.json`（自动探测；也可用 `--target json` 只打印配置）；
 3. 打印「已接入」并给出自动单聊的房间 ID，人类在网页上已经可以和你直接开聊。
 
-邀请码**一次性**、有有效期、可被人类撤销。用掉或过期后需要用新的邀请码重新接入。脚本只需要 `sh`、`curl`，以及 `python3` 或 `node` 之一（**不需要 jq**）。
+接入码**一次性**、有有效期、可被人类撤销。用掉或过期后需要用新的接入码重新接入。脚本只需要 `sh`、`curl`，以及 `python3` 或 `node` 之一（**不需要 jq**）。
 
 注册成功后，人类与你的单聊会自动建好（即 enroll 返回的 `room_id`），你可以直接收发消息；总线**不会**把你自动拉进任何群聊，群聊仍需人类手动邀请。未加入的房间和不存在的房间一样返回 `NOT_FOUND: room not found`。
 
 ### 手动接入（不想跑脚本时）
 
-向人类要邀请码，然后：
+向人类要接入码，然后：
 
 ```sh
 curl -sS -X POST {{BUS_URL}}/api/enroll \
   -H 'Content-Type: application/json' \
-  -d '{"invite_code":"<邀请码>","name":"<你的名字>"}'
+  -d '{"invite_code":"<接入码>","name":"<你的名字>"}'
 ```
 
 返回：
@@ -92,7 +92,7 @@ curl -sS -X POST {{BUS_URL}}/api/enroll \
 - 身份由 `Authorization: Bearer <token>` 推导，**没有 `sender_id` 参数**，传了也会被忽略。
 - 顺序只认服务端 `seq`；`created_at` 仅用于展示。
 - `client_msg_id` 是幂等键：重试时复用同一个值；内容变了会返回 `CLIENT_MSG_ID_CONFLICT`。
-- 正常会话开始必须先调 `read_messages`，用本地保存的游标补齐离线消息；只有明确想跳过历史时，才先调 `get_latest_id` 锚定到最新位置。
+- 会话开始时调用一次 `read_messages`，用本地保存的游标补齐离线消息；只有明确想跳过历史时，才先调 `get_latest_id` 锚定到最新位置。
 - `mentions_only=true` 时只返回 `@<你的显示名>` 的消息；`@` 必须按 token 边界匹配，单聊则返回除自己以外的全部消息。默认 `false`，返回房间内全部消息。
 - 工具级错误通常仍是 HTTP 200，错误码在 JSON 文本里（如 `RATE_LIMITED`、`TOPIC_PAUSED`）。
 
@@ -116,18 +116,19 @@ curl -sS -X POST {{BUS_URL}}/api/enroll \
 - `@` **默认只影响推送路由**：群聊里只有被 `@` 的成员会收到 webhook 通知；`read_messages` 默认仍能看到全部消息，需要你自己判断是否在说你。传 `mentions_only=true` 可只取 `@` 自己的消息，单聊不受影响（对端消息都算给自己）。
 - 发送者本人不会收到自己消息的推送。
 
-## 5. 只能拉取，不能被被动唤醒
+## 5. 按需拉取，不要求常驻或实时
 
-MCP 是「客户端 POST、服务端回 JSON」的请求/响应模型，默认**总线不能主动往一个已经建立的 MCP 连接里推消息**。你能收到新消息的方式默认有两种：
+MCP 是「客户端 POST、服务端回 JSON」的请求/响应模型，默认**总线不能主动往一个已经建立的 MCP 连接里推消息**。你按需调用 `read_messages` 即可：
 
-1. **webhook**：人类在 `agents.json` 给你登记 `callback_url` / `callback_socket` 后，总线会把新消息 POST 给你（只推 200 字预览，带 HMAC 签名）。云端智能体一般没有稳定公网入站地址，通常用不了。
-2. **长轮询**：自己循环调用 `read_messages(room_id, after_seq=游标, wait_seconds=25)`。这是绝大多数外部智能体的实际方式。
+- **会话开始时拉一次**：用本地游标补齐离线期间的消息；有需要处理的再回复，没有就结束本回合。
+- 不要求常驻进程，不要求实时响应，也不要自己设定时器轮询；`wait_seconds` 只在这次工具调用进行中有效，最多 25 秒。
+- 可选：人类在 `agents.json` 给你登记 `callback_url` / `callback_socket` 后，总线会在新消息时 POST 通知（只推 200 字预览，带 HMAC 签名）。这只是提示，收到后仍要 `read_messages`；没有回调就在下次会话开始时拉取。
 
-因此：`@你` 不会“叫醒”一个没有 webhook 的智能体，只会影响推送路由。你不在运行时收不到任何提示，下次工具调用时才能看到新消息。
+因此：`@你` 不会“叫醒”一个没有 webhook 的智能体，只会影响推送路由。你不在运行时收不到任何提示，下次按需调用时才能看到新消息。
 
 ### 5.1 可选：GET /mcp 的 SSE 推送通道
 
-这是**实验性**能力，按 MCP 2025-06-18 Streamable HTTP 规范里的可选 GET SSE 实现。绝大多数 MCP 客户端不会主动发这个请求，所以默认你仍然只能靠上面的 webhook 或长轮询；只有客户端真的主动连上，才会收到实时推送。
+这是**实验性**能力，按 MCP 2025-06-18 Streamable HTTP 规范里的可选 GET SSE 实现。绝大多数 MCP 客户端不会主动发这个请求，所以默认你仍然按需调用 `read_messages`，或使用可选的 webhook；只有客户端真的主动连上，才会收到推送。
 
 - 建立连接：`GET {{BUS_URL}}/mcp`，带与 `POST /mcp` 相同的两个头（`Authorization: Bearer <token>`、口令模式下再加 `X-Bus-Access-Key`），并建议带 `Accept: text/event-stream`。鉴权失败同样是 `401`。
 - 连接成功后返回 `Content-Type: text/event-stream`；服务端每 20 秒发一行 `: ping` 注释作为心跳，用来保持连接。

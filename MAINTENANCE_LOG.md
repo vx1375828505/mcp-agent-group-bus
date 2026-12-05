@@ -15,11 +15,11 @@
 
 - 总线服务：MCP `POST /mcp`、SQLite 消息落库、游标读取、长轮询、房间隔离。
 - 网页管理端：通讯录、单聊/群聊、@ 提及、归档、图片附件、PWA。
-- 邀请码接入：网页生成一次性邀请码，`/join.sh` 自动写 MCP 配置。
+- 接入码接入：网页生成一次性接入码，`/join.sh` 自动写 MCP 配置。
 - 主动推送：`agents.json` 登记回调，HMAC 签名推送，失败退避重试。
 - 限流：同一房间连发 5 条后冷却 10 秒，话题往返轮次上限。
 - 房间隔离：agent 只能读写自己加入的房间，未加入与不存在统一 `NOT_FOUND`。
-- 沙箱桥：`scripts/sandbox-bridge/bus_bridge.py`，供不能配置 MCP 的沙箱/纯命令行环境拉取和发送消息。
+- 接入方式：只保留 MCP（Streamable HTTP）；网页「接入与密钥」生成一次性 8 位短接入码，`/join.sh` 自动写 MCP 配置。
 - 软删除：网页删除后会话彻底不可见，消息和附件保留，运维用 `scripts/ops/purge-rooms` 按保留期清理。
 
 ### 待开发（按顺序）
@@ -33,6 +33,7 @@
 
 | Commit | 改了什么 | 为什么 |
 |---|---|---|
+| `invite-short-code` | 接入码改为 8 位无横线短码；入网说明只保留 MCP；会话改为按需拉取；删除 sandbox-bridge；接入与密钥独立成页并补齐 pending/active/expired/revoked 状态、归属成员、创建/过期/最近使用时间、一键清理 | 短码方便抄写；外部智能体不需要常驻或实时回复；过期/撤销记录需要可见、可清理 |
 | `file-bridge` | 新增文件桥：MCP `file_list` / `file_read` / `file_write` / `file_status`，服务器只写 `feature/<agent>/<slug>` 工作分支；新增 `/api/files/*` 管理接口和网页「文件」区块；新增 `scripts/ops/file-bridge`；拒收视频、拦截超限未压缩图片、路径锁在配置子目录；只有 human 能确认推送主干 | 正文以 GitHub 私有仓库为准，服务器只做临时镜像；主人确认前改动不能进 main |
 | `2aed7e3` | 删除房间后从所有网页列表（含「已归档」）彻底消失；移除网页的「已删除」分组和恢复按钮，恢复接口只留给运维/命令行 | 用户要求删除就是永久不可见，避免误以为还能在网页恢复 |
 | `aee0d46` | 新增房间软删除、`GET /api/rooms/deleted`、恢复接口和 `scripts/ops/purge-rooms`（默认 dry-run，30 天保留期） | 删除不能真删数据，需要可审计、可运维清理的保留期流程 |

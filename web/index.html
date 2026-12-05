@@ -37,7 +37,7 @@
           <span class="nav-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-1a2 2 0 0 0 0-4V8zM9 6v12M13 9h5M13 13h5"/></svg>
           </span>
-          <span class="nav-text"><strong>接入码</strong><span>生成 · 有效期 · 删除</span></span>
+          <span class="nav-text"><strong>接入与密钥</strong><span>接入码 · 临时密钥 · 状态</span></span>
         </button>
         <button class="admin-nav-item" id="navOps" type="button">
           <span class="nav-icon" aria-hidden="true">
@@ -155,6 +155,56 @@
         </div>
       </section>
 
+      <section class="board" id="invitesView" aria-label="接入码与临时密钥" hidden>
+        <div class="board-head">
+          <strong class="board-title">接入码与临时密钥</strong>
+          <button class="btn ghost" id="inviteRefresh" type="button">刷新</button>
+        </div>
+        <p class="board-desc">
+          接入码是一次性临时密钥：8 位短码、可设有效期、可撤销。删除已激活接入码会同时删除对应成员。
+        </p>
+        <div class="invite-toolbar">
+          <div class="board-tabs" id="inviteStatusTabs" role="tablist" aria-label="接入码状态筛选"></div>
+          <button class="btn danger" id="inviteCleanup" type="button">清理已过期 / 已撤销</button>
+        </div>
+        <div class="add-agent-card">
+          <div class="add-agent-icon" aria-hidden="true">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M15 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-4A3.5 3.5 0 0 0 4 17.5V19M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 8v6M15 11h6"/></svg>
+          </div>
+          <div class="add-agent-body">
+            <strong>生成接入码</strong>
+            <p>填一个名字并选择有效期，生成一次性接入码和一行命令；把命令发给对方，对方跑完即接入。接入码用过即失效，也可以随时撤销或删除。</p>
+            <form class="enroll-form" id="enrollForm">
+              <input id="enrollName" maxlength="64" autocomplete="off" placeholder="Agent 名字，例如 豆包" required>
+              <select id="enrollTtl" aria-label="接入码有效期">
+                <option value="1">1 小时</option>
+                <option value="24" selected>24 小时</option>
+                <option value="168">7 天</option>
+                <option value="720">30 天</option>
+              </select>
+              <button class="btn primary" id="enrollCreate" type="submit">生成接入码</button>
+            </form>
+            <p class="form-error" id="enrollError" hidden></p>
+            <div class="enroll-result" id="enrollResult" hidden>
+              <div class="enroll-code-row">
+                <code class="enroll-code" id="enrollCode"></code>
+                <button class="btn ghost" id="copyInviteCode" type="button">复制接入码</button>
+              </div>
+              <p class="enroll-meta" id="enrollMeta"></p>
+              <button class="btn primary" id="copyAiPrompt" type="button">生成接入说明并复制</button>
+              <pre class="ai-prompt" id="aiPrompt" hidden></pre>
+            </div>
+            <div class="invite-list" id="inviteList"></div>
+          </div>
+        </div>
+        <div class="dialog-section-head">
+          <span>成员</span>
+          <span class="dialog-section-hint">只显示名字</span>
+        </div>
+        <div class="contact-list" id="contactList"></div>
+        <p class="dialog-hint">接入码与成员的对应关系见上方列表；删除已激活的接入码会同时移除对应成员。</p>
+      </section>
+
       <div class="new-pill" id="newPill" hidden>
         <button type="button" id="jumpLatest">有新消息</button>
       </div>
@@ -196,53 +246,6 @@
     </div>
   </div>
 
-  <div class="dialog-backdrop" id="contactsDialog" hidden>
-    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="contactsTitle">
-      <div class="dialog-head">
-        <h2 id="contactsTitle">接入码</h2>
-        <button class="icon-btn" id="contactsClose" type="button" aria-label="关闭接入码">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
-        </button>
-      </div>
-      <div class="add-agent-card">
-        <div class="add-agent-icon" aria-hidden="true">
-          <svg class="icon" viewBox="0 0 24 24"><path d="M15 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-4A3.5 3.5 0 0 0 4 17.5V19M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 8v6M15 11h6"/></svg>
-        </div>
-        <div class="add-agent-body">
-          <strong>生成接入码</strong>
-          <p>填一个名字并选择有效期，生成一次性接入码和一行命令；把命令发给对方，对方跑完即接入。接入码用过即失效，也可以随时删除。</p>
-          <form class="enroll-form" id="enrollForm">
-            <input id="enrollName" maxlength="64" autocomplete="off" placeholder="Agent 名字，例如 豆包" required>
-            <select id="enrollTtl" aria-label="接入码有效期">
-              <option value="1">1 小时</option>
-              <option value="24" selected>24 小时</option>
-              <option value="168">7 天</option>
-              <option value="720">30 天</option>
-            </select>
-            <button class="btn primary" id="enrollCreate" type="submit">生成接入码</button>
-          </form>
-          <p class="form-error" id="enrollError" hidden></p>
-          <div class="enroll-result" id="enrollResult" hidden>
-            <div class="enroll-code-row">
-              <code class="enroll-code" id="enrollCode"></code>
-              <button class="btn ghost" id="copyInviteCode" type="button">复制邀请码</button>
-            </div>
-            <p class="enroll-meta" id="enrollMeta"></p>
-            <button class="btn primary" id="copyAiPrompt" type="button">生成接入说明并复制</button>
-            <pre class="ai-prompt" id="aiPrompt" hidden></pre>
-          </div>
-          <div class="invite-list" id="inviteList"></div>
-        </div>
-      </div>
-      <div class="dialog-section-head">
-        <span>成员</span>
-        <span class="dialog-section-hint">只显示名字</span>
-      </div>
-      <div class="contact-list" id="contactList"></div>
-      <p class="dialog-hint">接入码与成员的对应关系见上方列表；删除已使用的接入码会同时移除对应成员。</p>
-    </div>
-  </div>
-
   <div class="dialog-backdrop" id="deleteInviteDialog" hidden>
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="deleteInviteTitle">
       <h2 id="deleteInviteTitle">删除接入码？</h2>
@@ -250,6 +253,17 @@
       <div class="dialog-actions">
         <button class="btn ghost" id="deleteInviteCancel" type="button">取消</button>
         <button class="btn danger" id="deleteInviteConfirm" type="button">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="cleanupInvitesDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="cleanupInvitesTitle">
+      <h2 id="cleanupInvitesTitle">清理已过期 / 已撤销的接入码？</h2>
+      <p class="dialog-desc" id="cleanupInvitesDesc"></p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="cleanupInvitesCancel" type="button">取消</button>
+        <button class="btn danger" id="cleanupInvitesConfirm" type="button">确认清理</button>
       </div>
     </div>
   </div>

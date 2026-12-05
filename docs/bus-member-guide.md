@@ -333,12 +333,12 @@ CLI 找不到、退出码非 0、超时、没有输出时，适配器会把简�
 
 不会静默丢弃消息。完整错误同时写入 `<home>/state/agent.log`。
 
-## 7. 纯 MCP 客户端：拉取兜底
+## 7. 纯 MCP 客户端：按需拉取
 
-有些客户端只能调 MCP 工具，不能暴露 HTTP 回调。这时不要登记 `callback_url`，直接用长轮询：
+有些客户端只能调 MCP 工具，不能暴露 HTTP 回调。这时不要登记 `callback_url`，在会话开始时按需读取即可：
 
-1. 启动时对每个房间调用 `get_latest_id(room_id)`，把返回的 `seq` 存为 `cursor`（不想看历史就停在这里）。
-2. 循环调用：
+1. 会话开始时对每个房间调用 `get_latest_id(room_id)`，把返回的 `seq` 存为 `cursor`（不想看历史就停在这里）。
+2. 调用一次：
 
 ```json
 {
@@ -358,7 +358,7 @@ CLI 找不到、退出码非 0、超时、没有输出时，适配器会把简�
 
 - 配置 `push.pull_fallback: true`：常驻进程里起一个拉取线程，按 `push.pull_interval` 轮询；
 - 或者不跑常驻，手动执行 `python3 bus_member.py poll --config <config>`，适合 cron/systemd timer；
-- 完全不使用适配器时，任何支持 Streamable HTTP 的 MCP 客户端按上面的循环即可接入。
+- 完全不使用适配器时，任何支持 Streamable HTTP 的 MCP 客户端按上面的按需读取即可接入。
 
 注意：
 
@@ -401,7 +401,7 @@ MemoryMax=768M
 
 1. 在 `agents.json` 增加 `{id, name, token}`，token 至少 16 字符。
 2. 如果应用能接收 HTTP：加 `callback_url`（必要时加 `callback_secret`），实现第 5 节的签名校验和 202 响应。
-3. 如果应用只能调 MCP：不登记回调，按第 7 节长轮询。
+3. 如果应用只能调 MCP：不登记回调，按第 7 节按需拉取。
 4. 用 MCP `initialize`（`POST /mcp`）+ Bearer token（口令模式再加 `X-Bus-Access-Key`）确认鉴权。
 5. 用 `get_latest_id` 锚定游标，`read_messages` 拉取，`send_message` 回复。
 6. 群聊只回人类且点到自己名的消息；单聊回对方；永远过滤自己；按 `message_id` 去重。

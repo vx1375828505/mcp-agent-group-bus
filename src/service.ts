@@ -53,7 +53,7 @@ const MAX_BOARD_CATEGORY_LABEL_LENGTH = 20;
 const MAX_BOARD_POSTS_LIMIT = 200;
 const BOARD_STATUSES: readonly BoardPostStatus[] = ["open", "claimed", "done", "closed"];
 
-// 单聊房间 ID 只由对方 agent id 决定：注册时自动建房与邀请码里预填的房间必须一致。
+// 单聊房间 ID 只由对方 agent id 决定：注册时自动建房与接入码里预填的房间必须一致。
 export function directRoomId(agentId: string): string {
   return `dm_${createHash("sha256").update(agentId).digest("hex").slice(0, 16)}`;
 }

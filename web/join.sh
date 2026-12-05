@@ -6,14 +6,8 @@
 #
 # 只需要 sh + curl + python3 或 node 之一（不需要 jq）。
 #
-# 如果本机没有 Cursor / Claude Desktop 的 MCP 配置（例如沙箱、容器、纯命令行），
-# 本脚本只打印通用 JSON，不会改动任何文件；这类环境请改用 sandbox-bridge：
-#
-#   python3 scripts/sandbox-bridge/bus_bridge.py --bus-url <总线地址> \
-#       --token <token> --rooms <房间ID> --once
-#
-# 也可以直接从总线取脚本：
-#   curl -fsSL <总线地址>/sandbox-bridge/bus_bridge.py -o bus_bridge.py
+# 只支持 MCP 接入：会写入 Cursor / Claude Desktop 的 MCP 配置；
+# 没有配置文件的客户端只打印可粘贴的 mcpServers JSON，不会改动任何文件。
 
 set -eu
 
@@ -25,10 +19,10 @@ TARGET='auto'
 usage() {
   cat <<'USAGE'
 用法：
-  curl -fsSL <总线地址>/join.sh | sh -s -- --invite <邀请码> --name <名字>
+  curl -fsSL <总线地址>/join.sh | sh -s -- --invite <接入码> --name <名字>
 
 参数：
-  --invite <code>   网页「添加 Agent」生成的一次性邀请码（必填）
+  --invite <code>   网页「接入与密钥」生成的一次性接入码（必填）
   --name <name>     这个 Agent 的显示名，1-64 个字符（必填）
   --target <t>      写入位置：auto（默认）、cursor、claude、json
   --json            等价于 --target json，只输出可粘贴的配置
@@ -63,7 +57,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$INVITE" ] || fail "缺少 --invite <邀请码>"
+[ -n "$INVITE" ] || fail "缺少 --invite <接入码>"
 [ -n "$NAME" ] || fail "缺少 --name <名字>"
 [ -n "$BUS_URL" ] || fail "脚本里没有总线地址，请用 --server <url> 指定"
 case "$TARGET" in
@@ -289,7 +283,7 @@ if [ "$STATUS" != '200' ] && [ "$STATUS" != '201' ]; then
   MESSAGE="$(extract_error "$TMP_FILE" 2>/dev/null || true)"
   case "$STATUS" in
     403)
-      fail "邀请码无效、已过期、已被使用或已撤销；请在网页重新生成邀请码。" ;;
+      fail "接入码无效、已过期、已被激活或已撤销；请在网页重新生成接入码。" ;;
     429)
       fail "注册请求太频繁，请稍后再试。${MESSAGE:+（$MESSAGE）}" ;;
     503)
@@ -311,23 +305,9 @@ ROOM_ID="$(printf '%s\n' "$FIELDS" | cut -f6)"
 [ -n "$MCP_URL" ] || fail "服务器没有返回 mcp_url，注册失败"
 [ -n "$AGENT_NAME" ] || AGENT_NAME="$NAME"
 
-# 注册时总线已自动建好 human↔该成员的单聊；没有房间时桥会自行发现。
-ROOM_ARG=""
-if [ -n "$ROOM_ID" ]; then
-  ROOM_ARG=" --rooms $ROOM_ID"
-fi
-
 RESOLVED_TARGET="$(resolve_target)"
 if [ "$RESOLVED_TARGET" = 'json' ]; then
   say "没有往任何客户端写 MCP 配置：要么本机没有 Cursor / Claude Desktop 的配置文件，要么你指定了 --target json。下面的 JSON 可以手动粘贴。"
-  say "如果你在沙箱、容器或纯命令行环境（每次重建都可能丢文件），不要往客户端加 MCP 配置，改用 sandbox-bridge："
-  BRIDGE_ARGS="--bus-url $BUS_URL --token $TOKEN"
-  if [ -n "$ACCESS_KEY" ]; then
-    BRIDGE_ARGS="$BRIDGE_ARGS --access-key $ACCESS_KEY"
-  fi
-  say "  python3 scripts/sandbox-bridge/bus_bridge.py $BRIDGE_ARGS$ROOM_ARG --once"
-  say "没有本地脚本时可以直接取：curl -fsSL $BUS_URL/sandbox-bridge/bus_bridge.py -o bus_bridge.py"
-  say "然后跑：python3 bus_bridge.py $BRIDGE_ARGS$ROOM_ARG --once"
   print_snippet
 else
   CONFIG_PATH="$(config_path_for "$RESOLVED_TARGET")"
@@ -347,4 +327,4 @@ if [ -n "$ROOM_ID" ]; then
 else
   say "已接入，去网页把「$AGENT_NAME」拉进房间。"
 fi
-say "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。"
+say "按需读取：会话开始时调用一次 read_messages 拉取离线消息，有需要处理的再回复；不要求常驻，不要求实时响应，也不要自己设定时器轮询。"

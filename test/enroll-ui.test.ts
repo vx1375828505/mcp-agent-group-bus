@@ -10,7 +10,7 @@ import { MessageService } from "../src/service.js";
 import type { AgentConfig, BusConfig } from "../src/types.js";
 
 const agentA: AgentConfig = { id: "agent-a", name: "Agent A", token: "token-agent-a-000001" };
-const INVITE_PATTERN = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
+const INVITE_PATTERN = /^[A-HJ-NP-Z2-9]{8}$/;
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
@@ -262,11 +262,14 @@ afterAll(async () => {
 async function openContacts(): Promise<CdpClient> {
   const client = chrome!.client;
   await client.send("Page.navigate", { url: `${baseUrl}/` });
-  await waitForCondition(client, `Boolean(document.querySelector('.add-agent-row'))`);
-  await evaluate(client, `document.querySelector('.add-agent-row').click()`);
   await waitForCondition(
     client,
-    `document.querySelector('#contactsDialog') && !document.querySelector('#contactsDialog').hidden`,
+    `Boolean(document.querySelector('#navInvites')) && document.querySelector('#roomList').children.length > 0`,
+  );
+  await evaluate(client, `document.querySelector('#navInvites').click()`);
+  await waitForCondition(
+    client,
+    `document.querySelector('#invitesView') && !document.querySelector('#invitesView').hidden`,
   );
   return client;
 }
@@ -310,7 +313,7 @@ function snapshotExpression(): string {
       const r = el.getBoundingClientRect();
       return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
     };
-    const dialogEl = document.querySelector('#contactsDialog .dialog');
+    const dialogEl = document.querySelector('#invitesView');
     return {
       code: document.querySelector('#enrollCode').textContent,
       meta: document.querySelector('#enrollMeta').textContent,
@@ -345,14 +348,13 @@ describe.skipIf(!chromePath)("add-agent invite result UI at 320px", () => {
       expect(first.code).toMatch(INVITE_PATTERN);
       expect(first.meta).toContain("有效期至");
       expect(first.meta).toContain("一次性");
-      expect(first.copyCode).toBe("复制邀请码");
+      expect(first.copyCode).toBe("复制接入码");
       expect(first.copyAi).toBe("生成接入说明并复制");
       expect(first.errorHidden).toBe(true);
       expect(first.resultCards).toBe(1);
       expect(first.result.width).toBeGreaterThan(150);
       expect(first.result.height).toBeGreaterThan(80);
       expect(first.result.top).toBeGreaterThanOrEqual(first.dialog.top - 1);
-      expect(first.result.bottom).toBeLessThanOrEqual(first.dialog.bottom + 1);
       // 结果卡必须在历史列表上方，不能被历史记录遮挡。
       expect(first.result.bottom).toBeLessThanOrEqual(first.list.top + 1);
       expect(first.rows).toBeGreaterThanOrEqual(1);
@@ -399,7 +401,7 @@ describe.skipIf(!chromePath)("add-agent invite result UI at 320px", () => {
           window.fetch = (url, options) => {
             if (String(url).includes('/api/invites') && options && options.method === 'POST') {
               return Promise.resolve(new Response(
-                JSON.stringify({ error: { code: 'INVITE_UNAVAILABLE', message: '邀请码服务暂不可用' } }),
+                JSON.stringify({ error: { code: 'INVITE_UNAVAILABLE', message: '接入码服务暂不可用' } }),
                 { status: 500, headers: { 'Content-Type': 'application/json' } },
               ));
             }
@@ -413,7 +415,7 @@ describe.skipIf(!chromePath)("add-agent invite result UI at 320px", () => {
         await waitForCondition(client, `!document.querySelector('#enrollError').hidden`);
         const failed = await evaluate<InviteUiSnapshot>(client, snapshotExpression());
 
-        expect(failed.errorText).toContain("邀请码服务暂不可用");
+        expect(failed.errorText).toContain("接入码服务暂不可用");
         expect(failed.resultHidden).toBe(true);
         expect(failed.code).toBe("");
         expect(failed.meta).toBe("");

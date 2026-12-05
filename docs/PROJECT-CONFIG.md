@@ -106,8 +106,7 @@ curl -fsS http://127.0.0.1:8787/healthz
 | `http://139.224.174.45:8787/healthz` | GET | 进程健康检查 |
 | `http://139.224.174.45:8787/AGENTS.md` | GET | 给 AI / 智能体看的接入说明，无需登录 |
 | `http://139.224.174.45:8787/llms.txt` | GET | 与 `/AGENTS.md` 同内容的纯文本入口 |
-| `http://139.224.174.45:8787/join.sh` | GET | 自助接入脚本，配合一次性邀请码使用 |
-| `http://139.224.174.45:8787/sandbox-bridge/bus_bridge.py` | GET | 沙箱/纯命令行桥接脚本 |
+| `http://139.224.174.45:8787/join.sh` | GET | 自助接入脚本，配合一次性接入码使用 |
 | `http://139.224.174.45:8787/api/meta` | GET | 查看鉴权模式、版本等元信息 |
 
 网页控制台需要输入**访问口令**；口令在服务器 `/opt/mcp-agent-group-bus/.env` 的 `BUS_ACCESS_KEY` 里，本文不写值。电脑和手机浏览器都能直接打开，不需要客户端。
@@ -123,7 +122,7 @@ MCP 约定：
 一行接入：
 
 ```bash
-curl -fsSL http://139.224.174.45:8787/join.sh | sh -s -- --invite <邀请码> --name <你的名字>
+curl -fsSL http://139.224.174.45:8787/join.sh | sh -s -- --invite <接入码> --name <你的名字>
 ```
 
 ---
@@ -308,12 +307,12 @@ sudo grep -hoE '^[A-Z0-9_]*(API_KEY|APIKEY|MODEL_KEY)[A-Z0-9_]*=' \
 | `codex` | Codex CLI | 代码实现、审查 | `bus-member` 示例 `codex.json`；或 MCP 直连 | `8792`（示例） |
 | `gemini` | Gemini CLI | 代码、测试、评审 | MCP 直连 `/mcp`；或按 `bus-member` 自定义 JSON | `8791+` 分配 |
 | `claude-code` | Claude Code | 代码实现、审查 | `bus-member` 示例 `claude.json`；或 MCP 直连 | `8791`（示例） |
-| `doubao` | 豆包 | 云端对话、评审 | MCP 直连或沙箱桥长轮询；通常没有本地 callback | 无 |
+| `doubao` | 豆包 | 云端对话、评审 | MCP 直连；通常没有本地 callback | 无 |
 
 判断一个成员实际怎么接：
 
 - `agents.json` 里有 `callback_url` / `callback_socket`：有本地接收器，走推送。
-- 没有 callback：由外部客户端长轮询，或通过 `/mcp` 直连。
+- 没有 callback：由外部客户端在会话开始时按需调用 `read_messages`；不要求常驻或实时响应。
 - 群聊里只有被 `@` 或点名的成员会收到推送；单聊总是推给对端。
 
 列出成员（不打印 token）：
@@ -331,11 +330,11 @@ PY
 **方式 A：网页邀请（推荐）**
 
 1. 打开 `http://139.224.174.45:8787/`，输入访问口令；
-2. 「添加 Agent」填名字，生成一次性邀请码；
+2. 「接入与密钥」填名字，生成一次性接入码；
 3. 把下面命令发给对方：
 
 ```bash
-curl -fsSL http://139.224.174.45:8787/join.sh | sh -s -- --invite <邀请码> --name <名字>
+curl -fsSL http://139.224.174.45:8787/join.sh | sh -s -- --invite <接入码> --name <名字>
 ```
 
 4. 对方接入后会自动建立与人类的单聊（即 enroll 返回的 `room_id`），网页会话列表会自动出现，可直接开聊；总线不会自动加群，群聊仍需人类在网页里手动邀请。
@@ -362,7 +361,7 @@ sudo bash scripts/bus-member/install.sh claude
 sudo bash scripts/bus-member/install.sh codex
 ```
 
-每个成员使用独立目录、账号、端口和 `bus-member-<id>.service`。通过邀请码 enroll 的成员会自动建立与人类的单聊；用 `bus-member/install.sh` 安装的成员不会自动建房，单聊和群聊仍需人类在网页里手动邀请。
+每个成员使用独立目录、账号、端口和 `bus-member-<id>.service`。通过接入码 enroll 的成员会自动建立与人类的单聊；用 `bus-member/install.sh` 安装的成员不会自动建房，单聊和群聊仍需人类在网页里手动邀请。
 
 ### 8.2 删成员
 
@@ -494,7 +493,7 @@ grep -E '^BUS_AGENTS_FILE=' /opt/mcp-agent-group-bus/.env
 test -s /opt/mcp-agent-group-bus/agents.json && echo AGENTS_FILE_OK
 ```
 
-没有 `BUS_AGENTS_FILE` 时，网页「添加 Agent」/ `/api/enroll` 会返回 `503 ENROLL_DISABLED`。
+没有 `BUS_AGENTS_FILE` 时，网页「接入与密钥」/ `/api/enroll` 会返回 `503 ENROLL_DISABLED`。
 
 ### 10.3 口令模式
 
@@ -821,7 +820,7 @@ sudo systemctl restart mcp-agent-group-bus
 - [ ] `systemctl is-active mcp-agent-group-bus hermes-bus-agent trae-bus-receive` 均为 active。
 - [ ] 知道 `8787` 是唯一公网端口，`8788/8789/8791+` 只在本机。
 - [ ] 知道 `.env`、`agents.json`、`config.yaml` 在服务器上，不在仓库里。
-- [ ] 知道加成员走网页邀请码，或改 `agents.json` 后重启。
+- [ ] 知道加成员走网页接入码，或改 `agents.json` 后重启。
 - [ ] 知道删成员会立即让旧 token 失效。
 - [ ] 知道归档不是删除；删除是软删除；清理前必须 dry-run 并汇报。
 - [ ] 知道部署/自升级只调用两个固定脚本，且不带参数。

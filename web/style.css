@@ -447,6 +447,18 @@ button { cursor: pointer; }
   letter-spacing: .4px;
 }
 .invite-row-owner { color: var(--accent) !important; }
+.invite-row-meta { white-space: normal !important; line-height: 1.45; }
+.invite-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between;
+}
+.invite-status {
+  align-self: flex-start; border-radius: 999px; padding: 1px 8px; font-size: 10.5px !important;
+  border: 1px solid var(--line); color: var(--muted) !important;
+}
+.invite-status.status-pending { color: #b45309 !important; border-color: #fcd34d; background: #fffbeb; }
+.invite-status.status-active { color: #15803d !important; border-color: #bbf7d0; background: #f0fdf4; }
+.invite-status.status-expired { color: #b91c1c !important; border-color: #fecaca; background: #fef2f2; }
+.invite-status.status-revoked { color: var(--muted) !important; background: var(--panel-2); }
 .invite-row-actions { display: flex; gap: 4px; flex: none; }
 .invite-row-actions .btn {
   min-width: 52px; min-height: 44px; padding: 8px 12px; font-size: 12.5px;

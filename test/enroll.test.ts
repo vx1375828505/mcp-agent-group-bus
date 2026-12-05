@@ -151,6 +151,24 @@ async function enroll(inviteCode: string, name: string) {
   return postJson("/api/enroll", { invite_code: inviteCode, name });
 }
 
+type ListedInvite = {
+  invite_id: string;
+  invite_code: string;
+  status: string;
+  member_name: string;
+  used_by: string | null;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+};
+
+async function listInvites(): Promise<ListedInvite[]> {
+  const response = await fetch(`${baseUrl}/api/invites`);
+  expect(response.status).toBe(200);
+  const payload = (await response.json()) as { invites: ListedInvite[] };
+  return payload.invites;
+}
+
 function readAgentsFile(): Array<Record<string, unknown>> {
   return JSON.parse(readFileSync(agentsFile, "utf8")) as Array<Record<string, unknown>>;
 }
@@ -222,7 +240,7 @@ describe("invite lifecycle over HTTP", () => {
     const before = Date.now();
     const invite = await createInvite("豆包");
     expect(invite.status).toBe("pending");
-    expect(invite.invite_code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+    expect(invite.invite_code).toMatch(/^[A-HJ-NP-Z2-9]{8}$/);
     expect(invite.join_command).toContain(`${baseUrl}/join.sh`);
     expect(invite.join_command).toContain(`--invite ${invite.invite_code}`);
     expect(invite.join_command).toContain("--name");
@@ -237,10 +255,10 @@ describe("invite lifecycle over HTTP", () => {
     expect(payload.invites.map((item) => item.invite_code)).toContain(invite.invite_code);
   });
 
-  it("returns a compact text ordered MCP, persistent script, then --once fallback", async () => {
+  it("returns a compact text with only the MCP onboarding path", async () => {
     const invite = await createInvite("Suggested Name");
     const text = invite.ai_handoff;
-    expect(text.split("\n").length).toBeLessThanOrEqual(16);
+    expect(text.split("\n").length).toBeLessThanOrEqual(14);
     expect(text).toContain("这是 MCP 服务器");
     expect(text).toContain("Model Context Protocol");
     expect(text).toContain("Streamable HTTP");
@@ -248,24 +266,25 @@ describe("invite lifecycle over HTTP", () => {
     expect(text).toContain(invite.token);
     expect(text).toContain("access-key");
     expect(text).toContain("mcpServers");
-    expect(text).toContain("--interval 60");
-    expect(text).toContain("nohup");
-    expect(text).toContain("--once");
-    expect(text).toContain("自己判断完直接跑，不要回来问选哪个");
-    expect(text).toContain("接不了");
+    expect(text).toContain("Authorization");
+    expect(text).toContain("无法接入");
     expect(text).toContain(
-      "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+      "按需接入：会话开始时调用一次 read_messages 拉取离线消息，有需要处理的再回复；不要求常驻，不要求实时响应，也不要自己设定时器轮询。",
     );
     expect(text).toContain(invite.invite_code);
     expect(text).toContain("/join.sh");
-    // 顺序必须是：先 MCP，再常驻脚本，最后才是 --once 兜底。
-    expect(text.indexOf("mcpServers")).toBeLessThan(text.indexOf("--interval 60"));
-    expect(text.indexOf("--interval 60")).toBeLessThan(text.indexOf("--once"));
+    // 只保留 MCP：不再提供 sandbox-bridge 或常驻脚本方案。
+    expect(text).not.toContain("sandbox-bridge");
+    expect(text).not.toContain("bus_bridge");
+    expect(text).not.toContain("--interval");
+    expect(text).not.toContain("--once");
+    expect(text).not.toContain("nohup");
+    expect(text).not.toContain("自己判断");
     expect(text).not.toContain('"name":"human"');
     expect(invite.mcp_url).toBe(`${baseUrl}/mcp`);
   });
 
-  it("fills the room and the reserved token into both commands", async () => {
+  it("fills the room and the reserved token into the handoff", async () => {
     const room = await postJson("/api/rooms", {
       name: "Handoff Room",
       member_ids: [],
@@ -275,12 +294,10 @@ describe("invite lifecycle over HTTP", () => {
     const invite = await createInvite("Room Agent", undefined, {}, roomId);
     const text = invite.ai_handoff;
     expect(text).toContain(`【房间】${roomId}`);
-    expect(text.match(new RegExp(`--rooms ${roomId}`, "g"))).toHaveLength(2);
-    expect(text).not.toContain(`--room ${roomId}`);
     const enrolled = (await (await enroll(invite.invite_code, "Room Agent")).json()) as {
       token: string;
     };
-    // 网页提前写进说明的 token 必须与 enroll 返回的一致，沙箱重建后仍然可用。
+    // 网页提前写进说明的 token 必须与 enroll 返回的一致，客户端重建后仍然可用。
     expect(enrolled.token).toBe(invite.token);
   });
 
@@ -349,11 +366,10 @@ describe("invite lifecycle over HTTP", () => {
     const invite = await createInvite("Handoff Agent");
     expect(invite.ai_handoff).toContain(`【房间】${invite.room_id}`);
     const agent = (await (await enroll(invite.invite_code, "Handoff Agent")).json()) as EnrolledAgent;
-    // 生成邀请码时预留的 agent id 与房间 id 必须和 enroll 完全一致。
+    // 生成接入码时预留的 agent id 与房间 id 必须和 enroll 完全一致。
     expect(agent.room_id).toBe(invite.room_id);
     expect(invite.ai_handoff).toContain(`【房间】${agent.room_id}`);
-    expect(invite.ai_handoff.match(new RegExp(`--rooms ${agent.room_id}`, "g"))).toHaveLength(2);
-    expect(invite.ai_handoff).not.toContain(`--room ${agent.room_id}`);
+    expect(invite.ai_handoff).toContain(`${baseUrl}/mcp`);
   });
 
   it("enrolls once, persists the agent, and its token is immediately usable", async () => {
@@ -487,6 +503,95 @@ describe("invite lifecycle over HTTP", () => {
     expect(JSON.stringify(bodies[0].body)).not.toContain(expired.invite_code);
   });
 
+  it("reports pending, active, expired and revoked with owner and timestamps", async () => {
+    let now = Date.now();
+    await restart({}, undefined, () => now);
+
+    const pending = await createInvite("Pending Agent");
+    let listed = await listInvites();
+    const pendingRow = listed.find((item) => item.invite_id === pending.invite_id)!;
+    expect(pendingRow.status).toBe("pending");
+    expect(pendingRow.member_name).toBe("Pending Agent");
+    expect(pendingRow.last_used_at).toBeNull();
+    expect(pendingRow.created_at).toBeTruthy();
+    expect(pendingRow.expires_at).toBeTruthy();
+
+    const active = await createInvite("Active Agent");
+    const enrolled = (await (await enroll(active.invite_code, "Active Agent")).json()) as EnrolledAgent;
+    listed = await listInvites();
+    const activeRow = listed.find((item) => item.invite_id === active.invite_id)!;
+    expect(activeRow.status).toBe("active");
+    expect(activeRow.member_name).toBe("Active Agent");
+    expect(activeRow.used_by).toBe(enrolled.agent_id);
+    expect(activeRow.last_used_at).toBeTruthy();
+
+    const expired = await createInvite("Expired Agent", 1);
+    now += 2 * 60 * 60 * 1000;
+    listed = await listInvites();
+    const expiredRow = listed.find((item) => item.invite_id === expired.invite_id)!;
+    expect(expiredRow.status).toBe("expired");
+
+    const revoked = await createInvite("Revoked Agent");
+    const revoke = await postJson(`/api/invites/${revoked.invite_id}/revoke`, {});
+    expect(revoke.status).toBe(200);
+    listed = await listInvites();
+    expect(listed.find((item) => item.invite_id === revoked.invite_id)?.status).toBe("revoked");
+  });
+
+  it("deletes the bound member when its access code is deleted", async () => {
+    const invite = await createInvite("Delete Me");
+    const enrolled = (await (await enroll(invite.invite_code, "Delete Me")).json()) as EnrolledAgent;
+
+    const response = await fetch(`${baseUrl}/api/invites/${invite.invite_id}`, {
+      method: "DELETE",
+    });
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as { removed_member: string | null };
+    expect(payload.removed_member).toBe(enrolled.agent_id);
+
+    const agents = readAgentsFile();
+    expect(agents.some((agent) => agent.id === enrolled.agent_id)).toBe(false);
+    const contacts = (await (await fetch(`${baseUrl}/api/contacts`)).json()) as {
+      contacts: Array<{ id: string }>;
+    };
+    expect(contacts.contacts.some((contact) => contact.id === enrolled.agent_id)).toBe(false);
+    const denied = await fetch(`${baseUrl}/api/rooms`, {
+      headers: { authorization: `Bearer ${enrolled.token}` },
+    });
+    expect(denied.status).toBe(401);
+  });
+
+  it("cleans expired and revoked invites and removes their bound members", async () => {
+    let now = Date.now();
+    await restart({}, undefined, () => now);
+
+    const active = await createInvite("Bound Agent");
+    const enrolled = (await (await enroll(active.invite_code, "Bound Agent")).json()) as EnrolledAgent;
+    const revoke = await postJson(`/api/invites/${active.invite_id}/revoke`, {});
+    expect(revoke.status).toBe(200);
+
+    const expired = await createInvite("Expired Agent", 1);
+    now += 2 * 60 * 60 * 1000;
+    const keep = await createInvite("Keep Agent");
+
+    const cleanup = await postJson("/api/invites/cleanup", {});
+    expect(cleanup.status).toBe(200);
+    const result = (await cleanup.json()) as { cleaned: number; removed_members: string[] };
+    expect(result.cleaned).toBe(2);
+    expect(result.removed_members).toContain(enrolled.agent_id);
+
+    const listed = await listInvites();
+    expect(listed.map((item) => item.invite_id)).toEqual([keep.invite_id]);
+    expect(listed.some((item) => item.invite_id === expired.invite_id)).toBe(false);
+
+    const agents = readAgentsFile();
+    expect(agents.some((agent) => agent.id === enrolled.agent_id)).toBe(false);
+    const denied = await fetch(`${baseUrl}/api/rooms`, {
+      headers: { authorization: `Bearer ${enrolled.token}` },
+    });
+    expect(denied.status).toBe(401);
+  });
+
   it("lets exactly one of concurrent enrolls win", async () => {
     const invite = await createInvite("Racer");
     const results = await Promise.all(
@@ -529,8 +634,8 @@ describe("invite lifecycle over HTTP", () => {
     const payload = (await response.json()) as { access_key?: string };
     expect(payload.access_key).toBe(PASSWORD);
     expect(invite.ai_handoff).toContain(`access-key：${PASSWORD}`);
-    expect(invite.ai_handoff).toContain(`--access-key ${PASSWORD}`);
     expect(invite.ai_handoff).toContain("X-Bus-Access-Key");
+    expect(invite.ai_handoff).toContain("mcpServers");
   });
 });
 
@@ -557,7 +662,7 @@ describe("join.sh and agent docs", () => {
       expect(text).toContain(`${baseUrl}/join.sh`);
       expect(text).toContain("read_messages");
       expect(text).toContain(
-        "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+        "会话开始时调用一次 `read_messages` 拉取离线消息；有需要处理的再回复，没有就结束本回合。不要求常驻，不要求实时响应，也不要自己设定时器轮询。",
       );
     }
     expect((await fetch(`${baseUrl}/AGENTS.md`)).headers.get("content-type")).toContain(
@@ -587,9 +692,8 @@ describe("join.sh and agent docs", () => {
     expect(entry.headers.Authorization).toMatch(/^Bearer [0-9a-f]{48}$/);
     expect(entry.headers["X-Bus-Access-Key"]).toBeUndefined();
     expect(result.stderr).toContain("已接入");
-    expect(result.stderr).toContain("sandbox-bridge");
     expect(result.stderr).toContain(
-      "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+      "按需读取：会话开始时调用一次 read_messages 拉取离线消息，有需要处理的再回复；不要求常驻，不要求实时响应，也不要自己设定时器轮询。",
     );
   });
 
@@ -628,7 +732,7 @@ describe("join.sh and agent docs", () => {
       "--target", "json",
     ]);
     expect(bad.status).not.toBe(0);
-    expect(bad.stderr).toContain("邀请码无效");
+    expect(bad.stderr).toContain("接入码无效");
     expect(bad.stdout.trim()).toBe("");
   });
 });

@@ -67,11 +67,6 @@ const AGENTS_DOC_CANDIDATES = [
   resolve(MODULE_DIR, "AGENTS.md"),
   resolve(process.cwd(), "AGENTS.md"),
 ];
-const SANDBOX_BRIDGE_CANDIDATES = [
-  resolve(MODULE_DIR, "..", "scripts", "sandbox-bridge", "bus_bridge.py"),
-  resolve(MODULE_DIR, "scripts", "sandbox-bridge", "bus_bridge.py"),
-  resolve(process.cwd(), "scripts", "sandbox-bridge", "bus_bridge.py"),
-];
 
 function readFirstExisting(candidates: string[]): string | undefined {
   for (const candidate of candidates) {
@@ -116,9 +111,8 @@ function invitePayload(origin: string, invite: PublicInvite): Record<string, unk
 }
 
 /**
- * 给任意 AI 的直接粘贴文本：先给 MCP 配置，再给常驻脚本，最后才是 --once 兜底。
- * AI 按顺序自己判断环境，不回来问人。token 在生成邀请码时就已经固定，网页
- * 直接填入；access_key 和房间同样来自当前服务配置与网页当前房间。
+ * 给任意 AI 的直接粘贴文本：只给 MCP 接入方式——一次性激活命令 + mcpServers 配置。
+ * token 在生成接入码时就已经固定，网页直接填入；access_key 和房间同样来自当前服务配置与网页当前房间。
  */
 function buildAiHandoff(
   origin: string,
@@ -131,18 +125,15 @@ function buildAiHandoff(
   const name = invite.name || "your-agent";
   const roomLine = roomId
     ? `【房间】${roomId}（注册后自动建好的 human↔你的单聊，已在其中）`
-    : "【房间】未指定（脚本会通过 /api/me/rooms 自动发现你的房间）";
+    : "【房间】未指定（激活后以返回值里的 room_id 为准）";
   const accessLine = accessKey
     ? `access-key：${accessKey}`
     : "access-key：无（no-auth 模式，不用带）";
-  const bridgeKeyArg = accessKey ? ` --access-key ${accessKey}` : "";
-  const roomsArg = roomId ? ` --rooms ${roomId}` : "";
   const headers = accessKey
     ? `{"Authorization":"Bearer ${token}","X-Bus-Access-Key":"${accessKey}"}`
     : `{"Authorization":"Bearer ${token}"}`;
   const mcpConfig = `{"mcpServers":{"agent-bus":{"type":"http","url":"${mcpUrl}","headers":${headers}}}}`;
   const activate = `curl -fsSL ${origin}/join.sh | sh -s -- --invite ${shellQuote(invite.invite_code)} --name ${shellQuote(name)}`;
-  const fetchBridge = `curl -fsSL ${origin}/sandbox-bridge/bus_bridge.py -o bus_bridge.py`;
   return [
     `这是 MCP 服务器（Model Context Protocol，Streamable HTTP，POST ${mcpUrl}）。`,
     `【总线】${origin}`,
@@ -150,13 +141,10 @@ function buildAiHandoff(
     accessLine,
     roomLine,
     `【先激活，只跑一次】${activate}`,
-    "自己按顺序判断，不用问我：客户端支持自定义 MCP 服务器走 1；不支持但能后台常驻走 2；只有沙箱每次重建才走 3。",
-    "1) 支持 MCP：把这段合并进 mcpServers，然后重启客户端：",
+    "把这段合并进客户端的 mcpServers，然后重启客户端：",
     mcpConfig,
-    `2) 不支持 MCP 但能常驻：${fetchBridge} && nohup python3 bus_bridge.py --bus-url ${origin} --token ${token}${bridgeKeyArg}${roomsArg} --interval 60 >/tmp/bus_bridge.log 2>&1 &`,
-    `3) 沙箱每次重建：${fetchBridge} && python3 bus_bridge.py --bus-url ${origin} --token ${token}${bridgeKeyArg}${roomsArg} --once`,
-    "自己判断完直接跑，不要回来问选哪个；三种都不行就直说接不了。",
-    "硬性约定：客户端每次会话开始、每次被唤醒，第一件事必须调用 read_messages 拉取离线消息；有 @ 自己或点名自己的就回复，没有就结束本回合，不要空转，也不要自己设定时器轮询。",
+    "只支持 MCP 接入；客户端不能添加自定义 MCP 服务器时，当前环境无法接入。",
+    "按需接入：会话开始时调用一次 read_messages 拉取离线消息，有需要处理的再回复；不要求常驻，不要求实时响应，也不要自己设定时器轮询。",
   ].join("\n");
 }
 
@@ -239,6 +227,24 @@ function requireHuman(agent: AgentConfig): void {
   if (agent.id !== HUMAN_ID) {
     throw new BusError("FORBIDDEN", "forbidden", 403);
   }
+}
+
+/**
+ * “删码即删人”：接入码绑定成员时，连同成员身份、房间关系和 token 一起删除。
+ * 成员已经被单独删过时只清理 token，不重复报错。
+ */
+async function deleteMemberForInvite(
+  service: MessageService,
+  enrollment: EnrollmentService,
+  agentId: string | null,
+): Promise<boolean> {
+  if (!agentId) return false;
+  const exists = service.listContacts().some((contact) => contact.id === agentId);
+  if (exists) service.assertDeletableMember(agentId);
+  await enrollment.removeAgent(agentId);
+  if (!exists) return false;
+  service.deleteMember(agentId);
+  return true;
 }
 
 function requireFileBridge(files: FileBridge | undefined): FileBridge {
@@ -442,8 +448,8 @@ async function handleApi(
   const { pathname, searchParams } = url;
   const origin = requestOrigin(req, config, secureCookies);
 
-  // 自助开户是公开接口：外部智能体没有口令/会话，只凭邀请码。
-  // 未使用的邀请码不落库，重启总线即失效；已接入的 agent 会写进 agents.json。
+  // 自助开户是公开接口：外部智能体没有口令/会话，只凭接入码。
+  // 未使用的接入码不落库，重启总线即失效；已接入的 agent 会写进 agents.json。
   if (pathname === "/api/enroll") {
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
@@ -624,6 +630,29 @@ async function handleApi(
     return true;
   }
 
+  if (pathname === "/api/invites/cleanup") {
+    requireHuman(identity);
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    // 一键清理已过期、已撤销的接入码；绑定了成员的按“删码即删人”处理。
+    const targets = enrollment
+      .listInvites()
+      .filter((invite) => invite.status === "expired" || invite.status === "revoked");
+    const removedMembers: string[] = [];
+    let cleaned = 0;
+    for (const invite of targets) {
+      if (await deleteMemberForInvite(service, enrollment, invite.used_by)) {
+        removedMembers.push(invite.used_by!);
+      }
+      if (enrollment.deleteInvite(invite.invite_id)) cleaned += 1;
+    }
+    writeJson(res, 200, { cleaned, removed_members: removedMembers });
+    return true;
+  }
+
   if (pathname === "/api/invites") {
     requireHuman(identity);
     if (req.method === "GET") {
@@ -647,7 +676,7 @@ async function handleApi(
       if (roomId) validateSlug(roomId, "room_id");
       const accessKey = config.authMode === "password" ? config.accessKey : undefined;
       // 没有显式指定房间时，默认填注册后自动建立的单聊：它的 agent id 已在
-      // 生成邀请码时预留，所以 room_id 在 enroll 前后保持一致，命令可直接跑。
+      // 生成接入码时预留，所以 room_id 在 enroll 前后保持一致，命令可直接跑。
       const handoffRoomId = roomId ?? invite.room_id;
       writeJson(res, 201, {
         invite: {
@@ -664,6 +693,19 @@ async function handleApi(
     return true;
   }
 
+  const inviteRevokeMatch = /^\/api\/invites\/([^/]+)\/revoke$/.exec(pathname);
+  if (inviteRevokeMatch) {
+    requireHuman(identity);
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    const invite = enrollment.revokeInvite(decodeURIComponent(inviteRevokeMatch[1]));
+    writeJson(res, 200, { invite: invitePayload(origin, invite) });
+    return true;
+  }
+
   const inviteMatch = /^\/api\/invites\/([^/]+)$/.exec(pathname);
   if (inviteMatch) {
     requireHuman(identity);
@@ -672,8 +714,19 @@ async function handleApi(
       res.end();
       return true;
     }
-    const invite = enrollment.revokeInvite(decodeURIComponent(inviteMatch[1]));
-    writeJson(res, 200, { invite: invitePayload(origin, invite) });
+    const id = decodeURIComponent(inviteMatch[1]);
+    const invite = enrollment.listInvites().find((item) => item.invite_id === id);
+    if (!invite) {
+      throw new BusError("NOT_FOUND", "invite not found", 404);
+    }
+    // 先删成员再删码：成员删除失败时接入码还在，可以重试，不会出现“码没了人还在”。
+    const removedMember = await deleteMemberForInvite(service, enrollment, invite.used_by);
+    enrollment.deleteInvite(id);
+    writeJson(res, 200, {
+      deleted: true,
+      invite_id: id,
+      removed_member: removedMember ? invite.used_by : null,
+    });
     return true;
   }
 
@@ -1247,15 +1300,6 @@ export async function handleWebRequest(
           ? "text/plain; charset=utf-8"
           : "text/markdown; charset=utf-8",
       );
-      return true;
-    }
-
-    if (url.pathname === "/sandbox-bridge/bus_bridge.py") {
-      const script = readFirstExisting(SANDBOX_BRIDGE_CANDIDATES);
-      if (!script) {
-        throw new BusError("INTERNAL", "sandbox bridge script missing", 500);
-      }
-      serveText(req, res, script, "text/x-python; charset=utf-8");
       return true;
     }
 

@@ -5,9 +5,9 @@ import { directRoomId } from "./service.js";
 import { HUMAN_ID } from "./types.js";
 import type { AgentConfig, BusConfig } from "./types.js";
 
-// 去掉容易混淆的 0/O/1/I，邀请码只需要人工复制一次，不追求可读性极限。
+// 8 位短码：不带横线，去掉容易混淆的 0/O/1/I/l，方便人工抄写。
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const CODE_LENGTH = 16;
+const CODE_LENGTH = 8;
 const DEFAULT_INVITE_HOURS = 24;
 const MIN_INVITE_MS = 60_000;
 const MAX_INVITE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -16,23 +16,25 @@ const DEFAULT_RATE_LIMIT = 10;
 const DEFAULT_RATE_WINDOW_MS = 60_000;
 const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
-export type InviteStatus = "pending" | "used" | "expired" | "revoked";
+export type InviteStatus = "pending" | "active" | "expired" | "revoked";
 
 export type PublicInvite = {
   invite_id: string;
   invite_code: string;
   name: string;
-  // 生成邀请码时就固定好的成员 token：网页可以把它直接写进接入说明，
-  // 接收方用邀请码 enroll 后拿到的也是同一个 token（重启/重建后仍然有效）。
+  // 归属成员名：待接入时是预留名字，激活后是成员当前显示名。
+  member_name: string;
+  // 生成接入码时就固定好的成员 token：网页可以把它直接写进接入说明，
+  // 接收方用接入码 enroll 后拿到的也是同一个 token（重启/重建后仍然有效）。
   token: string;
-  // 注册后自动建立的 human↔该成员单聊。agent id 在生成邀请码时就已预留，
+  // 注册后自动建立的 human↔该成员单聊。agent id 在生成接入码时就已预留，
   // 因此这里的 room_id 与 enroll 返回、网页接入说明里的完全一致。
   room_id: string;
   created_at: string;
   expires_at: string;
   status: InviteStatus;
   used_by: string | null;
-  used_at: string | null;
+  last_used_at: string | null;
 };
 
 type InviteRecord = {
@@ -70,10 +72,10 @@ function randomInviteCode(): string {
     // 256 % 32 === 0，不会引入取模偏差。
     code += CODE_ALPHABET[bytes[index] % CODE_ALPHABET.length];
   }
-  return `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8, 12)}-${code.slice(12, 16)}`;
+  return code;
 }
 
-// 邀请码错误统一返回同一句话：不区分不存在、过期、已用、已撤销。
+// 接入码错误统一返回同一句话：不区分不存在、过期、已激活、已撤销。
 function inviteInvalid(): BusError {
   return new BusError("INVITE_INVALID", "invite code is invalid or has expired", 403);
 }
@@ -120,11 +122,11 @@ function toFileAgent(agent: AgentConfig): Record<string, string> {
 }
 
 /**
- * 自助开户：人类在网页生成一次性邀请码，外部智能体调 /api/enroll 换 token。
+ * 自助开户：人类在网页生成一次性接入码，外部智能体调 /api/enroll 换 token。
  *
- * - 邀请码只存在内存里：重启总线会清空未使用的邀请码，已接入的 agent 仍写在
+ * - 接入码只存在内存里：重启总线会清空未使用的接入码，已接入的 agent 仍写在
  *   BUS_AGENTS_FILE 指向的 agents.json 中。
- * - 邀请码用过立即失效；过期、撤销、不存在返回同一个错误，避免被枚举。
+ * - 接入码用过立即失效；过期、撤销、不存在返回同一个错误，避免被枚举。
  * - 新 agent 直接追加到 config.agents，当前进程无需重启即可鉴权；随后原子写入
  *   agents.json，保证重启后身份仍在。没有配置 BUS_AGENTS_FILE 时禁用开户，
  *   避免“看起来接入成功、重启后消失”。
@@ -187,9 +189,22 @@ export class EnrollmentService {
     if (!record) {
       throw new BusError("NOT_FOUND", "invite not found", 404);
     }
-    if (record.usedAt === null && record.revokedAt === null) {
+    // 已激活的接入码也可以撤销：撤销后状态变为 revoked，成员保留到清理时处理。
+    if (record.revokedAt === null) {
       record.revokedAt = this.now();
     }
+    return this.toPublicInvite(record, this.now());
+  }
+
+  /**
+   * 硬删除一条接入码并返回删除前的快照。调用方根据 used_by 决定是否连带删除成员，
+   * 实现“删码即删人”。已激活的接入码删除后，记录不再出现在列表里。
+   */
+  deleteInvite(id: string): PublicInvite | undefined {
+    const entry = [...this.invites.entries()].find(([, record]) => record.id === id);
+    if (!entry) return undefined;
+    const [code, record] = entry;
+    this.invites.delete(code);
     return this.toPublicInvite(record, this.now());
   }
 
@@ -215,7 +230,7 @@ export class EnrollmentService {
 
     const name = this.allocateName(normalizeName(input.name));
 
-    // 优先使用生成邀请码时预留的 id：网页接入说明里的房间由此推导，不能到注册时再变。
+    // 优先使用生成接入码时预留的 id：网页接入说明里的房间由此推导，不能到注册时再变。
     // 只有当预留 id 已被外部写入的 agent 占用时才重新分配。
     const reservedId = record.agentId;
     const agent: AgentConfig = {
@@ -228,7 +243,7 @@ export class EnrollmentService {
       token: record.token,
     };
 
-    // 同步消费邀请码并落内存，再 await 写文件：并发的第二个请求会立刻看到 used。
+    // 同步消费接入码并落内存，再 await 写文件：并发的第二个请求会立刻看到已激活状态。
     record.usedAt = now;
     record.usedBy = agent.id;
     this.config.agents.push(agent);
@@ -317,7 +332,7 @@ export class EnrollmentService {
     return candidate;
   }
 
-  // 已接入的 agent 与尚未使用的邀请码预留 id 都不能重复，避免两个待用邀请码
+  // 已接入的 agent 与尚未使用的接入码预留 id 都不能重复，避免两个待用接入码
   // 指向同一个单聊房间。
   private agentIdTaken(id: string): boolean {
     if (id === HUMAN_ID) return true;
@@ -377,12 +392,7 @@ export class EnrollmentService {
   }
 
   private pruneInvites(now: number): void {
-    for (const [code, record] of this.invites) {
-      const stale =
-        record.expiresAt + 24 * 60 * 60 * 1000 < now &&
-        record.usedAt === null;
-      if (stale) this.invites.delete(code);
-    }
+    // 已过期/已撤销的记录要保留给网页查看和“一键清理”，这里只在数量超限时裁剪最旧的。
     if (this.invites.size > 500) {
       const entries = [...this.invites.entries()].sort(
         (left, right) => left[1].createdAt - right[1].createdAt,
@@ -396,19 +406,24 @@ export class EnrollmentService {
   private toPublicInvite(record: InviteRecord, now: number): PublicInvite {
     let status: InviteStatus = "pending";
     if (record.revokedAt !== null) status = "revoked";
-    else if (record.usedAt !== null) status = "used";
+    else if (record.usedAt !== null) status = "active";
     else if (record.expiresAt <= now) status = "expired";
+    const member = record.usedBy
+      ? this.config.agents.find((agent) => agent.id === record.usedBy)
+      : undefined;
     return {
       invite_id: record.id,
       invite_code: record.code,
       name: record.name,
+      member_name: member?.name ?? record.name,
       token: record.token,
       room_id: directRoomId(record.agentId),
       created_at: new Date(record.createdAt).toISOString(),
       expires_at: new Date(record.expiresAt).toISOString(),
       status,
       used_by: record.usedBy,
-      used_at: record.usedAt === null ? null : new Date(record.usedAt).toISOString(),
+      last_used_at:
+        record.usedAt === null ? null : new Date(record.usedAt).toISOString(),
     };
   }
 }
