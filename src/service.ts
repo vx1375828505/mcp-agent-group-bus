@@ -5,6 +5,7 @@ import { MessageStore, senderKind, toPublicMessage } from "./db.js";
 import type { BoardPostViewRow, ContactRow, MessageRow, RoomRow } from "./db.js";
 import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
+import { requirePermission } from "./permissions.js";
 import { PushDispatcher, mentionedMemberIds } from "./push.js";
 import { SessionRecords } from "./sessions.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
@@ -1054,12 +1055,6 @@ export class MessageService {
 
   // ------------------------------------------------------------- 留言板
 
-  private assertHumanActor(actor: AgentConfig): void {
-    if (actor.id !== HUMAN_ID) {
-      throw new BusError("FORBIDDEN", "forbidden", 403);
-    }
-  }
-
   private toBoardSummary(row: {
     id: string;
     name: string;
@@ -1139,7 +1134,7 @@ export class MessageService {
   }
 
   createBoard(actor: AgentConfig, input: CreateBoardInput): BoardSummary {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.create");
     const name = normalizeText(input.name ?? "");
     if (!name || name.length > MAX_BOARD_NAME_LENGTH) {
       throw new BusError(
@@ -1178,7 +1173,7 @@ export class MessageService {
     boardRef: string,
     input: { name?: string; description?: string },
   ): BoardSummary {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.manage");
     const board = this.resolveBoard(boardRef, true);
     let name = board.name;
     if (input.name !== undefined) {
@@ -1213,7 +1208,7 @@ export class MessageService {
   }
 
   archiveBoard(actor: AgentConfig, boardRef: string): BoardSummary {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.manage");
     const board = this.resolveBoard(boardRef, true);
     this.store.archiveBoard(board.id, new Date().toISOString());
     return this.toBoardSummary({
@@ -1223,7 +1218,7 @@ export class MessageService {
   }
 
   unarchiveBoard(actor: AgentConfig, boardRef: string): BoardSummary {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.manage");
     const board = this.resolveBoard(boardRef, true);
     this.store.unarchiveBoard(board.id);
     return this.toBoardSummary({
@@ -1240,7 +1235,7 @@ export class MessageService {
     actor: AgentConfig,
     boardRef: string,
   ): DeletedBoardSummary & { deleted: true } {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.delete");
     const board = this.resolveBoard(boardRef, true, true);
     const marker = this.store.markBoardDeleted(
       board.id,
@@ -1260,7 +1255,7 @@ export class MessageService {
   }
 
   restoreBoard(actor: AgentConfig, boardRef: string): BoardSummary & { deleted: false } {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.restore");
     const board = this.resolveBoard(boardRef, true, true);
     this.store.clearBoardDeleted(board.id);
     const updated = this.store.getBoard(board.id)!;
@@ -1281,7 +1276,7 @@ export class MessageService {
     actor: AgentConfig,
     input: { slug?: string; label: string },
   ): BoardCategory {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.manage");
     const slug = validateSlug(input.slug ?? "", "category");
     const label = normalizeText(input.label ?? "");
     if (!label || label.length > MAX_BOARD_CATEGORY_LABEL_LENGTH) {
@@ -1305,7 +1300,7 @@ export class MessageService {
   }
 
   deleteBoardCategory(actor: AgentConfig, slug: string): { slug: string; deleted: true } {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "project.manage");
     if (!this.store.getBoardCategory(slug)) {
       throw new BusError("NOT_FOUND", "category not found", 404);
     }
@@ -1347,6 +1342,7 @@ export class MessageService {
     board: BoardSummary;
     posts: BoardPost[];
   } {
+    requirePermission(actor, "board.read");
     this.touchAgent(actor);
     const board = this.resolveBoard(input.board, true);
     const limit = input.limit ?? 50;
@@ -1380,6 +1376,7 @@ export class MessageService {
   }
 
   createBoardPost(actor: AgentConfig, input: CreateBoardPostInput): BoardPost {
+    requirePermission(actor, "board.post");
     const kind: BoardPostKind = input.kind ?? "note";
     if (kind !== "note" && kind !== "task") {
       throw new BusError("INVALID_ARGUMENT", "kind must be note or task");
@@ -1447,6 +1444,7 @@ export class MessageService {
   }
 
   claimBoardPost(actor: AgentConfig, id: string, boardRef?: string): BoardPost {
+    requirePermission(actor, "board.claim");
     const post = this.toBoardPostOrThrow(id);
     this.assertPostBoard(post, boardRef);
     if (post.status !== "open" || post.claimed_by) {
@@ -1461,6 +1459,7 @@ export class MessageService {
   }
 
   releaseBoardPost(actor: AgentConfig, id: string, boardRef?: string): BoardPost {
+    requirePermission(actor, "board.release");
     const post = this.toBoardPostOrThrow(id);
     this.assertPostBoard(post, boardRef);
     if (post.claimed_by !== actor.id) {
@@ -1478,6 +1477,7 @@ export class MessageService {
     result: string,
     boardRef?: string,
   ): BoardPost {
+    requirePermission(actor, "board.done");
     const post = this.toBoardPostOrThrow(id);
     this.assertPostBoard(post, boardRef);
     if (post.claimed_by !== actor.id) {
@@ -1497,7 +1497,7 @@ export class MessageService {
   }
 
   closeBoardPost(actor: AgentConfig, id: string): BoardPost {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "board.close");
     const post = this.toBoardPostOrThrow(id);
     if (post.status === "closed") {
       return this.toBoardPost(post);
@@ -1507,7 +1507,7 @@ export class MessageService {
   }
 
   deleteBoardPost(actor: AgentConfig, id: string): { id: string; deleted: true } {
-    this.assertHumanActor(actor);
+    requirePermission(actor, "board.delete");
     const post = this.toBoardPostOrThrow(id);
     this.store.deleteBoardPost(post.id);
     return { id: post.id, deleted: true };

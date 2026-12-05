@@ -4,6 +4,7 @@ import { z } from "zod";
 import { isBusError } from "./errors.js";
 import type { FileBridge } from "./files.js";
 import { log } from "./logger.js";
+import { requirePermission } from "./permissions.js";
 import type { MessageService } from "./service.js";
 import type { AgentConfig } from "./types.js";
 
@@ -92,6 +93,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "message.send");
         const attachmentIds = await service.prepareAttachments(
           agent,
           args.room_id,
@@ -138,6 +140,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "message.read");
         return ok(await service.readMessages(agent, args) as unknown as Record<string, unknown>);
       } catch (error) {
         return fail(error, "read_messages");
@@ -164,6 +167,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "message.read");
         return ok(service.getLatestId(agent, args) as unknown as Record<string, unknown>);
       } catch (error) {
         return fail(error, "get_latest_id");
@@ -204,6 +208,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "board.read");
         const result = service.listBoardPosts(agent, args);
         return ok({
           board_id: result.board.id,
@@ -238,6 +243,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "board.post");
         const post = service.createBoardPost(agent, args);
         return ok({ board_id: post.board_id, post });
       } catch (error) {
@@ -265,6 +271,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "board.claim");
         const post = service.claimBoardPost(agent, args.post_id, args.board);
         return ok({ board_id: post.board_id, post });
       } catch (error) {
@@ -292,6 +299,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "board.release");
         const post = service.releaseBoardPost(agent, args.post_id, args.board);
         return ok({ board_id: post.board_id, post });
       } catch (error) {
@@ -320,6 +328,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "board.done");
         const post = service.completeBoardPost(agent, args.post_id, args.result, args.board);
         return ok({ board_id: post.board_id, post });
       } catch (error) {
@@ -382,6 +391,7 @@ export function registerTools(
       },
       async (args) => {
         try {
+          requirePermission(agent, "file.read");
           return ok(files.list(agent, args) as unknown as Record<string, unknown>);
         } catch (error) {
           return fail(error, "file_list");
@@ -414,6 +424,7 @@ export function registerTools(
       },
       async (args) => {
         try {
+          requirePermission(agent, "file.read");
           return ok(files.read(agent, args) as unknown as Record<string, unknown>);
         } catch (error) {
           return fail(error, "file_read");
@@ -449,6 +460,7 @@ export function registerTools(
       },
       async (args) => {
         try {
+          requirePermission(agent, "file.write");
           const result = await files.write(agent, args);
           return ok(result as unknown as Record<string, unknown>);
         } catch (error) {
@@ -476,6 +488,7 @@ export function registerTools(
       },
       async (args) => {
         try {
+          requirePermission(agent, "file.read");
           return ok(
             files.status(agent, args.branch_slug, args.slug) as unknown as Record<
               string,
@@ -507,6 +520,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        requirePermission(agent, "room.members.read");
         return ok(service.listMembers(agent, args) as unknown as Record<string, unknown>);
       } catch (error) {
         return fail(error, "list_members");

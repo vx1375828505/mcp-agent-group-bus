@@ -12,6 +12,8 @@ import { BusError, isBusError } from "./errors.js";
 import type { FileBridge } from "./files.js";
 import { applySecurityHeaders, readBody, readRawBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
+import { requirePermission } from "./permissions.js";
+import type { Capability } from "./permissions.js";
 import { HUMAN_AGENT } from "./service.js";
 import type { MessageService } from "./service.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
@@ -207,8 +209,12 @@ function checkWebAccess(
 }
 
 // /api/* 默认是网页（human 身份）；如果显式带了 Bearer token，则按该 agent 的身份做同样的房间校验，
-// 避免 agent 通过 /api 绕过 /mcp 的成员隔离。
-function resolveApiIdentity(req: IncomingMessage, config: BusConfig): AgentConfig {
+// 避免 agent 通过 /api 绕过 /mcp 的成员隔离。尚未激活的接入码 token 直接 403。
+function resolveApiIdentity(
+  req: IncomingMessage,
+  config: BusConfig,
+  enrollment: EnrollmentService,
+): AgentConfig {
   const raw = req.headers.authorization;
   const header = Array.isArray(raw) ? raw[0] : raw;
   if (!header) return HUMAN_AGENT;
@@ -220,17 +226,10 @@ function resolveApiIdentity(req: IncomingMessage, config: BusConfig): AgentConfi
   for (const agent of config.agents) {
     if (safeEqual(token, agent.token)) return agent;
   }
-  throw new BusError("UNAUTHORIZED", "unauthorized", 401);
-}
-
-/**
- * 权限写死：删除、撤销、清理、推主干等破坏性操作只允许主人（固定 id "human"）。
- * 这是统一的检查点；所有执行上述动作的 /api 分支都必须先调用它，agent 一律 403。
- */
-function requireHuman(agent: AgentConfig): void {
-  if (agent.id !== HUMAN_ID) {
-    throw new BusError("FORBIDDEN", "forbidden", 403);
+  if (enrollment.hasInactiveInviteToken(token)) {
+    throw new BusError("FORBIDDEN", "invite is not active", 403);
   }
+  throw new BusError("UNAUTHORIZED", "unauthorized", 401);
 }
 
 /**
@@ -531,7 +530,7 @@ async function handleApi(
 
   if (!checkWebAccess(req, res, config, secret, secureCookies)) return true;
 
-  const identity = resolveApiIdentity(req, config);
+  const identity = resolveApiIdentity(req, config, enrollment);
   if (identity.id === HUMAN_ID) {
     service.touchHuman();
   } else {
@@ -549,6 +548,7 @@ async function handleApi(
     if (!req.headers.authorization) {
       throw new BusError("UNAUTHORIZED", "unauthorized", 401);
     }
+    requirePermission(identity, "room.read");
     const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
     const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
     writeJson(res, 200, { rooms: service.listRooms(identity, { archived }) });
@@ -556,7 +556,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/push-stats") {
-    requireHuman(identity);
+    requirePermission(identity, "ops.stats");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
@@ -569,7 +569,7 @@ async function handleApi(
   // ------------------------------------------------------------ 文件桥（仅 human）
 
   if (pathname === "/api/files/pending") {
-    requireHuman(identity);
+    requirePermission(identity, "file.push");
     const bridge = requireFileBridge(files);
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
@@ -589,7 +589,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/files/diff") {
-    requireHuman(identity);
+    requirePermission(identity, "file.push");
     const bridge = requireFileBridge(files);
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
@@ -609,7 +609,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/files/push" || pathname === "/api/files/discard") {
-    requireHuman(identity);
+    requirePermission(identity, "file.push");
     const bridge = requireFileBridge(files);
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
@@ -635,7 +635,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/invites/cleanup") {
-    requireHuman(identity);
+    requirePermission(identity, "invite.cleanup");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -658,7 +658,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/invites") {
-    requireHuman(identity);
+    requirePermission(identity, req.method === "POST" ? "invite.create" : "invite.list");
     if (req.method === "GET") {
       writeJson(res, 200, {
         invites: enrollment.listInvites().map((invite) => invitePayload(origin, invite)),
@@ -699,7 +699,7 @@ async function handleApi(
 
   const inviteRevokeMatch = /^\/api\/invites\/([^/]+)\/revoke$/.exec(pathname);
   if (inviteRevokeMatch) {
-    requireHuman(identity);
+    requirePermission(identity, "invite.revoke");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -712,7 +712,7 @@ async function handleApi(
 
   const inviteMatch = /^\/api\/invites\/([^/]+)$/.exec(pathname);
   if (inviteMatch) {
-    requireHuman(identity);
+    requirePermission(identity, "invite.delete");
     if (req.method !== "DELETE") {
       res.writeHead(405, { allow: "DELETE" });
       res.end();
@@ -735,7 +735,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/contacts") {
-    requireHuman(identity);
+    requirePermission(identity, "member.read");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
@@ -747,7 +747,13 @@ async function handleApi(
 
   const contactMatch = /^\/api\/contacts\/([^/]+)$/.exec(pathname);
   if (contactMatch) {
-    requireHuman(identity);
+    const contactCapability: Capability =
+      req.method === "DELETE"
+        ? "member.delete"
+        : req.method === "PATCH"
+          ? "member.update"
+          : "member.read";
+    requirePermission(identity, contactCapability);
     const id = decodeURIComponent(contactMatch[1]);
     if (req.method === "DELETE") {
       // 先校验能否删除，避免为不存在的联系人提前摘掉 token。
@@ -782,13 +788,14 @@ async function handleApi(
 
   if (pathname === "/api/boards") {
     if (req.method === "GET") {
+      requirePermission(identity, "board.read");
       const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
       const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
       writeJson(res, 200, { boards: service.listBoards(archived) });
       return true;
     }
     if (req.method === "POST") {
-      requireHuman(identity);
+      requirePermission(identity, "project.create");
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;
@@ -810,7 +817,7 @@ async function handleApi(
 
   // 已删除项目清单只给人类，用于回档；普通列表不展示。
   if (pathname === "/api/boards/deleted") {
-    requireHuman(identity);
+    requirePermission(identity, "project.restore");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
@@ -823,9 +830,15 @@ async function handleApi(
   const boardMetaMatch =
     /^\/api\/boards\/([^/]+)(?:\/(archive|unarchive|delete|restore))?$/.exec(pathname);
   if (boardMetaMatch) {
-    requireHuman(identity);
     const boardId = decodeURIComponent(boardMetaMatch[1]);
     const action = boardMetaMatch[2];
+    const boardCapability: Capability =
+      action === "restore"
+        ? "project.restore"
+        : action === "delete" || (action === undefined && req.method === "DELETE")
+          ? "project.delete"
+          : "project.manage";
+    requirePermission(identity, boardCapability);
     if (action === "archive" || action === "unarchive") {
       if (req.method !== "POST") {
         res.writeHead(405, { allow: "POST" });
@@ -910,13 +923,13 @@ async function handleApi(
   }
 
   if (pathname === "/api/board/categories") {
-    requireHuman(identity);
+    requirePermission(identity, "project.manage");
     if (req.method === "GET") {
       writeJson(res, 200, { categories: service.listBoardCategories() });
       return true;
     }
     if (req.method === "POST") {
-      requireHuman(identity);
+      requirePermission(identity, "project.manage");
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;
@@ -932,7 +945,7 @@ async function handleApi(
       return true;
     }
     if (req.method === "DELETE") {
-      requireHuman(identity);
+      requirePermission(identity, "project.manage");
       // 兼容三种写法：?slug=、JSON body {slug}、以及 /api/board/categories/:slug。
       let slug = searchParams.get("slug") ?? "";
       if (!slug && Number(req.headers["content-length"] ?? 0) > 0) {
@@ -956,7 +969,7 @@ async function handleApi(
 
   const boardCategoryMatch = /^\/api\/board\/categories\/([^/]+)$/.exec(pathname);
   if (boardCategoryMatch) {
-    requireHuman(identity);
+    requirePermission(identity, "project.manage");
     if (req.method !== "DELETE") {
       res.writeHead(405, { allow: "DELETE" });
       res.end();
@@ -972,6 +985,7 @@ async function handleApi(
 
   if (pathname === "/api/board") {
     if (req.method === "GET") {
+      requirePermission(identity, "board.read");
       const statusRaw = searchParams.get("status") || undefined;
       const limit = parseIntegerParam(searchParams.get("limit"), "limit", 50, 1, 200);
       writeJson(
@@ -988,6 +1002,7 @@ async function handleApi(
       return true;
     }
     if (req.method === "POST") {
+      requirePermission(identity, "board.post");
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;
@@ -1019,7 +1034,7 @@ async function handleApi(
     const postId = decodeURIComponent(boardPostMatch[1]);
     const action = boardPostMatch[2];
     if (!action) {
-      requireHuman(identity);
+      requirePermission(identity, "board.delete");
       if (req.method !== "DELETE") {
         res.writeHead(405, { allow: "DELETE" });
         res.end();
@@ -1028,6 +1043,15 @@ async function handleApi(
       writeJson(res, 200, service.deleteBoardPost(identity, postId));
       return true;
     }
+    const postCapability: Capability =
+      action === "claim"
+        ? "board.claim"
+        : action === "release"
+          ? "board.release"
+          : action === "close"
+            ? "board.close"
+            : "board.done";
+    requirePermission(identity, postCapability);
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -1042,7 +1066,6 @@ async function handleApi(
       return true;
     }
     if (action === "close") {
-      requireHuman(identity);
       writeJson(res, 200, { post: service.closeBoardPost(identity, postId) });
       return true;
     }
@@ -1064,13 +1087,14 @@ async function handleApi(
 
   if (pathname === "/api/rooms") {
     if (req.method === "GET") {
+      requirePermission(identity, "room.read");
       const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
       const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
       writeJson(res, 200, { rooms: service.listRooms(identity, { archived }) });
       return true;
     }
     if (req.method === "POST") {
-      requireHuman(identity);
+      requirePermission(identity, "room.create");
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;
@@ -1102,7 +1126,7 @@ async function handleApi(
 
   // 清理候选清单只给运维/命令行使用，网页不调用也不展示；包含删除时间、删除人和占用估算，不能暴露给 agent。
   if (pathname === "/api/rooms/deleted") {
-    requireHuman(identity);
+    requirePermission(identity, "room.deleted.list");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
@@ -1114,6 +1138,7 @@ async function handleApi(
 
   const attachmentMatch = /^\/api\/attachments\/([^/]+)(\/thumb)?$/.exec(pathname);
   if (attachmentMatch) {
+    requirePermission(identity, "message.read");
     if (!attachments) {
       throw new BusError("NOT_FOUND", "attachment not found", 404);
     }
@@ -1165,6 +1190,7 @@ async function handleApi(
   }
 
   if (action === "stream") {
+    requirePermission(identity, "message.read");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
@@ -1175,7 +1201,7 @@ async function handleApi(
   }
 
   if (action === "archive" || action === "unarchive") {
-    requireHuman(identity);
+    requirePermission(identity, "room.archive");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -1193,7 +1219,7 @@ async function handleApi(
 
   // 网页只调用 delete；restore 保留给运维/命令行手动恢复，网页不提供入口。
   if (action === "delete" || action === "restore") {
-    requireHuman(identity);
+    requirePermission(identity, action === "delete" ? "room.delete" : "room.restore");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -1208,6 +1234,7 @@ async function handleApi(
   }
 
   if (action === "attachments") {
+    requirePermission(identity, "message.send");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -1219,7 +1246,7 @@ async function handleApi(
   }
 
   if (action === "members") {
-    requireHuman(identity);
+    requirePermission(identity, "room.members.manage");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -1249,6 +1276,7 @@ async function handleApi(
 
   if (action === "messages") {
     if (req.method === "GET") {
+      requirePermission(identity, "message.read");
       const topicId = searchParams.get("topic_id") ?? config.defaultTopic;
       const beforeRaw = searchParams.get("before_seq");
       const beforeSeq =
@@ -1270,6 +1298,7 @@ async function handleApi(
     }
 
     if (req.method === "POST") {
+      requirePermission(identity, "message.send");
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;

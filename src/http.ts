@@ -104,13 +104,24 @@ export function createBusHttpServer(
     if (req.method === "GET") {
       let sseAgent;
       try {
-        sseAgent = authenticateHttp(config, req.headers);
+        sseAgent = authenticateHttp(config, req.headers, (token) =>
+          enroll.hasInactiveInviteToken(token),
+        );
       } catch (error) {
         log("warn", "auth_failed", {
           request_id: requestId,
           ip: req.socket.remoteAddress,
           channel: "sse",
+          ...(isBusError(error) ? { code: error.code } : {}),
         });
+        if (isBusError(error) && error.httpStatus === 403) {
+          writeJson(res, 403, {
+            jsonrpc: "2.0",
+            error: { code: -32003, message: "forbidden" },
+            id: null,
+          });
+          return;
+        }
         res.setHeader("www-authenticate", 'Bearer realm="mcp"');
         writeJson(res, 401, {
           jsonrpc: "2.0",
@@ -151,12 +162,23 @@ export function createBusHttpServer(
 
     let agent;
     try {
-      agent = authenticateHttp(config, req.headers);
+      agent = authenticateHttp(config, req.headers, (token) =>
+        enroll.hasInactiveInviteToken(token),
+      );
     } catch (error) {
       log("warn", "auth_failed", {
         request_id: requestId,
         ip: req.socket.remoteAddress,
+        ...(isBusError(error) ? { code: error.code } : {}),
       });
+      if (isBusError(error) && error.httpStatus === 403) {
+        writeJson(res, 403, {
+          jsonrpc: "2.0",
+          error: { code: -32003, message: "forbidden" },
+          id: null,
+        });
+        return;
+      }
       res.setHeader("www-authenticate", 'Bearer realm="mcp"');
       writeJson(res, 401, {
         jsonrpc: "2.0",

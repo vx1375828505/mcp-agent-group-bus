@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { renameSync, statSync, writeFileSync } from "node:fs";
+import { safeEqual } from "./auth.js";
 import { BusError } from "./errors.js";
 import { directRoomId } from "./service.js";
 import { HUMAN_ID } from "./types.js";
@@ -182,6 +183,20 @@ export class EnrollmentService {
     return [...this.invites.values()]
       .sort((left, right) => right.createdAt - left.createdAt)
       .map((record) => this.toPublicInvite(record, now));
+  }
+
+  /**
+   * 判断一个 token 是否属于“尚未激活”的接入码（pending / expired / revoked）。
+   * 已激活的接入码，其 token 已经在 config.agents 里，正常鉴权会先命中成员身份；
+   * 这里只负责拦住拿预留 token 直接调业务接口的请求，统一由调用方返回 403。
+   */
+  hasInactiveInviteToken(token: string): boolean {
+    const now = this.now();
+    for (const record of this.invites.values()) {
+      if (!safeEqual(record.token, token)) continue;
+      return this.statusOf(record, now) !== "active";
+    }
+    return false;
   }
 
   revokeInvite(id: string): PublicInvite {
@@ -403,11 +418,15 @@ export class EnrollmentService {
     }
   }
 
+  private statusOf(record: InviteRecord, now: number): InviteStatus {
+    if (record.revokedAt !== null) return "revoked";
+    if (record.usedAt !== null) return "active";
+    if (record.expiresAt <= now) return "expired";
+    return "pending";
+  }
+
   private toPublicInvite(record: InviteRecord, now: number): PublicInvite {
-    let status: InviteStatus = "pending";
-    if (record.revokedAt !== null) status = "revoked";
-    else if (record.usedAt !== null) status = "active";
-    else if (record.expiresAt <= now) status = "expired";
+    const status = this.statusOf(record, now);
     const member = record.usedBy
       ? this.config.agents.find((agent) => agent.id === record.usedBy)
       : undefined;

@@ -69,7 +69,15 @@ export function isAuthorizedWeb(
   return { ok: false, viaHeader: false };
 }
 
-export function authenticateHttp(config: BusConfig, headers: IncomingHttpHeaders): AgentConfig {
+/**
+ * 预留 token 属于尚未激活的接入码时，不是“未登录”而是“没有身份权限”：
+ * 统一返回 403，避免 pending 接入码调用任何业务接口。
+ */
+export function authenticateHttp(
+  config: BusConfig,
+  headers: IncomingHttpHeaders,
+  isInactiveInviteToken?: (token: string) => boolean,
+): AgentConfig {
   requireAccessKey(config, headers);
 
   const token = parseBearer(headerValue(headers, "authorization"));
@@ -88,6 +96,9 @@ export function authenticateHttp(config: BusConfig, headers: IncomingHttpHeaders
     }
   }
   if (!matched) {
+    if (isInactiveInviteToken?.(token)) {
+      throw new BusError("FORBIDDEN", "invite is not active", 403);
+    }
     throw new BusError("UNAUTHORIZED", "unauthorized", 401);
   }
   return matched;
