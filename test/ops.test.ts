@@ -57,6 +57,37 @@ const successClient = (): EcsClient => {
   };
 };
 
+/** 真实云助手成功结束时返回 Finished，而不是 Success。 */
+const finishedClient = (): EcsClient => ({
+  async runCommand() {
+    return "inv-finished";
+  },
+  async describeInvocationResults() {
+    return {
+      status: "Finished",
+      exitCode: 0,
+      output: "deployed ok\n",
+      finishedAt: new Date().toISOString(),
+    };
+  },
+});
+
+const failingClient = (): EcsClient => ({
+  async runCommand() {
+    return "inv-failed";
+  },
+  async describeInvocationResults() {
+    return {
+      status: "Failed",
+      exitCode: 1,
+      output: "npm ERR!\n",
+      finishedAt: new Date().toISOString(),
+      errorCode: "CommandError",
+      errorInfo: "script exited with 1",
+    };
+  },
+});
+
 let dir = "";
 let store: MessageStore | undefined;
 let service: MessageService | undefined;
@@ -267,6 +298,158 @@ describe("CloudAssistService", () => {
     expect(run.finished_at).toBeTruthy();
     expect(run.elapsed_ms).toBeGreaterThanOrEqual(0);
   });
+
+  it("云助手返回 Finished 也算正常结束，不再一直停在执行中", async () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const started = cloud.start(HUMAN_AGENT, "deploy");
+
+    await cloud.waitFor(started.run_id);
+    const run = cloud.get(started.run_id)!;
+    expect(run.status).toBe("success");
+    expect(run.exit_code).toBe(0);
+    expect(run.output).toBe("deployed ok\n");
+    expect(run.error).toBeNull();
+  });
+
+  it("失败时记录云助手状态、退出码与 ErrorCode", async () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: failingClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const started = cloud.start(HUMAN_AGENT, "deploy");
+
+    await cloud.waitFor(started.run_id);
+    const run = cloud.get(started.run_id)!;
+    expect(run.status).toBe("failed");
+    expect(run.exit_code).toBe(1);
+    expect(run.error).toContain("云助手状态 Failed");
+    expect(run.error).toContain("退出码 1");
+    expect(run.error).toContain("ErrorCode CommandError");
+    expect(run.error).toContain("script exited with 1");
+    expect(run.output).toBe("npm ERR!\n");
+  });
+
+  it("把命令超时与前端可用的最后期限一起返回", async () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: successClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const started = cloud.start(HUMAN_AGENT, "deploy");
+    expect(started.timeout_seconds).toBe(OPS_COMMANDS.deploy.timeoutSeconds);
+    expect(started.deadline_at).toBeTruthy();
+    const span =
+      Date.parse(started.deadline_at!) - Date.parse(started.started_at);
+    // 服务端轮询上限 = 命令超时 + 30 秒宽限，前端按同一 deadline 停止等待。
+    expect(span).toBe((OPS_COMMANDS.deploy.timeoutSeconds + 30) * 1000);
+
+    await cloud.waitFor(started.run_id);
+  });
+
+  it("进程重启后接着用 invoke_id 恢复中断的执行", async () => {
+    const runId = "ops_resume_1";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "restart",
+      command: OPS_COMMANDS.restart.command,
+      status: "running",
+      invoke_id: "inv-resume",
+      exit_code: null,
+      output: "",
+      error: null,
+      started_at: new Date(Date.now() - 1_000).toISOString(),
+      finished_at: null,
+    });
+
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    await cloud.waitFor(runId);
+    const run = cloud.get(runId)!;
+    expect(run.status).toBe("success");
+    expect(run.output).toBe("deployed ok\n");
+    expect(run.invoke_id).toBe("inv-resume");
+  });
+
+  it("进程重启时还没拿到 invoke_id 的执行标记为可读的出错原因", () => {
+    const runId = "ops_resume_no_invoke";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "restart",
+      command: OPS_COMMANDS.restart.command,
+      status: "running",
+      invoke_id: null,
+      exit_code: null,
+      output: "",
+      error: null,
+      started_at: new Date().toISOString(),
+      finished_at: null,
+    });
+
+    new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    const run = store!.getOpsRun(runId)!;
+    expect(run.status).toBe("error");
+    expect(run.error).toContain("总线进程已重启");
+    expect(run.finished_at).toBeTruthy();
+  });
+
+  it("DescribeInvocationResults 短暂失败会重试而不是立刻判死", async () => {
+    let calls = 0;
+    const flaky: EcsClient = {
+      async runCommand() {
+        return "inv-flaky";
+      },
+      async describeInvocationResults() {
+        calls += 1;
+        if (calls < 3) throw new Error("network blip");
+        return {
+          status: "Finished",
+          exitCode: 0,
+          output: "ok\n",
+          finishedAt: new Date().toISOString(),
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: flaky,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const started = cloud.start(HUMAN_AGENT, "status");
+    await cloud.waitFor(started.run_id);
+    const run = cloud.get(started.run_id)!;
+    expect(run.status).toBe("success");
+    expect(calls).toBe(3);
+  });
 });
 
 describe("HTTP 运维接口", () => {
@@ -381,11 +564,19 @@ describe("HTTP 运维接口", () => {
     );
     expect(polled.status).toBe(200);
     const payload = (await polled.json()) as {
-      run: { status: string; exit_code: number; output: string };
+      run: {
+        status: string;
+        exit_code: number;
+        output: string;
+        timeout_seconds: number;
+        deadline_at: string | null;
+      };
     };
     expect(payload.run.status).toBe("success");
     expect(payload.run.exit_code).toBe(0);
     expect(payload.run.output).toBe("deployed ok\n");
+    expect(payload.run.timeout_seconds).toBe(OPS_COMMANDS.status.timeoutSeconds);
+    expect(payload.run.deadline_at).toBeTruthy();
 
     const missing = await fetch(`${baseUrl}/api/ops/runs/ops_not_found`);
     expect(missing.status).toBe(404);

@@ -259,7 +259,10 @@
     ops: {
       active: false,
       run: null,
+      runId: null,
       timer: null,
+      pollToken: 0,
+      failures: 0,
     },
     invitesActive: false,
     inviteStatus: "",
@@ -275,11 +278,32 @@
   const BOARD_KIND_LABELS = { note: "留言", task: "任务" };
 
   class ApiError extends Error {
-    constructor(message, status) {
+    constructor(message, status, code, details) {
       super(message);
       this.name = "ApiError";
       this.status = status;
+      this.code = code || null;
+      this.details = details || null;
     }
+  }
+
+  function formatApiDetails(details) {
+    if (!details || typeof details !== "object") return "";
+    const parts = [];
+    if (details.status !== undefined && details.status !== null) {
+      parts.push(`云助手 HTTP ${details.status}`);
+    }
+    if (details.code) parts.push(`ErrorCode ${details.code}`);
+    return parts.join(" · ");
+  }
+
+  function describeFetchFailure(error, timeoutMs) {
+    if (error && error.name === "AbortError") {
+      return `请求超时（${Math.round(timeoutMs / 1000)} 秒内没有响应）`;
+    }
+    const detail = error instanceof Error ? error.message : String(error || "");
+    const suffix = detail && detail !== "Failed to fetch" ? `：${detail}` : "";
+    return `无法连接总线（网络中断，或总线正在重启）${suffix}`;
   }
 
   function authHeaders() {
@@ -290,12 +314,29 @@
 
   async function api(path, options = {}) {
     const headers = { ...authHeaders(), ...(options.headers || {}) };
+    const { timeoutMs = 0, ...fetchOptions } = options;
     let body;
-    if (options.body !== undefined) {
+    if (fetchOptions.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify(options.body);
+      body = JSON.stringify(fetchOptions.body);
     }
-    const response = await fetch(path, { ...options, headers, body });
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : 0;
+    let response;
+    try {
+      response = await fetch(path, {
+        ...fetchOptions,
+        headers,
+        body,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (error) {
+      throw new ApiError(describeFetchFailure(error, timeoutMs || 0), 0);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     let payload = null;
     try {
       payload = await response.json();
@@ -307,9 +348,17 @@
       throw new ApiError("unauthorized", 401);
     }
     if (!response.ok) {
+      const serverMessage =
+        payload?.error?.message || `请求失败（HTTP ${response.status}）`;
+      const detail = formatApiDetails(payload?.error?.details);
+      const message = detail
+        ? `${serverMessage}（HTTP ${response.status} · ${detail}）`
+        : `${serverMessage}（HTTP ${response.status}）`;
       throw new ApiError(
-        payload?.error?.message || `请求失败（HTTP ${response.status}）`,
+        message,
         response.status,
+        payload?.error?.code || null,
+        payload?.error?.details || null,
       );
     }
     return payload;
@@ -2224,11 +2273,43 @@
     "purge-pending": "清理待删除",
   };
   const OPS_TERMINAL = new Set(["success", "failed", "timeout", "error"]);
+  const OPS_POLL_FIRST_DELAY_MS = 700;
+  const OPS_POLL_INTERVAL_MS = 1000;
+  const OPS_POLL_RETRY_BASE_MS = 1500;
+  const OPS_POLL_RETRY_MAX_MS = 5000;
+  const OPS_DEADLINE_BUFFER_MS = 5000;
+  const OPS_REQUEST_TIMEOUT_MS = 12_000;
+  const OPS_RUN_STORAGE_KEY = "bus.ops.runId";
 
   function stopOpsPolling() {
+    state.ops.pollToken += 1;
     if (state.ops.timer) {
       clearTimeout(state.ops.timer);
       state.ops.timer = null;
+    }
+  }
+
+  function rememberOpsRunId(runId) {
+    try {
+      window.sessionStorage.setItem(OPS_RUN_STORAGE_KEY, runId);
+    } catch {
+      // 隐私模式或 WebView 禁用存储时忽略，不影响本次页面内的轮询。
+    }
+  }
+
+  function forgetOpsRunId() {
+    try {
+      window.sessionStorage.removeItem(OPS_RUN_STORAGE_KEY);
+    } catch {
+      // 同上。
+    }
+  }
+
+  function restoreOpsRunId() {
+    try {
+      return window.sessionStorage.getItem(OPS_RUN_STORAGE_KEY);
+    } catch {
+      return null;
     }
   }
 
@@ -2236,6 +2317,17 @@
     for (const button of els.opsActions.querySelectorAll("button[data-ops-command]")) {
       button.disabled = busy;
     }
+  }
+
+  function opsDeadlineMs(run) {
+    const fromServer = Date.parse(run?.deadline_at || "");
+    if (Number.isFinite(fromServer)) return fromServer;
+    const started = Date.parse(run?.started_at || "");
+    const timeoutSeconds = Number(run?.timeout_seconds) || 0;
+    if (Number.isFinite(started) && timeoutSeconds > 0) {
+      return started + timeoutSeconds * 1000 + 30_000;
+    }
+    return Date.now() + 60_000;
   }
 
   function renderOpsRun(run) {
@@ -2247,6 +2339,7 @@
     }
     els.opsRun.hidden = false;
     els.opsEmpty.hidden = true;
+    els.opsRun.dataset.runId = run.run_id || "";
     els.opsStatus.dataset.state = run.status;
     els.opsStatus.textContent = OPS_STATUS_LABELS[run.status] || run.status;
     const exitCode =
@@ -2256,9 +2349,12 @@
     const elapsed = run.elapsed_ms >= 1000
       ? `${(run.elapsed_ms / 1000).toFixed(1)} 秒`
       : `${run.elapsed_ms || 0} 毫秒`;
+    const shortRun = run.run_id
+      ? ` · run ${run.run_id.replace(/^ops_/, "").slice(0, 8)}`
+      : "";
     els.opsMeta.textContent =
       `${OPS_COMMAND_LABELS[run.command_id] || run.command_id} · ` +
-      `退出码 ${exitCode} · 耗时 ${elapsed}`;
+      `退出码 ${exitCode} · 耗时 ${elapsed}${shortRun}`;
     els.opsCommand.textContent = run.command || "";
     const output = run.error
       ? `${run.error}${run.output ? `\n\n${run.output}` : ""}`
@@ -2267,49 +2363,140 @@
     setOpsBusy(run.status === "running");
   }
 
+  function showOpsUnknown(message) {
+    state.ops.timer = null;
+    setOpsBusy(false);
+    els.opsStatus.dataset.state = "error";
+    els.opsStatus.textContent = "结果未知";
+    els.opsMeta.textContent = message;
+  }
+
   function pollOpsRun(runId) {
     stopOpsPolling();
+    const token = state.ops.pollToken;
+    state.ops.runId = runId;
+    state.ops.failures = 0;
+    const run = state.ops.run?.run_id === runId ? state.ops.run : null;
+    let deadline = opsDeadlineMs(run);
+
+    const isCurrent = () =>
+      state.ops.active &&
+      state.ops.pollToken === token &&
+      state.ops.runId === runId;
+
+    const retryLater = (error) => {
+      state.ops.failures += 1;
+      const delay = Math.min(
+        OPS_POLL_RETRY_MAX_MS,
+        OPS_POLL_RETRY_BASE_MS * 2 ** Math.min(state.ops.failures - 1, 2),
+      );
+      const hint = error?.status === 404
+        ? "执行记录暂未找到"
+        : error?.message || "未知错误";
+      els.opsMeta.textContent =
+        `连接中断，${Math.round(delay / 1000)} 秒后重试` +
+        `（第 ${state.ops.failures} 次）· ${hint}`;
+      state.ops.timer = setTimeout(tick, delay);
+    };
+
     const tick = async () => {
+      if (!isCurrent()) return;
+      let payload;
       try {
-        const payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`);
-        if (!state.ops.active) return;
-        state.ops.run = payload.run;
-        renderOpsRun(payload.run);
-        if (OPS_TERMINAL.has(payload.run.status)) {
+        payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`, {
+          timeoutMs: OPS_REQUEST_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error.status === 401) {
           state.ops.timer = null;
           return;
         }
-        state.ops.timer = setTimeout(tick, 1000);
-      } catch (error) {
-        state.ops.timer = null;
-        setOpsBusy(false);
-        if (error.status !== 401) {
-          els.opsMeta.textContent = `查询失败：${error.message || "未知错误"}`;
+        if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
+          showOpsUnknown(
+            `已超过服务端等待上限，无法确认执行结果：${error.message || "未知错误"}`,
+          );
+          return;
         }
+        retryLater(error);
+        return;
       }
+      if (!isCurrent()) return;
+      const next = payload?.run;
+      // 只渲染当前 run 的记录；收到别的 run（例如旧请求延迟返回）直接忽略。
+      if (!next || next.run_id !== runId) {
+        if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
+          showOpsUnknown("服务端没有返回本次执行记录，结果未知");
+          return;
+        }
+        retryLater(null);
+        return;
+      }
+      state.ops.failures = 0;
+      state.ops.run = next;
+      deadline = opsDeadlineMs(next);
+      rememberOpsRunId(runId);
+      renderOpsRun(next);
+      if (OPS_TERMINAL.has(next.status)) {
+        state.ops.timer = null;
+        return;
+      }
+      if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
+        showOpsUnknown("服务端已停止等待，但本次执行仍未结束；请稍后点「刷新状态」确认");
+        return;
+      }
+      state.ops.timer = setTimeout(tick, OPS_POLL_INTERVAL_MS);
     };
-    state.ops.timer = setTimeout(tick, 700);
+
+    state.ops.timer = setTimeout(tick, OPS_POLL_FIRST_DELAY_MS);
   }
 
   async function refreshOpsRun(runId) {
     try {
-      const payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`);
-      state.ops.run = payload.run;
-      renderOpsRun(payload.run);
-      if (payload.run.status === "running") pollOpsRun(runId);
+      const payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`, {
+        timeoutMs: OPS_REQUEST_TIMEOUT_MS,
+      });
+      const run = payload?.run;
+      if (!run || run.run_id !== runId) return;
+      if (!state.ops.active) return;
+      state.ops.runId = runId;
+      state.ops.run = run;
+      rememberOpsRunId(runId);
+      renderOpsRun(run);
+      if (run.status === "running") {
+        pollOpsRun(runId);
+      } else {
+        stopOpsPolling();
+      }
     } catch (error) {
-      if (error.status !== 401) toast(error.message || "刷新服务器助理状态失败");
+      if (error.status === 401) return;
+      if (error.status === 404) {
+        forgetOpsRunId();
+        if (state.ops.run?.run_id === runId || !state.ops.run) {
+          state.ops.run = null;
+          state.ops.runId = null;
+          renderOpsRun(null);
+        }
+        return;
+      }
+      if (state.ops.active) {
+        toast(error.message || "刷新服务器助理状态失败");
+      }
     }
   }
 
   async function runOpsCommand(commandId) {
     if (!commandId) return;
     stopOpsPolling();
+    const token = state.ops.pollToken;
+    state.ops.runId = null;
+    state.ops.failures = 0;
     els.opsEmpty.hidden = true;
     els.opsRun.hidden = false;
     els.opsStatus.dataset.state = "running";
     els.opsStatus.textContent = "提交中";
-    els.opsMeta.textContent = "正在提交服务器助理命令…";
+    els.opsMeta.textContent =
+      `正在提交「${OPS_COMMAND_LABELS[commandId] || commandId}」…`;
     els.opsCommand.textContent = "";
     els.opsOutput.textContent = "";
     setOpsBusy(true);
@@ -2317,18 +2504,32 @@
       const payload = await api("/api/ops/run", {
         method: "POST",
         body: { id: commandId },
+        timeoutMs: OPS_REQUEST_TIMEOUT_MS,
       });
-      state.ops.run = payload.run;
-      renderOpsRun(payload.run);
-      pollOpsRun(payload.run.run_id);
-    } catch (error) {
-      setOpsBusy(false);
-      if (error.status !== 401) {
-        els.opsStatus.dataset.state = "error";
-        els.opsStatus.textContent = "出错";
-        els.opsMeta.textContent = "执行失败";
-        els.opsOutput.textContent = error.message || "未知错误";
+      if (!state.ops.active || state.ops.pollToken !== token) return;
+      const run = payload?.run;
+      if (!run || !run.run_id) {
+        showOpsUnknown("服务端没有返回执行记录，请刷新后重试");
+        return;
       }
+      state.ops.runId = run.run_id;
+      state.ops.run = run;
+      rememberOpsRunId(run.run_id);
+      renderOpsRun(run);
+      pollOpsRun(run.run_id);
+    } catch (error) {
+      if (!state.ops.active || state.ops.pollToken !== token) return;
+      setOpsBusy(false);
+      if (error.status === 401) return;
+      els.opsStatus.dataset.state = "error";
+      els.opsStatus.textContent = "提交失败";
+      els.opsMeta.textContent = error.status
+        ? `命令没有提交成功（HTTP ${error.status}）`
+        : "命令没有提交成功";
+      const hint = error.status === 0
+        ? "\n\n如果总线正在重启，等几秒后重新点击即可；不要连续重复提交。"
+        : "";
+      els.opsOutput.textContent = `${error.message || "未知错误"}${hint}`;
     }
   }
 
@@ -2355,8 +2556,18 @@
     els.roomTitle.textContent = "服务器助理";
     els.roomMeta.textContent = "阿里云云助手 · 只读协助与预设命令";
     setConnection("idle", "服务器助理");
-    renderOpsRun(state.ops.run);
-    if (state.ops.run?.status === "running") pollOpsRun(state.ops.run.run_id);
+    if (state.ops.run) {
+      renderOpsRun(state.ops.run);
+      if (state.ops.run.status === "running") pollOpsRun(state.ops.run.run_id);
+      return;
+    }
+    // 页面被移动端 WebView 回收后重新打开时，接着看上一次 run，而不是空白。
+    const savedRunId = restoreOpsRunId();
+    if (savedRunId) {
+      void refreshOpsRun(savedRunId);
+    } else {
+      renderOpsRun(null);
+    }
   }
 
   async function refreshBoardPosts() {
@@ -3164,7 +3375,8 @@
     void runOpsCommand(button.dataset.opsCommand);
   });
   els.opsRefresh.addEventListener("click", () => {
-    if (state.ops.run) void refreshOpsRun(state.ops.run.run_id);
+    const runId = state.ops.run?.run_id || state.ops.runId || restoreOpsRunId();
+    if (runId) void refreshOpsRun(runId);
     else renderOpsRun(null);
   });
   els.inviteRefresh.addEventListener("click", () => {

@@ -522,6 +522,12 @@ export class MessageStore {
       .get(runId) as OpsRunRecord | undefined;
   }
 
+  listRunningOpsRuns(): OpsRunRecord[] {
+    return this.db
+      .prepare("SELECT * FROM ops_runs WHERE status = 'running' ORDER BY started_at ASC")
+      .all() as OpsRunRecord[];
+  }
+
   findByClientMsgId(senderId: string, clientMsgId: string): MessageRow | undefined {
     return this.db
       .prepare("SELECT * FROM messages WHERE sender_id = ? AND client_msg_id = ?")

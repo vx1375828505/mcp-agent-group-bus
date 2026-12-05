@@ -5,10 +5,21 @@ import type { PermissionActor } from "./permissions.js";
 import type { OpsAuditStore, OpsRunRecord, OpsRunView } from "./types.js";
 
 /**
- * 服务器助理面板只允许执行后端写死的预设命令：
- * 前端只传命令 id，命令内容永远不会由请求体决定。
+ * 服务器助理面板有两种执行入口：
+ * - 预设命令：前端只传命令 id，命令内容来自后端常量；
+ * - 自由命令：主人在网页输入任意 shell 命令，原样交给云助手执行（仅 human）。
+ * 两者都会写同一条审计记录，自由命令不做白名单或前缀过滤。
  */
 export type OpsCommandId = "deploy" | "restart" | "status" | "logs" | "purge-pending";
+
+export const FREE_COMMAND_ID = "free";
+/** 自由命令的云助手超时（秒）；执行较久的运维命令也够用。 */
+export const FREE_COMMAND_TIMEOUT_SECONDS = 600;
+/**
+ * 云助手 RunCommand 的 CommandContent 上限是 16 KB，base64 编码后体积约 4/3。
+ * 因此明文命令限制在 12 KB，编码后正好不超过 16 KB。
+ */
+export const MAX_FREE_COMMAND_BYTES = 12 * 1024;
 
 export type OpsCommandSpec = {
   id: OpsCommandId;
@@ -169,6 +180,9 @@ export type InvocationSnapshot = {
   exitCode: number | null;
   output: string;
   finishedAt: string | null;
+  /** 云助手返回的 ErrorCode / ErrorInfo，用于给前端可读的失败原因。 */
+  errorCode?: string | null;
+  errorInfo?: string | null;
 };
 
 export interface EcsClient {
@@ -203,6 +217,24 @@ function percentEncode(value: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 命令内容统一走 base64 + ContentEncoding=Base64：
+ * 既避开 URL/签名里的特殊字符转义，也避免把命令拼进另一层 shell 字符串。
+ */
+export function encodeCommandContent(command: string): string {
+  const bytes = Buffer.byteLength(command, "utf8");
+  if (bytes === 0) {
+    throw new BusError("INVALID_ARGUMENT", "command must not be empty");
+  }
+  if (bytes > MAX_FREE_COMMAND_BYTES) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `命令过长：${bytes} 字节，最多 ${MAX_FREE_COMMAND_BYTES} 字节（base64 后需不超过云助手 16 KB 上限）`,
+    );
+  }
+  return Buffer.from(command, "utf8").toString("base64");
 }
 
 export function createAliyunEcsClient(
@@ -336,13 +368,19 @@ export function createAliyunEcsClient(
         output,
         finishedAt:
           typeof data.FinishedTime === "string" ? data.FinishedTime : null,
+        errorCode:
+          typeof data.ErrorCode === "string" && data.ErrorCode ? data.ErrorCode : null,
+        errorInfo:
+          typeof data.ErrorInfo === "string" && data.ErrorInfo ? data.ErrorInfo : null,
       };
     },
   };
 }
 
+// 真实云助手在成功结束时返回 Finished；Success 是部分接口/测试里的写法，两者都算终态。
 const TERMINAL_STATUSES = new Set([
   "success",
+  "finished",
   "failed",
   "stopped",
   "timeout",
@@ -353,7 +391,41 @@ const TERMINAL_STATUSES = new Set([
 
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const POLL_GRACE_MS = 30_000;
+const MAX_DESCRIBE_FAILURES = 3;
 const MAX_OUTPUT_BYTES = 64 * 1024;
+
+/** 服务端等待云助手结果的上限：命令超时 + 固定宽限。前端直接读这个值。 */
+function deadlineFor(startedAt: string, timeoutSeconds: number): number {
+  const started = Date.parse(startedAt);
+  return (Number.isFinite(started) ? started : Date.now()) +
+    timeoutSeconds * 1000 +
+    POLL_GRACE_MS;
+}
+
+function invocationSucceeded(snapshot: InvocationSnapshot): boolean {
+  const status = snapshot.status.toLowerCase();
+  if (snapshot.exitCode !== null && snapshot.exitCode !== 0) return false;
+  return status === "success" || status === "finished";
+}
+
+function describeInvocationFailure(snapshot: InvocationSnapshot): string {
+  const parts = [`云助手状态 ${snapshot.status || "Unknown"}`];
+  if (snapshot.exitCode !== null) parts.push(`退出码 ${snapshot.exitCode}`);
+  if (snapshot.errorCode) parts.push(`ErrorCode ${snapshot.errorCode}`);
+  if (snapshot.errorInfo) parts.push(snapshot.errorInfo);
+  return `命令执行失败：${parts.join(" · ")}`;
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof BusError) {
+    const details = isRecord(error.details) ? error.details : {};
+    const parts: string[] = [];
+    if (details.status !== undefined) parts.push(`HTTP ${String(details.status)}`);
+    if (details.code !== undefined) parts.push(`ErrorCode ${String(details.code)}`);
+    return parts.length > 0 ? `${error.message}（${parts.join(" · ")}）` : error.message;
+  }
+  return error instanceof Error ? error.message : "unknown error";
+}
 
 function truncateOutput(value: string): string {
   if (Buffer.byteLength(value) <= MAX_OUTPUT_BYTES) return value;
@@ -399,6 +471,7 @@ export class CloudAssistService {
     this.sleep = options.sleep ?? sleepDefault;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.now = options.now ?? (() => new Date());
+    this.recoverInterruptedRuns();
   }
 
   /**
@@ -448,6 +521,77 @@ export class CloudAssistService {
     await this.tasks.get(runId);
   }
 
+  /**
+   * 重启/部署会打断正在执行命令的总线进程。进程重启后，数据库里仍会留下
+   * status=running 的记录和 invoke_id；这里接着用 invoke_id 轮询云助手，
+   * 让前端重连后能看到真实结果，而不是永远停在“执行中”。
+   */
+  private recoverInterruptedRuns(): void {
+    let rows: OpsRunRecord[];
+    try {
+      rows = this.audit.listRunningOpsRuns();
+    } catch {
+      return;
+    }
+    if (rows.length === 0) return;
+
+    let client: EcsClient | undefined;
+    try {
+      client = this.client ?? this.createClient(readAliyunCredentials(this.env));
+    } catch {
+      client = undefined;
+    }
+
+    for (const row of rows) {
+      if (this.tasks.has(row.run_id)) continue;
+      const spec = OPS_COMMANDS[row.command_id as OpsCommandId];
+      if (!client) {
+        this.markInterrupted(row.run_id, "缺少阿里云凭据，无法继续查询云助手");
+        continue;
+      }
+      if (!spec) {
+        this.markInterrupted(row.run_id, "预设命令已不存在");
+        continue;
+      }
+      if (!row.invoke_id) {
+        this.markInterrupted(row.run_id, "进程重启时命令尚未提交到云助手");
+        continue;
+      }
+      const deadline = deadlineFor(row.started_at, spec.timeoutSeconds);
+      const task = this.pollExisting(row.run_id, spec, client, row.invoke_id, deadline)
+        .finally(() => {
+          this.tasks.delete(row.run_id);
+        });
+      this.tasks.set(row.run_id, task);
+    }
+  }
+
+  private markInterrupted(runId: string, reason: string): void {
+    this.audit.updateOpsRun(runId, {
+      status: "error",
+      error: `总线进程已重启，无法继续跟踪本次执行：${reason}`,
+      finished_at: this.now().toISOString(),
+    });
+  }
+
+  private async pollExisting(
+    runId: string,
+    spec: OpsCommandSpec,
+    client: EcsClient,
+    invokeId: string,
+    deadline: number,
+  ): Promise<void> {
+    try {
+      await this.poll(runId, spec, client, invokeId, deadline);
+    } catch (error) {
+      this.audit.updateOpsRun(runId, {
+        status: "error",
+        error: describeError(error),
+        finished_at: this.now().toISOString(),
+      });
+    }
+  }
+
   private view(row: OpsRunRecord): OpsRunView {
     const started = Date.parse(row.started_at);
     const ended = row.finished_at ? Date.parse(row.finished_at) : this.now().getTime();
@@ -455,7 +599,17 @@ export class CloudAssistService {
       Number.isFinite(started) && Number.isFinite(ended)
         ? Math.max(0, ended - started)
         : 0;
-    return { ...row, elapsed_ms: elapsed };
+    const spec = OPS_COMMANDS[row.command_id as OpsCommandId];
+    const timeoutSeconds = spec?.timeoutSeconds ?? 0;
+    return {
+      ...row,
+      elapsed_ms: elapsed,
+      timeout_seconds: timeoutSeconds,
+      deadline_at:
+        timeoutSeconds > 0
+          ? new Date(deadlineFor(row.started_at, timeoutSeconds)).toISOString()
+          : null,
+    };
   }
 
   private async execute(
@@ -463,8 +617,11 @@ export class CloudAssistService {
     spec: OpsCommandSpec,
     client: EcsClient,
   ): Promise<void> {
-    const deadline =
-      this.now().getTime() + spec.timeoutSeconds * 1000 + POLL_GRACE_MS;
+    const row = this.audit.getOpsRun(runId);
+    const deadline = deadlineFor(
+      row?.started_at ?? this.now().toISOString(),
+      spec.timeoutSeconds,
+    );
 
     try {
       const invokeId = await client.runCommand(
@@ -472,46 +629,73 @@ export class CloudAssistService {
         spec.timeoutSeconds,
       );
       this.audit.updateOpsRun(runId, { invoke_id: invokeId });
-
-      for (;;) {
-        const snapshot = await client.describeInvocationResults(invokeId);
-        const status = snapshot.status.toLowerCase();
-
-        if (TERMINAL_STATUSES.has(status)) {
-          const succeeded =
-            snapshot.exitCode === 0 || status === "success";
-          this.audit.updateOpsRun(runId, {
-            status: succeeded ? "success" : "failed",
-            exit_code: snapshot.exitCode,
-            output: truncateOutput(snapshot.output),
-            finished_at:
-              snapshot.finishedAt ?? this.now().toISOString(),
-          });
-          return;
-        }
-
-        this.audit.updateOpsRun(runId, {
-          status: "running",
-          output: truncateOutput(snapshot.output),
-        });
-
-        if (this.now().getTime() >= deadline) {
-          this.audit.updateOpsRun(runId, {
-            status: "timeout",
-            error: `命令在 ${spec.timeoutSeconds} 秒内未完成`,
-            finished_at: this.now().toISOString(),
-          });
-          return;
-        }
-
-        await this.sleep(this.pollIntervalMs);
-      }
+      await this.poll(runId, spec, client, invokeId, deadline);
     } catch (error) {
       this.audit.updateOpsRun(runId, {
         status: "error",
-        error: error instanceof Error ? error.message : "unknown error",
+        error: describeError(error),
         finished_at: this.now().toISOString(),
       });
+    }
+  }
+
+  private async poll(
+    runId: string,
+    spec: OpsCommandSpec,
+    client: EcsClient,
+    invokeId: string,
+    deadline: number,
+  ): Promise<void> {
+    let describeFailures = 0;
+
+    for (;;) {
+      let snapshot: InvocationSnapshot;
+      try {
+        snapshot = await client.describeInvocationResults(invokeId);
+        describeFailures = 0;
+      } catch (error) {
+        describeFailures += 1;
+        // 单次网络抖动不判死；连续失败或已到上限才放弃，并留下可读原因。
+        if (describeFailures >= MAX_DESCRIBE_FAILURES || this.now().getTime() >= deadline) {
+          throw error;
+        }
+        this.audit.updateOpsRun(runId, {
+          status: "running",
+          error: `轮询云助手失败，正在重试（${describeFailures}/${MAX_DESCRIBE_FAILURES}）：${describeError(error)}`,
+        });
+        await this.sleep(this.pollIntervalMs);
+        continue;
+      }
+
+      const status = snapshot.status.toLowerCase();
+      if (TERMINAL_STATUSES.has(status)) {
+        const succeeded = invocationSucceeded(snapshot);
+        this.audit.updateOpsRun(runId, {
+          status: succeeded ? "success" : status === "timeout" ? "timeout" : "failed",
+          exit_code: snapshot.exitCode,
+          output: truncateOutput(snapshot.output),
+          error: succeeded ? null : describeInvocationFailure(snapshot),
+          finished_at: snapshot.finishedAt ?? this.now().toISOString(),
+        });
+        return;
+      }
+
+      this.audit.updateOpsRun(runId, {
+        status: "running",
+        output: truncateOutput(snapshot.output),
+        error: null,
+      });
+
+      if (this.now().getTime() >= deadline) {
+        this.audit.updateOpsRun(runId, {
+          status: "timeout",
+          error: `命令在 ${spec.timeoutSeconds} 秒内未完成，服务端已停止等待（云助手最终状态 ${snapshot.status || "Unknown"}）`,
+          finished_at: this.now().toISOString(),
+        });
+        return;
+      }
+
+      await this.sleep(this.pollIntervalMs);
     }
   }
 }

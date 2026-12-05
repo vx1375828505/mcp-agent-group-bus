@@ -263,12 +263,20 @@ export type OpsRunPatch = Partial<
   >
 >;
 
-export type OpsRunView = OpsRunRecord & { elapsed_ms: number };
+export type OpsRunView = OpsRunRecord & {
+  elapsed_ms: number;
+  /** 该命令允许的执行时长（秒），前端据此设置轮询上限。 */
+  timeout_seconds: number;
+  /** 服务端等待执行结果的最后期限；超过后前端应停止等待并提示结果未知。 */
+  deadline_at: string | null;
+};
 
 export interface OpsAuditStore {
   createOpsRun(run: OpsRunInsert): void;
   updateOpsRun(runId: string, patch: OpsRunPatch): void;
   getOpsRun(runId: string): OpsRunRecord | undefined;
+  /** 进程重启后用于恢复中断的执行轮询。 */
+  listRunningOpsRuns(): OpsRunRecord[];
 }
 
 export type BoardPostKind = "note" | "task";
