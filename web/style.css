@@ -592,6 +592,35 @@ button { cursor: pointer; }
   font-size: 13px; box-shadow: var(--shadow);
 }
 
+.copy-bar {
+  position: fixed; left: 50%; bottom: calc(74px + env(safe-area-inset-bottom));
+  transform: translateX(-50%); z-index: 65; display: flex; gap: 8px;
+  max-width: calc(100% - 24px); padding: 8px;
+  border: 1px solid var(--line); border-radius: 14px;
+  background: var(--panel); box-shadow: var(--shadow);
+  animation: copy-bar-rise .18s ease-out;
+}
+.copy-bar-btn {
+  min-width: 88px; min-height: 44px; padding: 0 18px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2); color: var(--text);
+  font-size: 15px; font-weight: 600; touch-action: manipulation;
+}
+.copy-bar-btn.primary {
+  border-color: var(--accent); background: var(--accent); color: #fff;
+}
+.copy-bar-btn:active { filter: brightness(.94); }
+@keyframes copy-bar-rise {
+  from { opacity: 0; transform: translate(-50%, 12px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+.message, .room-preview, .archived-preview { -webkit-touch-callout: none; }
+@media (pointer: coarse) {
+  .message, .room-preview, .archived-preview {
+    -webkit-user-select: none; user-select: none;
+  }
+}
+
 .sidebar-nav { padding: 0 8px 6px; }
 .nav-item {
   display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;

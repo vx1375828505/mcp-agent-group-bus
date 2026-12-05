@@ -105,6 +105,9 @@
     lightboxImg: $("#lightboxImg"),
     lightboxClose: $("#lightboxClose"),
     toast: $("#toast"),
+    copyBar: $("#copyBar"),
+    copyBarCopy: $("#copyBarCopy"),
+    copyBarCancel: $("#copyBarCancel"),
     navProjects: $("#navProjects"),
     navInvites: $("#navInvites"),
     navOpsPanel: $("#navOpsPanel"),
@@ -805,6 +808,9 @@
       const preview = document.createElement("span");
       preview.className = "room-preview";
       preview.textContent = roomPreview(room);
+      enableLongPressCopy(preview, () => preview.textContent || "", {
+        stopPropagation: true,
+      });
 
       const more = document.createElement("button");
       more.type = "button";
@@ -992,6 +998,7 @@
       const preview = document.createElement("span");
       preview.className = "archived-preview";
       preview.textContent = roomPreview(room);
+      enableLongPressCopy(preview, () => preview.textContent || "");
       body.append(name, preview);
 
       const more = document.createElement("button");
@@ -1150,6 +1157,45 @@
     }
   }
 
+  function legacyCopy(text) {
+    // 非安全上下文 / 无 clipboard API 时的兜底：选中隐藏文本后 execCommand。
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "0";
+    area.style.left = "0";
+    area.style.width = "1px";
+    area.style.height = "1px";
+    area.style.padding = "0";
+    area.style.border = "0";
+    area.style.opacity = "0";
+    area.style.fontSize = "16px";
+    document.body.append(area);
+    const selection = document.getSelection();
+    const savedRanges = [];
+    if (selection) {
+      for (let index = 0; index < selection.rangeCount; index += 1) {
+        savedRanges.push(selection.getRangeAt(index));
+      }
+    }
+    area.focus();
+    area.select();
+    area.setSelectionRange(0, area.value.length);
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    }
+    area.remove();
+    if (selection) {
+      selection.removeAllRanges();
+      for (const range of savedRanges) selection.addRange(range);
+    }
+    return copied;
+  }
+
   async function copyText(text, okMessage) {
     let copied = false;
     if (navigator.clipboard?.writeText) {
@@ -1160,27 +1206,126 @@
         copied = false;
       }
     }
-    if (!copied) {
-      // 移动端/非安全上下文没有 clipboard API 时的兜底。
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.top = "-1000px";
-      area.style.opacity = "0";
-      document.body.append(area);
-      area.select();
-      area.setSelectionRange(0, area.value.length);
-      try {
-        copied = document.execCommand("copy");
-      } catch {
-        copied = false;
-      }
-      area.remove();
-    }
+    if (!copied) copied = legacyCopy(text);
     toast(copied ? okMessage : "复制失败，请手动选择内容");
     return copied;
   }
+
+  const LONG_PRESS_MS = 2000;
+  const LONG_PRESS_SLOP = 10;
+  let copyBarText = "";
+  let activePressCancel = null;
+  let suppressClickTimer = 0;
+
+  function cancelActivePress() {
+    const cancel = activePressCancel;
+    activePressCancel = null;
+    if (cancel) cancel();
+  }
+
+  function closeCopyBar() {
+    copyBarText = "";
+    els.copyBar.hidden = true;
+  }
+
+  function openCopyBar(text) {
+    copyBarText = text;
+    closeRoomMenu();
+    els.copyBar.hidden = false;
+  }
+
+  function copyMessageText(text) {
+    if (!text) {
+      toast("这条消息没有可复制的文字");
+      return;
+    }
+    void copyText(text, "已复制");
+  }
+
+  function isPressExcluded(target) {
+    return (
+      target instanceof Element &&
+      Boolean(
+        target.closest(
+          "a, button, input, textarea, select, label, [contenteditable='true']",
+        ),
+      )
+    );
+  }
+
+  function enableLongPressCopy(el, getText, options = {}) {
+    let timer = 0;
+    let origin = null;
+    let suppressClick = false;
+
+    const cancel = () => {
+      if (timer) clearTimeout(timer);
+      timer = 0;
+      origin = null;
+      if (activePressCancel === cancel) activePressCancel = null;
+    };
+
+    el.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || isPressExcluded(event.target)) return;
+      cancelActivePress();
+      cancel();
+      suppressClick = false;
+      clearTimeout(suppressClickTimer);
+      origin = { x: event.clientX, y: event.clientY };
+      if (options.stopPropagation) event.stopPropagation();
+      activePressCancel = cancel;
+      timer = setTimeout(() => {
+        timer = 0;
+        origin = null;
+        activePressCancel = null;
+        suppressClick = true;
+        suppressClickTimer = setTimeout(() => {
+          suppressClick = false;
+        }, 800);
+        openCopyBar(getText());
+      }, LONG_PRESS_MS);
+    });
+
+    el.addEventListener("pointermove", (event) => {
+      if (!origin) return;
+      if (
+        Math.abs(event.clientX - origin.x) > LONG_PRESS_SLOP ||
+        Math.abs(event.clientY - origin.y) > LONG_PRESS_SLOP
+      ) {
+        cancel();
+      }
+    });
+    el.addEventListener("pointerup", cancel);
+    el.addEventListener("pointercancel", cancel);
+    el.addEventListener("pointerleave", cancel);
+
+    el.addEventListener("contextmenu", (event) => {
+      if (event.pointerType === "mouse" || isPressExcluded(event.target)) return;
+      event.preventDefault();
+    });
+
+    el.addEventListener("click", (event) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    });
+  }
+
+  els.copyBar.addEventListener("pointerdown", (event) => event.stopPropagation());
+  els.copyBarCopy.addEventListener("click", () => {
+    const text = copyBarText;
+    closeCopyBar();
+    copyMessageText(text);
+  });
+  els.copyBarCancel.addEventListener("click", closeCopyBar);
+
+  document.addEventListener("pointerdown", (event) => {
+    if (els.copyBar.hidden) return;
+    if (event.target instanceof Node && els.copyBar.contains(event.target)) return;
+    closeCopyBar();
+  });
+  window.addEventListener("scroll", cancelActivePress, true);
 
   const INVITE_STATUS_LABELS = {
     pending: "未使用",
@@ -1709,6 +1854,7 @@
 
     if (avatar) article.append(avatar, bubble);
     else article.append(bubble);
+    enableLongPressCopy(article, () => message.content || "");
     return article;
   }
 
@@ -3205,6 +3351,7 @@
     state.pending = [];
     state.topicState = null;
     closeMentionMenu();
+    closeCopyBar();
     els.emptyNewChat.hidden = true;
     updateHighlight();
     applyTopicState(null);
@@ -3891,7 +4038,8 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (!els.roomMenu.hidden) closeRoomMenu();
+    if (!els.copyBar.hidden) closeCopyBar();
+    else if (!els.roomMenu.hidden) closeRoomMenu();
     else if (state.mention.open) closeMentionMenu();
     else if (!els.lightbox.hidden) closeLightbox();
     else if (!els.archiveDialog.hidden) {
