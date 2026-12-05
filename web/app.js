@@ -107,7 +107,6 @@
     toast: $("#toast"),
     navProjects: $("#navProjects"),
     navInvites: $("#navInvites"),
-    navOps: $("#navOps"),
     navOpsPanel: $("#navOpsPanel"),
     navFiles: $("#navFiles"),
     opsView: $("#opsView"),
@@ -1057,7 +1056,7 @@
     closeRoomMenu();
     state.deleteTarget = room;
     els.deleteDesc.textContent =
-      `删除「${roomTitleOf(room)}」后此会话将从界面彻底消失，无法在网页恢复，服务器数据待服务器助理按保留期清理。`;
+      `删除「${roomTitleOf(room)}」后此会话将从界面彻底消失，无法在网页恢复，服务器数据待运维按保留期清理。`;
     els.deleteDialog.hidden = false;
     els.deleteConfirm.focus();
   }
@@ -1960,50 +1959,12 @@
     return category ? category.label : slug;
   }
 
-  function opsRoom() {
-    const singles = state.rooms.filter((room) => room.kind === "single");
-    return (
-      singles.find((room) =>
-        (room.members || []).some((member) => /服务器助理|ops|hermes/i.test(member.name)),
-      ) || null
-    );
-  }
-
-  async function openOpsChat() {
-    if (state.rooms.length === 0) await refreshRooms();
-    let room = opsRoom();
-    if (!room) {
-      if (!state.contactsLoaded) await refreshContacts();
-      const contact = state.contacts.find((item) => /服务器助理|ops|hermes/i.test(item.name));
-      if (!contact) {
-        toast("还没有服务器助理单聊：先在成员页添加并接入服务器助理 Agent");
-        await showInvitesView();
-        return;
-      }
-      try {
-        // 旧服务器助理会话被删除后，这里会新建一个 session id / 新窗口，不接着旧记录。
-        const payload = await api("/api/rooms", {
-          method: "POST",
-          body: { member_ids: [contact.id] },
-        });
-        room = payload.room;
-        await refreshRooms();
-      } catch (error) {
-        if (error.status !== 401) toast(error.message || "新建服务器助理会话失败");
-        return;
-      }
-    }
-    if (!room) return;
-    await selectRoom(room.room_id, room.topic_id);
-  }
-
   function updateNavActive(view) {
     state.view = view;
     const items = [
       [els.navProjects, "project"],
       [els.navInvites, "invites"],
-      [els.navOps, "ops"],
-      [els.navOpsPanel, "ops-panel"],
+      [els.navOpsPanel, "ops"],
       [els.navFiles, "files"],
     ];
     for (const [element, key] of items) {
@@ -2020,7 +1981,7 @@
     state.invitesActive = false;
     state.ops.active = false;
     stopOpsPolling();
-    updateNavActive("ops");
+    updateNavActive("chat");
     els.boardView.hidden = true;
     els.fileView.hidden = true;
     els.invitesView.hidden = true;
@@ -2514,7 +2475,7 @@
         return;
       }
       if (state.ops.active) {
-        toast(error.message || "刷新服务器助理状态失败");
+        toast(error.message || "刷新服务器命令端状态失败");
       }
     }
   }
@@ -2649,7 +2610,7 @@
     state.board.active = false;
     state.files.active = false;
     state.invitesActive = false;
-    updateNavActive("ops-panel");
+    updateNavActive("ops");
     closeSidebar();
     closeStream();
     state.reconnectTimer = null;
@@ -2664,9 +2625,9 @@
     els.pausedBanner.hidden = true;
     els.loadMore.hidden = true;
     els.roomMembersBtn.hidden = true;
-    els.roomTitle.textContent = "服务器助理";
+    els.roomTitle.textContent = "服务器命令端";
     els.roomMeta.textContent = "阿里云云助手 · 预设与自由命令 · 全量审计";
-    setConnection("idle", "服务器助理");
+    setConnection("idle", "服务器命令端");
     void refreshOpsHistory();
     if (state.ops.run) {
       renderOpsRun(state.ops.run);
@@ -3223,7 +3184,7 @@
       return;
     }
     showChatView();
-    updateNavActive("ops");
+    updateNavActive("chat");
     const nextTopic = topicId || state.defaultTopic;
     if (state.roomId === roomId && state.topicId === nextTopic && state.messages.length > 0) {
       closeSidebar();
@@ -3472,9 +3433,6 @@
     void showBoardView();
   });
   els.navInvites.addEventListener("click", () => void showInvitesView());
-  els.navOps.addEventListener("click", () => {
-    void openOpsChat();
-  });
   els.navOpsPanel.addEventListener("click", () => {
     void showOpsView();
   });

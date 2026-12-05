@@ -329,7 +329,7 @@ describe("web page", () => {
     expect(html).toContain("删除会话");
     expect(html).toContain("已归档");
     expect(html).not.toContain(">已删除<");
-    expect(html).toContain("删除后此会话将从界面彻底消失，无法在网页恢复，服务器数据待服务器助理按保留期清理。");
+    expect(html).toContain("删除后此会话将从界面彻底消失，无法在网页恢复，服务器数据待运维按保留期清理。");
 
     const script = await (await api("/ui/app.js")).text();
     expect(script).toContain("roomMenuArchive");

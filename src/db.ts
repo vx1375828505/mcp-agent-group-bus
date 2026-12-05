@@ -380,7 +380,7 @@ const DEFAULT_BOARD_ID = "brd_default";
 const DEFAULT_BOARD_NAME = "默认项目";
 const DEFAULT_CATEGORIES: Array<{ slug: string; label: string }> = [
   { slug: "tech", label: "技术" },
-  { slug: "ops", label: "服务器助理" },
+  { slug: "ops", label: "运维" },
   { slug: "story", label: "小说" },
   { slug: "misc", label: "杂项" },
 ];
@@ -412,10 +412,10 @@ function seedBoardDefaults(db: Database.Database): void {
     transaction();
   }
 
-  // 兼容旧库：ops 预置板块曾叫「运维」，启动时把默认标签对齐到当前展示名。
+  // 兼容旧库：ops 预置板块曾叫「服务器助理」，启动时把默认标签对齐到当前展示名。
   db.prepare(
     "UPDATE board_categories SET label = ? WHERE slug = 'ops' AND label = ?",
-  ).run("服务器助理", "运维");
+  ).run("运维", "服务器助理");
 
   const boards = db.prepare("SELECT COUNT(*) AS count FROM boards").get() as { count: number };
   if (boards.count === 0) {
