@@ -231,7 +231,7 @@ export type AgentPushStats = {
   http_callback: HttpCallbackStats;
 };
 
-/** 运维面板每次执行预设命令的审计记录。 */
+/** 服务器助理面板每次执行预设命令的审计记录。 */
 export type OpsRunStatus =
   | "running"
   | "success"

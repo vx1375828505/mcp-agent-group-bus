@@ -54,7 +54,7 @@ export type MentionCandidate = { id: string; name: string };
  * Resolve the members mentioned in message text. The web picker writes plain
  * `@<display name> ` tokens, so a mention is an `@` followed by one of the
  * room members' display names at a token boundary. Longer names win, which
- * keeps "Hermes 运维" from also matching a member called "Hermes".
+ * keeps "服务器助理" from also matching a member called "Hermes".
  */
 export function mentionedMemberIds(
   content: string,

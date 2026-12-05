@@ -1001,7 +1001,7 @@
     closeRoomMenu();
     state.deleteTarget = room;
     els.deleteDesc.textContent =
-      `删除「${roomTitleOf(room)}」后此会话将从界面彻底消失，无法在网页恢复，服务器数据待运维清理。`;
+      `删除「${roomTitleOf(room)}」后此会话将从界面彻底消失，无法在网页恢复，服务器数据待服务器助理按保留期清理。`;
     els.deleteDialog.hidden = false;
     els.deleteConfirm.focus();
   }
@@ -1908,7 +1908,7 @@
     const singles = state.rooms.filter((room) => room.kind === "single");
     return (
       singles.find((room) =>
-        (room.members || []).some((member) => /运维|ops|hermes/i.test(member.name)),
+        (room.members || []).some((member) => /服务器助理|ops|hermes/i.test(member.name)),
       ) || null
     );
   }
@@ -1918,14 +1918,14 @@
     let room = opsRoom();
     if (!room) {
       if (!state.contactsLoaded) await refreshContacts();
-      const contact = state.contacts.find((item) => /运维|ops|hermes/i.test(item.name));
+      const contact = state.contacts.find((item) => /服务器助理|ops|hermes/i.test(item.name));
       if (!contact) {
-        toast("还没有运维单聊：先在成员页添加并接入运维 Agent");
+        toast("还没有服务器助理单聊：先在成员页添加并接入服务器助理 Agent");
         await showInvitesView();
         return;
       }
       try {
-        // 旧运维会话被删除后，这里会新建一个 session id / 新窗口，不接着旧记录。
+        // 旧服务器助理会话被删除后，这里会新建一个 session id / 新窗口，不接着旧记录。
         const payload = await api("/api/rooms", {
           method: "POST",
           body: { member_ids: [contact.id] },
@@ -1933,7 +1933,7 @@
         room = payload.room;
         await refreshRooms();
       } catch (error) {
-        if (error.status !== 401) toast(error.message || "新建运维会话失败");
+        if (error.status !== 401) toast(error.message || "新建服务器助理会话失败");
         return;
       }
     }
@@ -2298,7 +2298,7 @@
       renderOpsRun(payload.run);
       if (payload.run.status === "running") pollOpsRun(runId);
     } catch (error) {
-      if (error.status !== 401) toast(error.message || "刷新运维状态失败");
+      if (error.status !== 401) toast(error.message || "刷新服务器助理状态失败");
     }
   }
 
@@ -2309,7 +2309,7 @@
     els.opsRun.hidden = false;
     els.opsStatus.dataset.state = "running";
     els.opsStatus.textContent = "提交中";
-    els.opsMeta.textContent = "正在提交运维命令…";
+    els.opsMeta.textContent = "正在提交服务器助理命令…";
     els.opsCommand.textContent = "";
     els.opsOutput.textContent = "";
     setOpsBusy(true);
@@ -2352,9 +2352,9 @@
     els.pausedBanner.hidden = true;
     els.loadMore.hidden = true;
     els.roomMembersBtn.hidden = true;
-    els.roomTitle.textContent = "运维";
-    els.roomMeta.textContent = "阿里云云助手 · 预设命令";
-    setConnection("idle", "运维");
+    els.roomTitle.textContent = "服务器助理";
+    els.roomMeta.textContent = "阿里云云助手 · 只读协助与预设命令";
+    setConnection("idle", "服务器助理");
     renderOpsRun(state.ops.run);
     if (state.ops.run?.status === "running") pollOpsRun(state.ops.run.run_id);
   }

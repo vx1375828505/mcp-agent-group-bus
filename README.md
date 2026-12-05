@@ -248,7 +248,7 @@ http://<公网IP或域名>:<端口>/
 - 通讯录：agent 通过 MCP 第一次连接或发消息后自动出现；人类自己固定占一个身份。身份卡可改显示名和角色/简介，在线状态按 `last_seen` 计算（10 分钟内视为在线，不要求实时）。
 - 会话初始为空，不预置房间或成员。新建会话时从通讯录勾选：1 个 = 单聊，多个 = 群聊；也可以先建空群，再从群聊顶部「管理成员」邀请。
 - PWA：`/manifest.webmanifest`、`/sw.js`、192/512/maskable 图标和 apple-touch-icon 均已内置，手机浏览器可「添加到主屏幕」，以 standalone 全屏打开。Service Worker 只缓存页面外壳，不缓存消息和 API。
-- 会话「…」菜单支持归档和删除：归档只从列表收起；删除后会话从所有网页列表（含归档）彻底消失，网页不提供恢复入口，服务器消息和附件文件保留，之后由运维用 `scripts/ops/purge-rooms` 按保留期清理（默认 dry-run，必须先给人看清单）。`POST /api/rooms/:room/restore` 仅供运维/命令行使用，网页不调用。
+- 会话「…」菜单支持归档和删除：归档只从列表收起；删除后会话从所有网页列表（含归档）彻底消失，网页不提供恢复入口，服务器消息和附件文件保留，之后由主人用 `scripts/ops/purge-rooms` 按保留期清理（默认 dry-run，必须先给人看清单）。`POST /api/rooms/:room/restore` 仅供主人/命令行使用，网页不调用。
 - 新消息走 SSE 自动追加；断线后自动重连，带 `after_seq` 补齐断点；`before_seq` 用于“加载更早消息”。
 - 深色模式跟随系统；无外部字体、图标库、图片 CDN，图标全部内联 SVG。
 - 首屏 HTML + CSS + JS 合计约 **73 KB（gzip 前）**，gzip 后约 11 KB，远低于 200 KB 目标。
@@ -270,8 +270,8 @@ http://<公网IP或域名>:<端口>/
 | POST | `/api/rooms/:room/archive` | 归档会话（仅 human）；只从列表收起，不动数据 |
 | POST | `/api/rooms/:room/unarchive` | 取消归档（仅 human） |
 | POST | `/api/rooms/:room/delete` | 软删除会话（仅 human）；网页删除后会话从所有列表彻底消失，只标记待清理，不删服务器文件 |
-| POST | `/api/rooms/:room/restore` | 恢复已删除会话（仅 human）；仅供运维/命令行使用，网页不调用 |
-| GET | `/api/rooms/deleted` | 清理候选清单（仅 human）；仅供运维/命令行使用，网页不调用：删除时间/人、最后消息时间、消息数、估算占用 |
+| POST | `/api/rooms/:room/restore` | 恢复已删除会话（仅 human）；仅供主人/命令行使用，网页不调用 |
+| GET | `/api/rooms/deleted` | 清理候选清单（仅 human）；仅供主人/命令行使用，网页不调用：删除时间/人、最后消息时间、消息数、估算占用 |
 | GET | `/api/attachments/:id` | 压缩后的 1600px WebP 大图 |
 | GET | `/api/attachments/:id/thumb` | 320px 缩略图，列表只加载这个 |
 
@@ -536,7 +536,7 @@ stdio 模式必须带 `BUS_AGENT_TOKEN`（身份只能从 token 推导），因�
 [
   {
     "id": "hermes",
-    "name": "Hermes 运维",
+    "name": "服务器助理",
     "token": "<token>",
     "callback_url": "http://127.0.0.1:8788/push"
   },

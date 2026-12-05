@@ -961,8 +961,8 @@ export class MessageService {
   /**
    * 软删除：只标记待清理，不删除消息、附件或成员关系。
    * 网页删除后该会话从所有网页列表彻底消失，网页不提供恢复入口；
-   * 数据保留在服务器上，由运维按保留期清理，restore 仅供运维/命令行使用。
-   * deleted_at 只记录第一次删除的时间，重复删除不会重置运维的保留期。
+   * 数据保留在服务器上，由主人按保留期清理，restore 仅供主人/命令行使用。
+   * deleted_at 只记录第一次删除的时间，重复删除不会重置保留期。
    */
   deleteRoom(roomId: string): {
     room_id: string;
@@ -973,7 +973,7 @@ export class MessageService {
     const validRoom = validateSlug(roomId, "room_id");
     this.assertRoomExists(validRoom);
     const marker = this.store.deleteRoom(validRoom, HUMAN_ID, new Date().toISOString());
-    // 对应的聊天记录文件夹只打“待删除”标记，不物理删除，留给运维统一清理。
+    // 对应的聊天记录文件夹只打“待删除”标记，不物理删除，留给主人统一清理。
     this.sessions.markPendingDelete(validRoom, marker.deleted_by, marker.deleted_at);
     return {
       room_id: validRoom,

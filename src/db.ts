@@ -265,7 +265,7 @@ CREATE INDEX IF NOT EXISTS idx_room_archives_at
   ON room_archives (archived_at);
 
 -- 会话软删除：只标记“待清理”，不动 messages / attachments。
--- 归档只影响列表分组；删除会让会话从所有列表消失，并由运维脚本按保留期清理。
+-- 归档只影响列表分组；删除会让会话从所有列表消失，并由主人按保留期清理。
 CREATE TABLE IF NOT EXISTS room_deletions (
   room_id    TEXT PRIMARY KEY,
   deleted_at TEXT NOT NULL,
@@ -350,7 +350,7 @@ CREATE INDEX IF NOT EXISTS idx_board_posts_board_status
 CREATE INDEX IF NOT EXISTS idx_board_posts_claimed_by
   ON board_posts (claimed_by);
 
--- 运维面板审计：每次通过云助手执行预设命令写一条记录。
+-- 服务器助理面板审计：每次通过云助手执行预设命令写一条记录。
 CREATE TABLE IF NOT EXISTS ops_runs (
   run_id      TEXT PRIMARY KEY,
   actor_id    TEXT NOT NULL,
@@ -380,7 +380,7 @@ const DEFAULT_BOARD_ID = "brd_default";
 const DEFAULT_BOARD_NAME = "默认项目";
 const DEFAULT_CATEGORIES: Array<{ slug: string; label: string }> = [
   { slug: "tech", label: "技术" },
-  { slug: "ops", label: "运维" },
+  { slug: "ops", label: "服务器助理" },
   { slug: "story", label: "小说" },
   { slug: "misc", label: "杂项" },
 ];
@@ -411,6 +411,11 @@ function seedBoardDefaults(db: Database.Database): void {
     });
     transaction();
   }
+
+  // 兼容旧库：ops 预置板块曾叫「运维」，启动时把默认标签对齐到当前展示名。
+  db.prepare(
+    "UPDATE board_categories SET label = ? WHERE slug = 'ops' AND label = ?",
+  ).run("服务器助理", "运维");
 
   const boards = db.prepare("SELECT COUNT(*) AS count FROM boards").get() as { count: number };
   if (boards.count === 0) {
@@ -805,7 +810,7 @@ export class MessageStore {
   }
 
   /**
-   * 软删除一个房间：只写标记，保留消息与附件，等待运维按保留期清理。
+   * 软删除一个房间：只写标记，保留消息与附件，等待主人按保留期清理。
    * 重复调用不会覆盖第一次的删除时间，避免把清理倒计时重新拨回 30 天。
    */
   deleteRoom(roomId: string, deletedBy: string, deletedAt: string): {

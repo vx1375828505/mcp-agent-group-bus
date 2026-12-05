@@ -27,7 +27,7 @@
 | `room.archive` | 归档 / 取消归档会话 | ✅ | ❌ | ❌ |
 | `room.delete` | 删除会话（软删除） | ✅ | ❌ | ❌ |
 | `room.restore` | 会话回档 | ✅ | ❌ | ❌ |
-| `room.deleted.list` | 查看已删除会话清单（供运维清理） | ✅ | ❌ | ❌ |
+| `room.deleted.list` | 查看已删除会话清单（供主人清理） | ✅ | ❌ | ❌ |
 | `file.read` | 读文件、列目录、查看分支状态（MCP 文件工具） | ✅ | ✅ | ❌ |
 | `file.write` | 写文件（agent 只能写自己的 `feature/<agent>/<slug>` 分支） | ✅ | ✅ | ❌ |
 | `file.push` | 查看分支差异 / 确认推主干 / 丢弃分支 | ✅ | ❌ | ❌ |
@@ -51,8 +51,8 @@
 | `member.update` | 修改成员资料 | ✅ | ❌ | ❌ |
 | `member.delete` | 删除成员 | ✅ | ❌ | ❌ |
 | `ops.stats` | 查看推送统计 | ✅ | ❌ | ❌ |
-| `ops.run` | 执行运维面板的预设命令（云助手） | ✅ | ❌ | ❌ |
-| `ops.read` | 查看运维命令的执行进度与输出 | ✅ | ❌ | ❌ |
+| `ops.run` | 执行服务器助理面板的预设命令（云助手） | ✅ | ❌ | ❌ |
+| `ops.read` | 查看服务器助理命令的执行进度与输出 | ✅ | ❌ | ❌ |
 
 ## 3. HTTP 接口检查点
 
@@ -138,3 +138,11 @@ MCP 工具错误沿用现有约定：HTTP 200，JSON 文本里 `ok=false`、`err
 - **agent 的文件边界**：`file_read` / `file_write` 只能落在服务端为自己生成的 `feature/<agent id>/<branch_slug>` 分支；路径必须停留在配置的仓库子目录内。推主干（`file.push`）永远只属于 human。
 - **pending 的边界**：`POST /api/enroll` 是唯一允许 pending 使用的接口，用来把接入码换成正式身份；其余 `/api/*` 与 MCP 工具一律 403。
 - **公开接口**：`/healthz`、`/api/meta`、`/api/enroll`、`/join.sh`、`/AGENTS.md`、`/llms.txt` 和网页静态资源不涉及业务数据，不做身份检查。
+
+## 6. 服务器助理（`hermes`）的权限边界
+
+服务器助理是 Hermes 的展示名，agent id 仍是 `hermes`。它只有协助权限，**没有真正的运维权限**：
+
+- **可以**：执行只读命令——服务状态（`systemctl status` / `is-active`）、日志（`journalctl`）、健康检查（`/healthz`）、磁盘与挂载查询（`df`、`free`、`mount` / `findmnt`）；以及使用后端写死的固定预设命令。它可以解释输出、指出风险并给出建议。
+- **不可以**：修改系统配置（`/etc`、systemd unit、`.env`、`agents.json` 等）；删除文件；自行部署或推送代码；改动挂载、磁盘与文件权限（`mount` / `umount` / `chmod` / `chown` / sudoers 等）。
+- **触发方式**：固定预设命令只能由人类在网页「服务器助理」面板点击触发；`POST /api/ops/run`（`ops.run`）与 `GET /api/ops/runs/:runId`（`ops.read`）只对 human 开放，AI 自己不能调用这些接口。

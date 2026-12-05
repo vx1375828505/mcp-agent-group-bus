@@ -568,7 +568,7 @@ async function handleApi(
     return true;
   }
 
-  // ------------------------------------------------------------ 运维（仅 human）
+  // ------------------------------------------------------------ 服务器助理面板（仅 human）
 
   if (pathname === "/api/ops/run") {
     requirePermission(identity, "ops.run");
@@ -1173,7 +1173,7 @@ async function handleApi(
     return true;
   }
 
-  // 清理候选清单只给运维/命令行使用，网页不调用也不展示；包含删除时间、删除人和占用估算，不能暴露给 agent。
+  // 清理候选清单只给主人/命令行使用，网页不调用也不展示；包含删除时间、删除人和占用估算，不能暴露给 agent。
   if (pathname === "/api/rooms/deleted") {
     requirePermission(identity, "room.deleted.list");
     if (req.method !== "GET") {
@@ -1266,7 +1266,7 @@ async function handleApi(
     return true;
   }
 
-  // 网页只调用 delete；restore 保留给运维/命令行手动恢复，网页不提供入口。
+  // 网页只调用 delete；restore 保留给主人/命令行手动恢复，网页不提供入口。
   if (action === "delete" || action === "restore") {
     requirePermission(identity, action === "delete" ? "room.delete" : "room.restore");
     if (req.method !== "POST") {

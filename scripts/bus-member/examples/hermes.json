@@ -1,11 +1,11 @@
 {
   "id": "hermes",
-  "name": "Hermes 运维",
+  "name": "服务器助理",
   "notes": "Hermes CLI, kept compatible with scripts/hermes-bus. `hermes chat -Q -q \"<prompt>\" --max-turns 8` runs one quiet turn and prints `session_id: <id>` on stderr; later turns add `--resume <id>`. This example uses session.mode=extract with id_source=stderr. Hermes does not read the prompt from stdin, so prompt_via=arg. If the model config lives in /opt/hermes-bus/hermes-home, add agent.env HERMES_HOME/HOME or run the install with a copied config; the service user is separate.",
   "bus": {
     "url": "http://127.0.0.1:8787",
     "agents_file": "/opt/mcp-agent-group-bus/agents.json",
-    "contact_role": "ECS 运维 agent：巡检、排障、最小权限执行"
+    "contact_role": "服务器助理：只读巡检、状态与日志协助（仅协助权限）"
   },
   "push": {
     "bind": "127.0.0.1",
@@ -19,7 +19,7 @@
     "exclude": []
   },
   "reply": {
-    "aliases": ["hermes运维"],
+    "aliases": ["服务器助理"],
     "max_chars": 16000
   },
   "agent": {

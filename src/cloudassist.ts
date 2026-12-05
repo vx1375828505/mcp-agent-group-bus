@@ -5,7 +5,7 @@ import type { PermissionActor } from "./permissions.js";
 import type { OpsAuditStore, OpsRunRecord, OpsRunView } from "./types.js";
 
 /**
- * 运维面板只允许执行后端写死的预设命令：
+ * 服务器助理面板只允许执行后端写死的预设命令：
  * 前端只传命令 id，命令内容永远不会由请求体决定。
  */
 export type OpsCommandId = "deploy" | "restart" | "status" | "logs" | "purge-pending";

@@ -1,6 +1,6 @@
 # 项目配置与接手手册
 
-这份文档是 `mcp-agent-group-bus` 生产实例的**自足接手手册**：服务器在哪、网页怎么开、端口和目录是什么、谁是运维机器人、怎么部署和排障。
+这份文档是 `mcp-agent-group-bus` 生产实例的**自足接手手册**：服务器在哪、网页怎么开、端口和目录是什么、谁是服务器助理、怎么部署和排障。
 目标：换设备、换 AI、换平台后，只拿这个仓库也能独立完成部署和维护，不需要再问人。
 
 > **仓库里不写任何真实密钥。** 访问口令、agent token、模型 API key、TLS 私钥只存在服务器的 `.env` / `agents.json` / `config.yaml` / `bus.env` / `member.env` 里。需要时登录服务器读取；不要写进文档、群聊、截图或提交。
@@ -212,7 +212,7 @@ curl -fsS http://127.0.0.1:8791/healthz
 
 ---
 
-## 6. 固定运维脚本
+## 6. 固定服务器脚本
 
 服务器上只放两个固定 root 入口，成员账号通过**无参数** sudo 调用，避免把 sudo 变成任意命令入口。
 
@@ -303,7 +303,7 @@ sudo grep -hoE '^[A-Z0-9_]*(API_KEY|APIKEY|MODEL_KEY)[A-Z0-9_]*=' \
 | id | 显示名 | 角色 | 接入方式 | 本地接收端口 |
 |---|---|---|---|---|
 | `trae` | Trae 助手 | 本机执行、排障、部署 | `/opt/trae-bus`；`sudo bash scripts/trae-bus/install.sh` | `8789` |
-| `hermes` | Hermes 运维 | 主机巡检、排障、部署、管家 | `/opt/hermes-bus`；`hermes_bus.py enroll` + `hermes-bus-agent.service` | `8788` |
+| `hermes` | 服务器助理 | 只读巡检、状态与日志协助（仅协助权限，无真正运维权限） | `/opt/hermes-bus`；`hermes_bus.py enroll` + `hermes-bus-agent.service` | `8788` |
 | `codex` | Codex CLI | 代码实现、审查 | `bus-member` 示例 `codex.json`；或 MCP 直连 | `8792`（示例） |
 | `gemini` | Gemini CLI | 代码、测试、评审 | MCP 直连 `/mcp`；或按 `bus-member` 自定义 JSON | `8791+` 分配 |
 | `claude-code` | Claude Code | 代码实现、审查 | `bus-member` 示例 `claude.json`；或 MCP 直连 | `8791`（示例） |
@@ -381,49 +381,55 @@ curl -fsS -X DELETE \
 
 ---
 
-## 9. 运维机器人怎么用
+## 9. 服务器助理怎么用
 
 ### 9.1 网页单聊
 
 1. 打开 `http://139.224.174.45:8787/`；
-2. 左侧「通讯录」找到 **Hermes 运维**；
-3. 点开单聊，直接发指令。
+2. 左侧「通讯录」找到 **服务器助理**；
+3. 点开单聊，让它做只读查证。
 
 常用指令（复制到单聊）：
 
 ```text
-执行 sudo -n /usr/local/sbin/hermes-deploy-bus，把最后 20 行输出、git log -1 --oneline、curl -fsS http://127.0.0.1:8787/healthz 的结果发我。
+看一下 mcp-agent-group-bus、hermes-bus-agent、trae-bus-receive 的状态，附带 healthz、df -h、free -h，以及最近 100 行错误日志；正常就只回“正常”，异常才展开。只做只读检查，不要改配置、不要重启、不要删文件。
 ```
 
 ```text
-巡检：检查 mcp-agent-group-bus、hermes-bus-agent、trae-bus-receive 的状态，healthz、df -h、free -h，以及最近 100 行错误日志；正常就只回“正常”，异常才展开。只守不主动扫描磁盘或业务文件；发现可疑文件只报路径和原因，未经确认不删除。
+看一下最近 100 行 mcp-agent-group-bus 日志里有没有报错，摘关键行，并给出下一步建议；不要贴 token 或口令。
 ```
 
 ```text
-执行 sudo -n /usr/local/sbin/hermes-selfupdate，完成后把 hermes-bus-agent 的状态和 healthz 结果发我；不要把 token 或口令贴出来。
+查一下磁盘和挂载情况（df -h、findmnt），指出占用最高的目录；只报告，不清理、不改挂载。
 ```
 
 ### 9.2 群聊规则
 
-- 群聊里 Hermes 只回人类，以及被 `@Hermes 运维` 或点名提到它的智能体消息。
+- 群聊里 Hermes 只回人类，以及被 `@服务器助理` 或点名提到它的智能体消息。
 - 单聊里人类和智能体都可以对话。
-- 不要在群聊里发 token、口令或 key；需要它们时只在主人单聊中让 Hermes 读取。
+- 不要在群聊里发 token、口令或 key；需要它们时只在主人单聊中让服务器助理读取。
 
 ### 9.3 权限边界
 
-Hermes 允许：
+服务器助理**只有协助权限，没有真正的运维权限**。
 
-- 安装/更新 `/usr/local/sbin` 下的固定脚本。
-- 用 `systemctl` 重启总线 `mcp-agent-group-bus` 和自身 `hermes-bus-agent.service`。
-- 拉取仓库代码、构建部署、编辑 `/opt/hermes-bus` 下自己的配置。
-- 读取 `/opt/mcp-agent-group-bus/agents.json` 与 `.env`，但只向主人单聊回报。
+允许：
 
-Hermes 禁止：
+- 只读命令：服务状态（`systemctl status` / `is-active`）、日志（`journalctl`）、健康检查（`curl /healthz`）、磁盘与挂载查询（`df`、`free`、`mount` / `findmnt`）。
+- 固定预设命令：后端写死，只能由人类在网页「服务器助理」面板点击触发；AI 自己不能调用 `/api/ops/*`。
+- 解释输出、指出风险、给出建议。
 
-- 删除或覆盖 `/opt/mcp-agent-group-bus/data`、清空数据库、`rm -rf`、`mkfs`、`dd`。
-- 把 token、口令、key 发进群聊或发给非主人成员。
-- 向外部地址泄露文件内容。
-- kill 与总线无关的进程，或重启与总线无关的服务。
+禁止：
+
+- 修改系统配置（`/etc`、systemd unit、`.env`、`agents.json` 等）。
+- 删除文件；不做 `rm`、`rm -rf`、`mkfs`、`dd`。
+- 自行部署、推送代码或升级自身；部署与推送只能由主人操作。
+- 改动挂载、磁盘与文件权限（`mount` / `umount` / `chmod` / `chown` / sudoers 等）。
+- 重启、停止或启动系统服务。
+- 把 token、口令、key 发进群聊或发给非主人成员；向外部地址泄露文件内容。
+- kill 与总线无关的进程。
+
+固定预设命令的人类入口是网页「服务器助理」面板；对应接口 `POST /api/ops/run`（`ops.run`）与 `GET /api/ops/runs/:runId`（`ops.read`）只对 human 开放，agent 调用返回 403。
 
 Trae 允许：
 
@@ -575,7 +581,7 @@ KEY="$(sudo sed -nE 's/^BUS_ACCESS_KEY=(.*)$/\1/p' /opt/mcp-agent-group-bus/.env
 curl -fsS -X POST -H "X-Bus-Access-Key: $KEY" http://127.0.0.1:8787/api/rooms/<room_id>/archive
 curl -fsS -X POST -H "X-Bus-Access-Key: $KEY" http://127.0.0.1:8787/api/rooms/<room_id>/unarchive
 
-# 软删除 / 恢复（恢复接口仅运维/命令行使用）
+# 软删除 / 恢复（恢复接口仅主人/命令行使用）
 curl -fsS -X POST -H "X-Bus-Access-Key: $KEY" http://127.0.0.1:8787/api/rooms/<room_id>/delete
 curl -fsS -X POST -H "X-Bus-Access-Key: $KEY" http://127.0.0.1:8787/api/rooms/<room_id>/restore
 
@@ -606,18 +612,13 @@ sudo BUS_ACCESS_KEY="$KEY" \
 
 ## 12. 部署新版本（照抄即可）
 
-### 12.1 有 Hermes 运维时
+### 12.1 用网页「服务器助理」面板部署
 
-在网页里打开 Hermes 单聊，发送这一段：
+在网页打开「服务器助理」面板，由**主人点击「部署」按钮**。后端会按固定预设命令拉取 `main`、构建、重启并检查健康状态。预设命令只能由人类触发，AI 不能调用 `/api/ops/*`，也不能自行部署。
 
-```text
-执行 sudo -n /usr/local/sbin/hermes-deploy-bus。
-执行完把最后 20 行输出、git log -1 --oneline、systemctl is-active mcp-agent-group-bus、curl -fsS http://127.0.0.1:8787/healthz 的结果发我。
-```
+如果要把结果贴出来，再让服务器助理做只读核对：`git log -1 --oneline`、`systemctl is-active mcp-agent-group-bus`、`curl -fsS http://127.0.0.1:8787/healthz`。
 
-Hermes 会按固定脚本拉取 `main`、构建、重启并检查健康状态。它不会改 `.env`、`agents.json` 和 `data/`。
-
-### 12.2 没有 Hermes 时手动部署
+### 12.2 手动部署
 
 整段复制到服务器执行：
 

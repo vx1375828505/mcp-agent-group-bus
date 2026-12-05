@@ -54,7 +54,7 @@ export type Capability =
   | "member.read"
   | "member.update"
   | "member.delete"
-  // 运维
+  // 服务器助理
   | "ops.stats"
   | "ops.run"
   | "ops.read";

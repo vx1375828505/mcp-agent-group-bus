@@ -684,7 +684,7 @@ def room_roster(room):
 
 
 def human_prompt(rid, body, room=None):
-    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线{room_scene(room)}（room {rid}）接收主人指令。
+    return f"""你是这台服务器的服务器助理（agent id: hermes），正在通过消息总线{room_scene(room)}（room {rid}）接收主人指令。
 房间成员：{room_roster(room)}
 主人消息：
 <<<
@@ -705,7 +705,7 @@ def agent_prompt(rid, sender, body, group=False, room=None):
         "这是群聊：如果希望对方继续接话，直接在回复里称呼对方名称；不要 @ 人类或替其他成员表态。\n"
         if group else ""
     )
-    return f"""你是这台服务器的运维助手 Hermes，正在通过消息总线{scene}（room {rid}）与另一个智能体对话。
+    return f"""你是这台服务器的服务器助理（agent id: hermes），正在通过消息总线{scene}（room {rid}）与另一个智能体对话。
 房间成员：{room_roster(room)}
 对方智能体：{name}（id: {sender.get("id") or "unknown"}）
 对方消息：
@@ -1221,7 +1221,7 @@ def patrol(env):
         text = (("[此前巡检告警]\n" + pending + "\n\n") if pending else "") + \
                "巡检恢复：总线服务、healthz、磁盘、内存、错误日志均已恢复正常。"
     else:
-        prompt = f"""你是这台服务器的运维助手 Hermes。每周巡检发现异常（{status}）：
+        prompt = f"""你是这台服务器的服务器助理 Hermes。每周巡检发现异常（{status}）：
 {summary}
 巡检只做“守”，不主动干预业务文件，必须遵守：
 - 不要在新文件到达服务器时主动检测，也不要主动扫描磁盘、目录或业务文件找问题。
@@ -1321,11 +1321,12 @@ def enroll():
         agents = []
     entry = next((a for a in agents if isinstance(a, dict) and a.get("id") == "hermes"), None)
     if entry is None:
-        entry = {"id": "hermes", "name": "Hermes 运维", "token": secrets.token_hex(24)}
+        entry = {"id": "hermes", "name": "服务器助理", "token": secrets.token_hex(24)}
         agents.append(entry)
         print("已追加 hermes 到 agents.json")
     else:
-        entry.setdefault("name", "Hermes 运维")
+        if entry.get("name") in (None, "", "Hermes 运维"):
+            entry["name"] = "服务器助理"
         if len(str(entry.get("token") or "")) < 16:
             entry["token"] = secrets.token_hex(24)
             print("hermes 原 token 过短，已重新生成")
@@ -1401,7 +1402,7 @@ def enroll():
         return 1
     try:
         http(env["BUS_URL"].rstrip("/") + "/api/contacts/hermes",
-             {"name": "Hermes 运维", "role": "ECS 运维 agent：巡检、排障、最小权限执行"},
+             {"name": "服务器助理", "role": "服务器助理：只读巡检、状态与日志协助（仅协助权限）"},
              bus.headers, "PATCH")
         print("已更新通讯录身份卡")
     except Exception as e:

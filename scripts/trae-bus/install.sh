@@ -107,7 +107,7 @@ install -m 0440 -o root -g root "$SUDOERS_TMP" /etc/sudoers.d/trae-bus
 rm -f "$SUDOERS_TMP"
 log "已安装 /etc/sudoers.d/trae-bus（仅固定脚本入口，无参数）"
 
-# 读 journal 需要 systemd-journal 组；与 Hermes 运维的诊断能力对齐。
+# 读 journal 需要 systemd-journal 组；与服务器助理的只读诊断能力对齐。
 if getent group systemd-journal >/dev/null 2>&1; then
   usermod -aG systemd-journal "$SERVICE_USER" || warn "加入 systemd-journal 组失败"
 fi

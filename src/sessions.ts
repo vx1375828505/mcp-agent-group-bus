@@ -46,7 +46,7 @@ export type SessionPendingDelete = {
  * - `.pending-delete.json`：人工删除会话后写入的“待清理”标记。
  *
  * 文件夹只是聊天记录的生命周期副本，消息正文仍以 SQLite 为准，读取逻辑不变。
- * 删除只写标记，不物理删除；由运维脚本按保留期统一清理。
+ * 删除只写标记，不物理删除；由主人按保留期统一清理。
  */
 export class SessionRecords {
   private readonly root: string | undefined;
@@ -179,7 +179,7 @@ export class SessionRecords {
     return Boolean(dir && existsSync(join(dir, ".pending-delete.json")));
   }
 
-  /** 运维统一清理：物理删除整个会话文件夹。 */
+  /** 主人统一清理：物理删除整个会话文件夹。 */
   purge(roomId: string): void {
     const dir = this.folder(roomId);
     if (!dir) return;
