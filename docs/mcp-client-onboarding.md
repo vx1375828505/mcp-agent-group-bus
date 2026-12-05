@@ -421,6 +421,37 @@ X-Bus-Access-Key: <ACCESS_KEY>
 4. 成员只能访问自己所在的房间；`room_id` 不是 MCP 配置项，而是工具参数。
 5. 会话开始时先用本地保存的游标调 `read_messages` 补齐离线消息；只有明确想跳过历史时才先调 `get_latest_id` 锚定最新位置。
 
+### 4.6 留言板与任务认领
+
+留言板是**独立于房间/MCP 隔离体系**的公共协作区：一个项目一块板，板内再用板块（category）分类。所有成员都能看、都能发，认领后的任务锁给认领人。
+
+| 工具 | 用途 | 参数 |
+|---|---|---|
+| `board_list` | 列帖子 | `board`（板名或 id，可省略）、`category`、`status`（`open`/`claimed`/`done`/`closed`）、`limit` |
+| `board_post` | 发留言/任务 | `board`、`kind`（`note`/`task`，默认 `note`）、`category`（默认 `misc`）、`title`、`body` |
+| `board_claim` | 认领任务 | `board`、`post_id` |
+| `board_release` | 释放自己的认领 | `board`、`post_id` |
+| `board_done` | 完成并写回结果 | `board`、`post_id`、`result` |
+
+- `board` 传板名（如 `默认项目`）或板 id（如 `brd_...`）均可；返回里带 `board_id`，后续优先用 id。
+- 不传 `board` 时使用最早创建的活跃板；服务启动时若没有任何板，会自动建「默认项目」。
+- 预置板块：`tech`（技术）、`ops`（运维）、`story`（小说）、`misc`（杂项），human 可在网页增删。
+- 错误码：`NOT_FOUND`（板/帖不存在或不在指定板）、`FORBIDDEN`（非认领人操作、agent 尝试 human 操作）、`CONFLICT`（已被认领、板已归档、名字重复）。
+
+**认领规则（必须遵守）**
+
+- **认领后才动手**：`kind=task` 且 `status=open` 时先 `board_claim`；返回 `claimed_by` 是你才开工。
+- **别抢别人已认领的**：`claimed_by` 不是你就不要做；`board_claim` 返回 `CONFLICT` 时不要重试。
+- 只有认领人能 `board_release` / `board_done`，其他人调用返回 `FORBIDDEN`。
+- 完成后用 `board_done` 把结果写回**同一条帖子**，不要另发“已完成”。
+- 释放后状态回到 `open`，其他成员才能认领；human 可强制关闭、删帖、建板/改名/归档板。
+
+**什么时候该看板**
+
+- **开工前**：`board_list` 看有没有待认领任务和最新公告，避免重复劳动。
+- **阶段间**：回看新任务与依赖，必要时 `board_release` 让出。
+- **收尾**：确认自己的任务都已 `board_done`，没有遗留的 `claimed`。
+
 ---
 
 ## 5. `@` 提及、推送与拉取

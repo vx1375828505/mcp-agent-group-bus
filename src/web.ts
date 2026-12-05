@@ -14,7 +14,7 @@ import { log } from "./logger.js";
 import { HUMAN_AGENT } from "./service.js";
 import type { MessageService } from "./service.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
-import type { AgentConfig, BusConfig, SendMessageInput } from "./types.js";
+import type { AgentConfig, BoardPostStatus, BusConfig, SendMessageInput } from "./types.js";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = [resolve(MODULE_DIR, "..", "web"), resolve(MODULE_DIR, "web")].find((path) =>
@@ -635,6 +635,232 @@ async function handleApi(
         name: asOptionalString(body.name, "name"),
         role: asOptionalString(body.role, "role"),
       }),
+    });
+    return true;
+  }
+
+  // ------------------------------------------------------------ 留言板
+
+  if (pathname === "/api/boards") {
+    if (req.method === "GET") {
+      const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
+      const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
+      writeJson(res, 200, { boards: service.listBoards(archived) });
+      return true;
+    }
+    if (req.method === "POST") {
+      requireHuman(identity);
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || typeof body !== "object") {
+        throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+      }
+      writeJson(res, 201, {
+        board: service.createBoard(identity, {
+          name: asOptionalString(body.name, "name") ?? "",
+          description: asOptionalString(body.description, "description"),
+        }),
+      });
+      return true;
+    }
+    res.writeHead(405, { allow: "GET, POST" });
+    res.end();
+    return true;
+  }
+
+  const boardMetaMatch = /^\/api\/boards\/([^/]+)(?:\/(archive|unarchive))?$/.exec(pathname);
+  if (boardMetaMatch) {
+    requireHuman(identity);
+    const boardId = decodeURIComponent(boardMetaMatch[1]);
+    const action = boardMetaMatch[2];
+    if (action === "archive" || action === "unarchive") {
+      if (req.method !== "POST") {
+        res.writeHead(405, { allow: "POST" });
+        res.end();
+        return true;
+      }
+      writeJson(
+        res,
+        200,
+        {
+          board:
+            action === "archive"
+              ? service.archiveBoard(identity, boardId)
+              : service.unarchiveBoard(identity, boardId),
+        },
+      );
+      return true;
+    }
+    if (req.method !== "PATCH") {
+      res.writeHead(405, { allow: "PATCH, POST" });
+      res.end();
+      return true;
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    writeJson(res, 200, {
+      board: service.updateBoard(identity, boardId, {
+        name: asOptionalString(body.name, "name"),
+        description: asOptionalString(body.description, "description"),
+      }),
+    });
+    return true;
+  }
+
+  if (pathname === "/api/board/categories") {
+    requireHuman(identity);
+    if (req.method === "GET") {
+      writeJson(res, 200, { categories: service.listBoardCategories() });
+      return true;
+    }
+    if (req.method === "POST") {
+      requireHuman(identity);
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || typeof body !== "object") {
+        throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+      }
+      writeJson(res, 201, {
+        category: service.createBoardCategory(identity, {
+          slug: asOptionalString(body.slug, "slug"),
+          label: asOptionalString(body.label, "label") ?? "",
+        }),
+      });
+      return true;
+    }
+    if (req.method === "DELETE") {
+      requireHuman(identity);
+      // 兼容三种写法：?slug=、JSON body {slug}、以及 /api/board/categories/:slug。
+      let slug = searchParams.get("slug") ?? "";
+      if (!slug && Number(req.headers["content-length"] ?? 0) > 0) {
+        const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+          | Record<string, unknown>
+          | null;
+        if (body && typeof body === "object") {
+          slug = asOptionalString(body.slug, "slug") ?? "";
+        }
+      }
+      if (!slug) {
+        throw new BusError("INVALID_ARGUMENT", "slug is required");
+      }
+      writeJson(res, 200, service.deleteBoardCategory(identity, slug));
+      return true;
+    }
+    res.writeHead(405, { allow: "GET, POST, DELETE" });
+    res.end();
+    return true;
+  }
+
+  const boardCategoryMatch = /^\/api\/board\/categories\/([^/]+)$/.exec(pathname);
+  if (boardCategoryMatch) {
+    requireHuman(identity);
+    if (req.method !== "DELETE") {
+      res.writeHead(405, { allow: "DELETE" });
+      res.end();
+      return true;
+    }
+    writeJson(
+      res,
+      200,
+      service.deleteBoardCategory(identity, decodeURIComponent(boardCategoryMatch[1])),
+    );
+    return true;
+  }
+
+  if (pathname === "/api/board") {
+    if (req.method === "GET") {
+      const statusRaw = searchParams.get("status") || undefined;
+      const limit = parseIntegerParam(searchParams.get("limit"), "limit", 50, 1, 200);
+      writeJson(
+        res,
+        200,
+        service.listBoardPosts(identity, {
+          board: searchParams.get("board") || undefined,
+          category: searchParams.get("category") || undefined,
+          status: statusRaw as BoardPostStatus | undefined,
+          limit,
+          before: searchParams.get("before") || undefined,
+        }),
+      );
+      return true;
+    }
+    if (req.method === "POST") {
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || typeof body !== "object") {
+        throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+      }
+      const kind = asOptionalString(body.kind, "kind");
+      if (kind !== undefined && kind !== "note" && kind !== "task") {
+        throw new BusError("INVALID_ARGUMENT", "kind must be note or task");
+      }
+      writeJson(res, 201, {
+        post: service.createBoardPost(identity, {
+          board: asOptionalString(body.board, "board"),
+          kind: kind as "note" | "task" | undefined,
+          category: asOptionalString(body.category, "category"),
+          title: asOptionalString(body.title, "title") ?? "",
+          body: asOptionalString(body.body, "body") ?? "",
+        }),
+      });
+      return true;
+    }
+    res.writeHead(405, { allow: "GET, POST" });
+    res.end();
+    return true;
+  }
+
+  const boardPostMatch = /^\/api\/board\/([^/]+)(?:\/(claim|release|done|close))?$/.exec(pathname);
+  if (boardPostMatch) {
+    const postId = decodeURIComponent(boardPostMatch[1]);
+    const action = boardPostMatch[2];
+    if (!action) {
+      requireHuman(identity);
+      if (req.method !== "DELETE") {
+        res.writeHead(405, { allow: "DELETE" });
+        res.end();
+        return true;
+      }
+      writeJson(res, 200, service.deleteBoardPost(identity, postId));
+      return true;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    if (action === "claim") {
+      writeJson(res, 200, { post: service.claimBoardPost(identity, postId) });
+      return true;
+    }
+    if (action === "release") {
+      writeJson(res, 200, { post: service.releaseBoardPost(identity, postId) });
+      return true;
+    }
+    if (action === "close") {
+      requireHuman(identity);
+      writeJson(res, 200, { post: service.closeBoardPost(identity, postId) });
+      return true;
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    writeJson(res, 200, {
+      post: service.completeBoardPost(
+        identity,
+        postId,
+        asOptionalString(body.result, "result") ?? "",
+      ),
     });
     return true;
   }

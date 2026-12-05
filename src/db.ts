@@ -104,6 +104,47 @@ export type PushDeliveryRow = {
   updated_at: string;
 };
 
+export type BoardRow = {
+  id: string;
+  name: string;
+  description: string;
+  created_by: string;
+  created_at: string;
+  archived_at: string | null;
+};
+
+export type BoardSummaryRow = BoardRow & { post_count: number };
+
+export type BoardCategoryRow = {
+  slug: string;
+  label: string;
+  position: number;
+  created_at: string;
+};
+
+export type BoardPostRow = {
+  id: string;
+  board_id: string;
+  kind: "note" | "task";
+  category: string;
+  title: string;
+  body: string;
+  status: "open" | "claimed" | "done" | "closed";
+  claimed_by: string | null;
+  claimed_at: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  result: string | null;
+  closed_at: string | null;
+};
+
+export type BoardPostViewRow = BoardPostRow & {
+  board_name: string;
+  created_by_name: string | null;
+  claimed_by_name: string | null;
+};
+
 export type PushDeliveryStatsRow = {
   agent_id: string;
   total: number;
@@ -229,7 +270,115 @@ CREATE TABLE IF NOT EXISTS push_deliveries (
 
 CREATE INDEX IF NOT EXISTS idx_push_deliveries_status
   ON push_deliveries (status, updated_at);
+
+-- 项目板：一个项目一块板，板内再用板块（category）分类。
+-- 与房间/MCP 隔离体系完全独立，不参与房间成员校验。
+CREATE TABLE IF NOT EXISTS boards (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_by  TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  archived_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_boards_name
+  ON boards (name);
+
+CREATE INDEX IF NOT EXISTS idx_boards_created
+  ON boards (created_at);
+
+-- 板块只是板内分类标签，不是权限门禁。
+CREATE TABLE IF NOT EXISTS board_categories (
+  slug       TEXT PRIMARY KEY,
+  label      TEXT NOT NULL,
+  position   INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS board_posts (
+  id         TEXT PRIMARY KEY,
+  board_id   TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL CHECK (kind IN ('note', 'task')),
+  category   TEXT NOT NULL,
+  title      TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  status     TEXT NOT NULL CHECK (status IN ('open', 'claimed', 'done', 'closed')),
+  claimed_by TEXT,
+  claimed_at TEXT,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  result     TEXT,
+  closed_at  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_posts_board_created
+  ON board_posts (board_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_board_posts_board_status
+  ON board_posts (board_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_board_posts_claimed_by
+  ON board_posts (claimed_by);
+
+-- 迁移/种子版本标记，保证自动建板与预置板块只发生一次，human 删除后不会被重新塞回。
+CREATE TABLE IF NOT EXISTS bus_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `;
+
+const DEFAULT_BOARD_ID = "brd_default";
+const DEFAULT_BOARD_NAME = "默认项目";
+const DEFAULT_CATEGORIES: Array<{ slug: string; label: string }> = [
+  { slug: "tech", label: "技术" },
+  { slug: "ops", label: "运维" },
+  { slug: "story", label: "小说" },
+  { slug: "misc", label: "杂项" },
+];
+
+/**
+ * 幂等种子：
+ * - 第一次打开库时写入四个预置板块，并写入一条迁移标记；
+ * - 任何时候库中一块板都没有时（全新库、或旧库升级）自动建一块「默认项目」。
+ * human 后续删除板块不会被下次启动重新加回来。
+ */
+function seedBoardDefaults(db: Database.Database): void {
+  const seeded = db
+    .prepare("SELECT value FROM bus_meta WHERE key = 'board_seed_v1'")
+    .get() as { value: string } | undefined;
+  if (!seeded) {
+    const now = new Date().toISOString();
+    const transaction = db.transaction(() => {
+      const insertCategory = db.prepare(
+        `INSERT OR IGNORE INTO board_categories (slug, label, position, created_at)
+         VALUES (?, ?, ?, ?)`,
+      );
+      DEFAULT_CATEGORIES.forEach((category, index) => {
+        insertCategory.run(category.slug, category.label, index, now);
+      });
+      db.prepare(
+        `INSERT OR REPLACE INTO bus_meta (key, value) VALUES ('board_seed_v1', '1')`,
+      ).run();
+    });
+    transaction();
+  }
+
+  const boards = db.prepare("SELECT COUNT(*) AS count FROM boards").get() as { count: number };
+  if (boards.count === 0) {
+    db.prepare(
+      `INSERT OR IGNORE INTO boards (id, name, description, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      DEFAULT_BOARD_ID,
+      DEFAULT_BOARD_NAME,
+      "公共留言板与任务认领",
+      HUMAN_ID,
+      new Date().toISOString(),
+    );
+  }
+}
 
 export function openDatabase(filePath: string): Database.Database {
   if (filePath !== ":memory:") {
@@ -241,6 +390,7 @@ export function openDatabase(filePath: string): Database.Database {
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA);
+  seedBoardDefaults(db);
   return db;
 }
 
@@ -814,6 +964,231 @@ export class MessageStore {
           GROUP BY agent_id`,
       )
       .all() as PushDeliveryStatsRow[];
+  }
+
+  // ---------------------------------------------------------------- board
+
+  listBoards(includeArchived = false): BoardSummaryRow[] {
+    const where = includeArchived ? "" : "WHERE b.archived_at IS NULL";
+    return this.db
+      .prepare(
+        `SELECT b.*,
+                (SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id) AS post_count
+           FROM boards b
+           ${where}
+          ORDER BY b.rowid ASC`,
+      )
+      .all() as BoardSummaryRow[];
+  }
+
+  getBoard(id: string): BoardRow | undefined {
+    return this.db.prepare("SELECT * FROM boards WHERE id = ?").get(id) as BoardRow | undefined;
+  }
+
+  getBoardByName(name: string): BoardRow | undefined {
+    return this.db.prepare("SELECT * FROM boards WHERE name = ?").get(name) as BoardRow | undefined;
+  }
+
+  insertBoard(row: Omit<BoardRow, "archived_at">): void {
+    this.db
+      .prepare(
+        `INSERT INTO boards (id, name, description, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(row.id, row.name, row.description, row.created_by, row.created_at);
+  }
+
+  updateBoard(id: string, patch: { name?: string; description?: string }): void {
+    const current = this.getBoard(id);
+    if (!current) return;
+    this.db
+      .prepare("UPDATE boards SET name = ?, description = ? WHERE id = ?")
+      .run(patch.name ?? current.name, patch.description ?? current.description, id);
+  }
+
+  archiveBoard(id: string, now: string): void {
+    this.db
+      .prepare("UPDATE boards SET archived_at = COALESCE(archived_at, ?) WHERE id = ?")
+      .run(now, id);
+  }
+
+  unarchiveBoard(id: string): void {
+    this.db.prepare("UPDATE boards SET archived_at = NULL WHERE id = ?").run(id);
+  }
+
+  listBoardCategories(): BoardCategoryRow[] {
+    return this.db
+      .prepare("SELECT * FROM board_categories ORDER BY position ASC, slug ASC")
+      .all() as BoardCategoryRow[];
+  }
+
+  getBoardCategory(slug: string): BoardCategoryRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM board_categories WHERE slug = ?")
+      .get(slug) as BoardCategoryRow | undefined;
+  }
+
+  insertBoardCategory(row: BoardCategoryRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_categories (slug, label, position, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(row.slug, row.label, row.position, row.created_at);
+  }
+
+  deleteBoardCategory(slug: string): boolean {
+    return this.db.prepare("DELETE FROM board_categories WHERE slug = ?").run(slug).changes > 0;
+  }
+
+  countBoardPosts(boardId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM board_posts WHERE board_id = ?")
+      .get(boardId) as { count: number };
+    return row.count;
+  }
+
+  insertBoardPost(row: BoardPostRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_posts
+           (id, board_id, kind, category, title, body, status, claimed_by, claimed_at,
+            created_by, created_at, updated_at, result, closed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.board_id,
+        row.kind,
+        row.category,
+        row.title,
+        row.body,
+        row.status,
+        row.claimed_by,
+        row.claimed_at,
+        row.created_by,
+        row.created_at,
+        row.updated_at,
+        row.result,
+        row.closed_at,
+      );
+  }
+
+  getBoardPost(id: string): BoardPostRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM board_posts WHERE id = ?")
+      .get(id) as BoardPostRow | undefined;
+  }
+
+  getBoardPostView(id: string): BoardPostViewRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT p.*, b.name AS board_name,
+                cb.name AS created_by_name, cm.name AS claimed_by_name
+           FROM board_posts p
+           JOIN boards b ON b.id = p.board_id
+           LEFT JOIN contacts cb ON cb.id = p.created_by
+           LEFT JOIN contacts cm ON cm.id = p.claimed_by
+          WHERE p.id = ?`,
+      )
+      .get(id) as BoardPostViewRow | undefined;
+  }
+
+  listBoardPosts(input: {
+    boardId: string;
+    category?: string;
+    status?: string;
+    limit: number;
+    beforeId?: string;
+  }): BoardPostViewRow[] {
+    const conditions = ["p.board_id = ?"];
+    const params: Array<string | number> = [input.boardId];
+    if (input.category) {
+      conditions.push("p.category = ?");
+      params.push(input.category);
+    }
+    if (input.status) {
+      conditions.push("p.status = ?");
+      params.push(input.status);
+    }
+    if (input.beforeId) {
+      const cursor = this.getBoardPost(input.beforeId);
+      if (!cursor || cursor.board_id !== input.boardId) return [];
+      conditions.push("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))");
+      params.push(cursor.created_at, cursor.created_at, cursor.id);
+    }
+    params.push(input.limit);
+    return this.db
+      .prepare(
+        `SELECT p.*, b.name AS board_name,
+                cb.name AS created_by_name, cm.name AS claimed_by_name
+           FROM board_posts p
+           JOIN boards b ON b.id = p.board_id
+           LEFT JOIN contacts cb ON cb.id = p.created_by
+           LEFT JOIN contacts cm ON cm.id = p.claimed_by
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY p.created_at DESC, p.id DESC
+          LIMIT ?`,
+      )
+      .all(...params) as BoardPostViewRow[];
+  }
+
+  /**
+   * 原子认领：只有 open 且未被认领的帖子能更新成功。
+   * 返回 true 表示抢到了，false 表示已被别人认领或状态不允许。
+   */
+  claimBoardPost(id: string, claimantId: string, now: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE board_posts
+              SET status = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ?
+            WHERE id = ? AND status = 'open' AND claimed_by IS NULL`,
+        )
+        .run(claimantId, now, now, id).changes > 0
+    );
+  }
+
+  /** 释放回待认领；只有当前认领人本人能成功。 */
+  releaseBoardPost(id: string, claimantId: string, now: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE board_posts
+              SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = ?
+            WHERE id = ? AND status = 'claimed' AND claimed_by = ?`,
+        )
+        .run(now, id, claimantId).changes > 0
+    );
+  }
+
+  /** 完成并写回结果；只有当前认领人本人能成功。 */
+  completeBoardPost(id: string, claimantId: string, result: string, now: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE board_posts
+              SET status = 'done', result = ?, updated_at = ?
+            WHERE id = ? AND status = 'claimed' AND claimed_by = ?`,
+        )
+        .run(result, now, id, claimantId).changes > 0
+    );
+  }
+
+  closeBoardPost(id: string, now: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE board_posts
+              SET status = 'closed', closed_at = COALESCE(closed_at, ?), updated_at = ?
+            WHERE id = ?`,
+        )
+        .run(now, now, id).changes > 0
+    );
+  }
+
+  deleteBoardPost(id: string): boolean {
+    return this.db.prepare("DELETE FROM board_posts WHERE id = ?").run(id).changes > 0;
   }
 
   insertAttachment(row: AttachmentRow): void {

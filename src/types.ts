@@ -200,6 +200,68 @@ export type AgentPushStats = {
   http_callback: HttpCallbackStats;
 };
 
+export type BoardPostKind = "note" | "task";
+
+export type BoardPostStatus = "open" | "claimed" | "done" | "closed";
+
+export type BoardSummary = {
+  id: string;
+  name: string;
+  description: string;
+  created_by: string;
+  created_at: string;
+  archived_at: string | null;
+  post_count: number;
+};
+
+export type BoardCategory = {
+  slug: string;
+  label: string;
+  position: number;
+  created_at: string;
+};
+
+export type BoardPost = {
+  id: string;
+  board_id: string;
+  board_name: string;
+  kind: BoardPostKind;
+  category: string;
+  title: string;
+  body: string;
+  status: BoardPostStatus;
+  claimed_by: string | null;
+  claimed_by_name: string | null;
+  claimed_at: string | null;
+  created_by: string;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+  result: string | null;
+  closed_at: string | null;
+};
+
+export type ListBoardPostsInput = {
+  board?: string;
+  category?: string;
+  status?: BoardPostStatus;
+  limit?: number;
+  before?: string;
+};
+
+export type CreateBoardPostInput = {
+  board?: string;
+  kind?: BoardPostKind;
+  category?: string;
+  title: string;
+  body?: string;
+};
+
+export type CreateBoardInput = {
+  name: string;
+  description?: string;
+};
+
 export type RoomSummary = {
   room_id: string;
   topic_id: string;

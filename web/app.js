@@ -102,6 +102,54 @@
     lightboxImg: $("#lightboxImg"),
     lightboxClose: $("#lightboxClose"),
     toast: $("#toast"),
+    boardEntry: $("#boardEntry"),
+    boardView: $("#boardView"),
+    boardSelect: $("#boardSelect"),
+    boardNewBtn: $("#boardNewBtn"),
+    boardManageBtn: $("#boardManageBtn"),
+    boardDesc: $("#boardDesc"),
+    boardTabs: $("#boardTabs"),
+    boardStatus: $("#boardStatus"),
+    boardCategoryBtn: $("#boardCategoryBtn"),
+    boardPostBtn: $("#boardPostBtn"),
+    boardList: $("#boardList"),
+    boardFormDialog: $("#boardFormDialog"),
+    boardFormTitle: $("#boardFormTitle"),
+    boardForm: $("#boardForm"),
+    boardNameInput: $("#boardNameInput"),
+    boardDescInput: $("#boardDescInput"),
+    boardFormError: $("#boardFormError"),
+    boardFormCancel: $("#boardFormCancel"),
+    boardFormSubmit: $("#boardFormSubmit"),
+    boardManageDialog: $("#boardManageDialog"),
+    boardManageClose: $("#boardManageClose"),
+    boardManageList: $("#boardManageList"),
+    boardCategoryDialog: $("#boardCategoryDialog"),
+    boardCategoryClose: $("#boardCategoryClose"),
+    boardCategoryForm: $("#boardCategoryForm"),
+    boardCategorySlug: $("#boardCategorySlug"),
+    boardCategoryLabel: $("#boardCategoryLabel"),
+    boardCategoryError: $("#boardCategoryError"),
+    boardCategoryList: $("#boardCategoryList"),
+    boardPostDialog: $("#boardPostDialog"),
+    boardPostForm: $("#boardPostForm"),
+    boardPostKind: $("#boardPostKind"),
+    boardPostCategory: $("#boardPostCategory"),
+    boardPostTitleInput: $("#boardPostTitleInput"),
+    boardPostBody: $("#boardPostBody"),
+    boardPostError: $("#boardPostError"),
+    boardPostCancel: $("#boardPostCancel"),
+    boardPostSubmit: $("#boardPostSubmit"),
+    boardDoneDialog: $("#boardDoneDialog"),
+    boardDoneDesc: $("#boardDoneDesc"),
+    boardDoneForm: $("#boardDoneForm"),
+    boardDoneResult: $("#boardDoneResult"),
+    boardDoneError: $("#boardDoneError"),
+    boardDoneCancel: $("#boardDoneCancel"),
+    boardDoneSubmit: $("#boardDoneSubmit"),
+    boardDeleteDialog: $("#boardDeleteDialog"),
+    boardDeleteCancel: $("#boardDeleteCancel"),
+    boardDeleteConfirm: $("#boardDeleteConfirm"),
   };
 
   const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -157,8 +205,30 @@
       active: 0,
       items: [],
     },
+    board: {
+      active: false,
+      boards: [],
+      categories: [],
+      boardId: "",
+      category: "",
+      status: "",
+      posts: [],
+      loading: false,
+      formMode: "create",
+      formBoardId: null,
+      doneTarget: null,
+      deleteTarget: null,
+    },
     ready: false,
   };
+
+  const BOARD_STATUS_LABELS = {
+    open: "待认领",
+    claimed: "已认领",
+    done: "已完成",
+    closed: "已关闭",
+  };
+  const BOARD_KIND_LABELS = { note: "留言", task: "任务" };
 
   class ApiError extends Error {
     constructor(message, status) {
@@ -1601,14 +1671,563 @@
     }
   }
 
+  function activeBoard() {
+    return (
+      state.board.boards.find((board) => board.id === state.board.boardId) ||
+      state.board.boards[0] ||
+      null
+    );
+  }
+
+  function boardCategoryLabel(slug) {
+    const category = state.board.categories.find((item) => item.slug === slug);
+    return category ? category.label : slug;
+  }
+
+  function showChatView() {
+    if (!state.board.active) return;
+    state.board.active = false;
+    els.boardView.hidden = true;
+    els.messages.hidden = false;
+    els.composer.hidden = false;
+    els.pending.hidden = state.pending.length === 0;
+    els.loadMore.hidden = !state.hasMore;
+    applyTopicState(state.topicState);
+    setRoomHeader();
+  }
+
+  async function showBoardView() {
+    state.board.active = true;
+    closeSidebar();
+    closeStream();
+    state.reconnectTimer = null;
+    els.boardView.hidden = false;
+    els.messages.hidden = true;
+    els.composer.hidden = true;
+    els.pending.hidden = true;
+    els.newPill.hidden = true;
+    els.pausedBanner.hidden = true;
+    els.loadMore.hidden = true;
+    els.roomMembersBtn.hidden = true;
+    els.roomTitle.textContent = "留言板";
+    els.roomMeta.textContent = "项目板 · 板块 · 任务认领";
+    setConnection("idle", "留言板");
+    await refreshBoardAll();
+  }
+
+  function renderBoardSelect() {
+    els.boardSelect.replaceChildren();
+    for (const board of state.board.boards) {
+      const option = document.createElement("option");
+      option.value = board.id;
+      option.textContent = board.name;
+      els.boardSelect.append(option);
+    }
+    els.boardSelect.value = state.board.boardId;
+    const board = activeBoard();
+    els.boardDesc.textContent = board?.description || "选择一个项目板查看留言与任务。";
+  }
+
+  function renderBoardTabs() {
+    els.boardTabs.replaceChildren();
+    const tabs = [{ slug: "", label: "全部" }, ...state.board.categories];
+    for (const tab of tabs) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "board-tab";
+      button.setAttribute("role", "tab");
+      button.setAttribute("aria-selected", String(state.board.category === tab.slug));
+      button.textContent = tab.label;
+      button.addEventListener("click", () => {
+        state.board.category = tab.slug;
+        renderBoardTabs();
+        void refreshBoardPosts();
+      });
+      els.boardTabs.append(button);
+    }
+  }
+
+  async function refreshBoardAll() {
+    try {
+      const [boardsPayload, categoriesPayload] = await Promise.all([
+        api("/api/boards"),
+        api("/api/board/categories"),
+      ]);
+      state.board.boards = boardsPayload.boards || [];
+      state.board.categories = categoriesPayload.categories || [];
+      if (!state.board.boards.some((board) => board.id === state.board.boardId)) {
+        state.board.boardId = state.board.boards[0]?.id || "";
+        state.board.category = "";
+      }
+      renderBoardSelect();
+      renderBoardTabs();
+      await refreshBoardPosts();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载留言板失败");
+      els.boardList.replaceChildren();
+    }
+  }
+
+  async function refreshBoardPosts() {
+    const board = activeBoard();
+    if (!board) {
+      els.boardList.replaceChildren();
+      const empty = document.createElement("div");
+      empty.className = "board-empty";
+      empty.textContent = "还没有项目板，点「新建项目板」开始。";
+      els.boardList.append(empty);
+      return;
+    }
+    const params = new URLSearchParams({ board: board.id, limit: "100" });
+    if (state.board.category) params.set("category", state.board.category);
+    if (state.board.status) params.set("status", state.board.status);
+    try {
+      const payload = await api(`/api/board?${params.toString()}`);
+      state.board.posts = payload.posts || [];
+      if (payload.board) {
+        const index = state.board.boards.findIndex((item) => item.id === payload.board.id);
+        if (index >= 0) state.board.boards[index] = payload.board;
+        els.boardDesc.textContent = payload.board.description || "这个项目板还没有说明。";
+      }
+      renderBoardPosts();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载帖子失败");
+    }
+  }
+
+  function boardActionButton(label, handler, extraClass) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `btn ${extraClass || "ghost"}`.trim();
+    button.textContent = label;
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  function renderBoardPosts() {
+    els.boardList.replaceChildren();
+    if (state.board.posts.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "board-empty";
+      empty.textContent = "这个板块还没有帖子。";
+      els.boardList.append(empty);
+      return;
+    }
+    for (const post of state.board.posts) {
+      const card = document.createElement("article");
+      card.className = "board-card";
+
+      const head = document.createElement("div");
+      head.className = "board-card-head";
+      const kind = document.createElement("span");
+      kind.className = `board-chip ${post.kind === "task" ? "kind-task" : ""}`.trim();
+      kind.textContent = BOARD_KIND_LABELS[post.kind] || post.kind;
+      const category = document.createElement("span");
+      category.className = "board-chip";
+      category.textContent = boardCategoryLabel(post.category);
+      const status = document.createElement("span");
+      status.className = `board-chip status-${post.status}`;
+      status.textContent = BOARD_STATUS_LABELS[post.status] || post.status;
+      const time = document.createElement("span");
+      time.className = "board-time";
+      time.textContent = formatRoomTime(post.created_at);
+      head.append(kind, category, status, time);
+
+      const title = document.createElement("h3");
+      title.className = "board-card-title";
+      title.textContent = post.title;
+      card.append(head, title);
+
+      if (post.body) {
+        const body = document.createElement("p");
+        body.className = "board-card-body";
+        body.textContent = post.body;
+        card.append(body);
+      }
+      if (post.result) {
+        const result = document.createElement("div");
+        result.className = "board-card-result";
+        const label = document.createElement("strong");
+        label.textContent = "结果";
+        const text = document.createElement("span");
+        text.textContent = post.result;
+        result.append(label, text);
+        card.append(result);
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "board-card-foot";
+      const meta = document.createElement("span");
+      meta.className = "board-meta";
+      const parts = [`由 ${post.created_by_name || post.created_by} 发布`];
+      if (post.claimed_by_name) parts.push(`认领人 ${post.claimed_by_name}`);
+      meta.textContent = parts.join(" · ");
+      foot.append(meta);
+
+      const actions = document.createElement("div");
+      actions.className = "board-actions";
+      if (post.kind === "task" && post.status === "open") {
+        actions.append(
+          boardActionButton("认领", () => void boardPostAction(post.id, "claim"), "primary"),
+        );
+      }
+      if (post.status === "claimed" && post.claimed_by === "human") {
+        actions.append(
+          boardActionButton("完成", () => openBoardDone(post), "primary"),
+          boardActionButton("释放", () => void boardPostAction(post.id, "release")),
+        );
+      }
+      if (post.status !== "closed") {
+        actions.append(boardActionButton("关闭", () => void boardPostAction(post.id, "close")));
+      }
+      actions.append(boardActionButton("删除", () => openBoardDelete(post), "danger"));
+      foot.append(actions);
+      card.append(foot);
+      els.boardList.append(card);
+    }
+  }
+
+  async function boardPostAction(id, action) {
+    try {
+      await api(`/api/board/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+      toast(
+        action === "claim"
+          ? "已认领"
+          : action === "release"
+            ? "已释放回待认领"
+            : action === "close"
+              ? "已关闭"
+              : "操作成功",
+      );
+      await refreshBoardPosts();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "操作失败");
+    }
+  }
+
+  function openBoardPostDialog() {
+    if (!activeBoard()) {
+      toast("先新建一个项目板");
+      return;
+    }
+    els.boardPostError.hidden = true;
+    els.boardPostTitleInput.value = "";
+    els.boardPostBody.value = "";
+    els.boardPostKind.value = "note";
+    els.boardPostCategory.replaceChildren();
+    for (const category of state.board.categories) {
+      const option = document.createElement("option");
+      option.value = category.slug;
+      option.textContent = category.label;
+      els.boardPostCategory.append(option);
+    }
+    if (state.board.categories.some((category) => category.slug === "misc")) {
+      els.boardPostCategory.value = "misc";
+    }
+    els.boardPostDialog.hidden = false;
+    els.boardPostTitleInput.focus();
+  }
+
+  async function submitBoardPost(event) {
+    event.preventDefault();
+    const board = activeBoard();
+    if (!board) return;
+    const title = els.boardPostTitleInput.value.trim();
+    if (!title) {
+      els.boardPostError.hidden = false;
+      els.boardPostError.textContent = "标题不能为空";
+      return;
+    }
+    els.boardPostSubmit.disabled = true;
+    try {
+      await api("/api/board", {
+        method: "POST",
+        body: {
+          board: board.id,
+          kind: els.boardPostKind.value,
+          category: els.boardPostCategory.value,
+          title,
+          body: els.boardPostBody.value,
+        },
+      });
+      els.boardPostDialog.hidden = true;
+      toast("已发布");
+      await refreshBoardPosts();
+    } catch (error) {
+      if (error.status !== 401) {
+        els.boardPostError.hidden = false;
+        els.boardPostError.textContent = error.message || "发布失败";
+      }
+    } finally {
+      els.boardPostSubmit.disabled = false;
+    }
+  }
+
+  function openBoardDone(post) {
+    state.board.doneTarget = post;
+    els.boardDoneError.hidden = true;
+    els.boardDoneResult.value = "";
+    els.boardDoneDesc.textContent = `完成「${post.title}」后，结果会写回同一条帖子下面。`;
+    els.boardDoneDialog.hidden = false;
+    els.boardDoneResult.focus();
+  }
+
+  async function submitBoardDone(event) {
+    event.preventDefault();
+    const post = state.board.doneTarget;
+    if (!post) return;
+    const result = els.boardDoneResult.value.trim();
+    if (!result) {
+      els.boardDoneError.hidden = false;
+      els.boardDoneError.textContent = "请填写结果";
+      return;
+    }
+    els.boardDoneSubmit.disabled = true;
+    try {
+      await api(`/api/board/${encodeURIComponent(post.id)}/done`, {
+        method: "POST",
+        body: { result },
+      });
+      state.board.doneTarget = null;
+      els.boardDoneDialog.hidden = true;
+      toast("已完成");
+      await refreshBoardPosts();
+    } catch (error) {
+      if (error.status !== 401) {
+        els.boardDoneError.hidden = false;
+        els.boardDoneError.textContent = error.message || "操作失败";
+      }
+    } finally {
+      els.boardDoneSubmit.disabled = false;
+    }
+  }
+
+  function openBoardDelete(post) {
+    state.board.deleteTarget = post;
+    els.boardDeleteDialog.hidden = false;
+    els.boardDeleteConfirm.focus();
+  }
+
+  async function confirmBoardDelete() {
+    const post = state.board.deleteTarget;
+    if (!post) return;
+    els.boardDeleteConfirm.disabled = true;
+    try {
+      await api(`/api/board/${encodeURIComponent(post.id)}`, { method: "DELETE" });
+      state.board.deleteTarget = null;
+      els.boardDeleteDialog.hidden = true;
+      toast("已删除");
+      await refreshBoardPosts();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
+    } finally {
+      els.boardDeleteConfirm.disabled = false;
+    }
+  }
+
+  function openBoardForm(mode, board) {
+    state.board.formMode = mode;
+    state.board.formBoardId = board ? board.id : null;
+    els.boardFormTitle.textContent = mode === "edit" ? "修改项目板" : "新建项目板";
+    els.boardFormSubmit.textContent = mode === "edit" ? "保存" : "创建";
+    els.boardNameInput.value = board ? board.name : "";
+    els.boardDescInput.value = board ? board.description || "" : "";
+    els.boardFormError.hidden = true;
+    els.boardFormDialog.hidden = false;
+    els.boardNameInput.focus();
+  }
+
+  async function submitBoardForm(event) {
+    event.preventDefault();
+    const name = els.boardNameInput.value.trim();
+    if (!name) {
+      els.boardFormError.hidden = false;
+      els.boardFormError.textContent = "板名不能为空";
+      return;
+    }
+    els.boardFormSubmit.disabled = true;
+    try {
+      let payload;
+      if (state.board.formMode === "edit" && state.board.formBoardId) {
+        payload = await api(`/api/boards/${encodeURIComponent(state.board.formBoardId)}`, {
+          method: "PATCH",
+          body: { name, description: els.boardDescInput.value },
+        });
+      } else {
+        payload = await api("/api/boards", {
+          method: "POST",
+          body: { name, description: els.boardDescInput.value },
+        });
+      }
+      if (payload?.board?.id) {
+        state.board.boardId = payload.board.id;
+        state.board.category = "";
+      }
+      els.boardFormDialog.hidden = true;
+      await refreshBoardAll();
+      if (!els.boardManageDialog.hidden) await renderBoardManage();
+      toast("已保存");
+    } catch (error) {
+      if (error.status !== 401) {
+        els.boardFormError.hidden = false;
+        els.boardFormError.textContent = error.message || "保存失败";
+      }
+    } finally {
+      els.boardFormSubmit.disabled = false;
+    }
+  }
+
+  async function renderBoardManage() {
+    els.boardManageList.replaceChildren();
+    try {
+      const [activePayload, archivedPayload] = await Promise.all([
+        api("/api/boards"),
+        api("/api/boards?archived=1"),
+      ]);
+      const boards = [...(activePayload.boards || []), ...(archivedPayload.boards || [])];
+      if (boards.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "board-empty";
+        empty.textContent = "还没有项目板。";
+        els.boardManageList.append(empty);
+        return;
+      }
+      for (const board of boards) {
+        const row = document.createElement("div");
+        row.className = "board-admin-row";
+        const body = document.createElement("div");
+        body.className = "board-admin-body";
+        const name = document.createElement("strong");
+        name.textContent = board.name;
+        const meta = document.createElement("span");
+        meta.textContent = `${board.post_count} 条帖子${board.archived_at ? " · 已归档" : ""}`;
+        body.append(name, meta);
+        const actions = document.createElement("div");
+        actions.className = "board-admin-actions";
+        actions.append(
+          boardActionButton("改名", () => openBoardForm("edit", board)),
+          board.archived_at
+            ? boardActionButton("恢复", () => void boardMetaAction(board.id, "unarchive"))
+            : boardActionButton("归档", () => void boardMetaAction(board.id, "archive")),
+        );
+        row.append(body, actions);
+        els.boardManageList.append(row);
+      }
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载项目板失败");
+    }
+  }
+
+  async function boardMetaAction(id, action) {
+    try {
+      await api(`/api/boards/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+      await refreshBoardAll();
+      await renderBoardManage();
+      toast(action === "archive" ? "已归档项目板" : "已恢复项目板");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "操作失败");
+    }
+  }
+
+  async function openBoardManage() {
+    els.boardManageDialog.hidden = false;
+    els.boardManageList.replaceChildren();
+    await renderBoardManage();
+  }
+
+  async function renderBoardCategoriesAdmin() {
+    els.boardCategoryList.replaceChildren();
+    try {
+      const payload = await api("/api/board/categories");
+      state.board.categories = payload.categories || [];
+      for (const category of state.board.categories) {
+        const row = document.createElement("div");
+        row.className = "board-admin-row";
+        const body = document.createElement("div");
+        body.className = "board-admin-body";
+        const label = document.createElement("strong");
+        label.textContent = category.label;
+        const slug = document.createElement("span");
+        slug.textContent = `slug: ${category.slug}`;
+        body.append(label, slug);
+        const actions = document.createElement("div");
+        actions.className = "board-admin-actions";
+        actions.append(
+          boardActionButton("删除", () => void deleteBoardCategory(category.slug), "danger"),
+        );
+        row.append(body, actions);
+        els.boardCategoryList.append(row);
+      }
+      if (state.board.categories.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "board-empty";
+        empty.textContent = "还没有板块。";
+        els.boardCategoryList.append(empty);
+      }
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载板块失败");
+    }
+  }
+
+  async function deleteBoardCategory(slug) {
+    try {
+      await api(`/api/board/categories/${encodeURIComponent(slug)}`, { method: "DELETE" });
+      if (state.board.category === slug) state.board.category = "";
+      await renderBoardCategoriesAdmin();
+      renderBoardTabs();
+      await refreshBoardPosts();
+      toast("已删除板块");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
+    }
+  }
+
+  async function openBoardCategories() {
+    els.boardCategoryDialog.hidden = false;
+    els.boardCategoryError.hidden = true;
+    els.boardCategorySlug.value = "";
+    els.boardCategoryLabel.value = "";
+    await renderBoardCategoriesAdmin();
+  }
+
+  async function submitBoardCategory(event) {
+    event.preventDefault();
+    const slug = els.boardCategorySlug.value.trim();
+    const label = els.boardCategoryLabel.value.trim();
+    if (!slug || !label) {
+      els.boardCategoryError.hidden = false;
+      els.boardCategoryError.textContent = "slug 和显示名都要填";
+      return;
+    }
+    try {
+      await api("/api/board/categories", {
+        method: "POST",
+        body: { slug, label },
+      });
+      els.boardCategorySlug.value = "";
+      els.boardCategoryLabel.value = "";
+      els.boardCategoryError.hidden = true;
+      await renderBoardCategoriesAdmin();
+      renderBoardTabs();
+      toast("已添加板块");
+    } catch (error) {
+      if (error.status !== 401) {
+        els.boardCategoryError.hidden = false;
+        els.boardCategoryError.textContent = error.message || "添加失败";
+      }
+    }
+  }
+
   async function selectRoom(roomId, topicId) {
     if (!validSlug(roomId)) {
       toast("会话 id 不合法");
       return;
     }
+    showChatView();
     const nextTopic = topicId || state.defaultTopic;
     if (state.roomId === roomId && state.topicId === nextTopic && state.messages.length > 0) {
       closeSidebar();
+      if (!state.stream) void connectStream();
       return;
     }
     closeStream();
@@ -1852,6 +2471,70 @@
   els.roomSearch.addEventListener("input", () => {
     state.roomQuery = els.roomSearch.value;
     renderRooms();
+  });
+
+  els.boardEntry.addEventListener("click", () => void showBoardView());
+  els.boardSelect.addEventListener("change", () => {
+    state.board.boardId = els.boardSelect.value;
+    state.board.category = "";
+    renderBoardSelect();
+    renderBoardTabs();
+    void refreshBoardPosts();
+  });
+  els.boardStatus.addEventListener("change", () => {
+    state.board.status = els.boardStatus.value;
+    void refreshBoardPosts();
+  });
+  els.boardNewBtn.addEventListener("click", () => openBoardForm("create"));
+  els.boardManageBtn.addEventListener("click", () => void openBoardManage());
+  els.boardManageClose.addEventListener("click", () => {
+    els.boardManageDialog.hidden = true;
+  });
+  els.boardManageDialog.addEventListener("click", (event) => {
+    if (event.target === els.boardManageDialog) els.boardManageDialog.hidden = true;
+  });
+  els.boardForm.addEventListener("submit", (event) => void submitBoardForm(event));
+  els.boardFormCancel.addEventListener("click", () => {
+    els.boardFormDialog.hidden = true;
+  });
+  els.boardFormDialog.addEventListener("click", (event) => {
+    if (event.target === els.boardFormDialog) els.boardFormDialog.hidden = true;
+  });
+  els.boardCategoryBtn.addEventListener("click", () => void openBoardCategories());
+  els.boardCategoryClose.addEventListener("click", () => {
+    els.boardCategoryDialog.hidden = true;
+  });
+  els.boardCategoryDialog.addEventListener("click", (event) => {
+    if (event.target === els.boardCategoryDialog) els.boardCategoryDialog.hidden = true;
+  });
+  els.boardCategoryForm.addEventListener("submit", (event) => void submitBoardCategory(event));
+  els.boardPostBtn.addEventListener("click", openBoardPostDialog);
+  els.boardPostForm.addEventListener("submit", (event) => void submitBoardPost(event));
+  els.boardPostCancel.addEventListener("click", () => {
+    els.boardPostDialog.hidden = true;
+  });
+  els.boardPostDialog.addEventListener("click", (event) => {
+    if (event.target === els.boardPostDialog) els.boardPostDialog.hidden = true;
+  });
+  els.boardDoneForm.addEventListener("submit", (event) => void submitBoardDone(event));
+  els.boardDoneCancel.addEventListener("click", () => {
+    state.board.doneTarget = null;
+    els.boardDoneDialog.hidden = true;
+  });
+  els.boardDoneDialog.addEventListener("click", (event) => {
+    if (event.target !== els.boardDoneDialog) return;
+    state.board.doneTarget = null;
+    els.boardDoneDialog.hidden = true;
+  });
+  els.boardDeleteCancel.addEventListener("click", () => {
+    state.board.deleteTarget = null;
+    els.boardDeleteDialog.hidden = true;
+  });
+  els.boardDeleteConfirm.addEventListener("click", () => void confirmBoardDelete());
+  els.boardDeleteDialog.addEventListener("click", (event) => {
+    if (event.target !== els.boardDeleteDialog) return;
+    state.board.deleteTarget = null;
+    els.boardDeleteDialog.hidden = true;
   });
 
   els.roomMenuArchive.addEventListener("click", () => requestArchive(state.roomMenu));
@@ -2227,6 +2910,16 @@
     else if (!els.inviteDialog.hidden) closeInvite();
     else if (!els.newChatDialog.hidden) closeNewChat();
     else if (!els.contactsDialog.hidden) closeContactsDialog();
+    else if (!els.boardDeleteDialog.hidden) {
+      state.board.deleteTarget = null;
+      els.boardDeleteDialog.hidden = true;
+    } else if (!els.boardDoneDialog.hidden) {
+      state.board.doneTarget = null;
+      els.boardDoneDialog.hidden = true;
+    } else if (!els.boardPostDialog.hidden) els.boardPostDialog.hidden = true;
+    else if (!els.boardCategoryDialog.hidden) els.boardCategoryDialog.hidden = true;
+    else if (!els.boardFormDialog.hidden) els.boardFormDialog.hidden = true;
+    else if (!els.boardManageDialog.hidden) els.boardManageDialog.hidden = true;
     else if (!els.authDialog.hidden) hideAuth();
     else closeSidebar();
   });
@@ -2247,6 +2940,7 @@
     // 新成员注册后会自动生成单聊，会话列表需要轮询才能自动出现，不必手动刷新页面。
     void refreshRooms();
     void refreshContacts();
+    if (state.board.active) void refreshBoardPosts();
   }, 20000);
 
   if ("serviceWorker" in navigator) {

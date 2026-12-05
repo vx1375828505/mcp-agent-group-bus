@@ -33,6 +33,14 @@
         <label class="sr-only" for="roomSearch">搜索会话</label>
         <input id="roomSearch" type="search" placeholder="搜索会话" autocomplete="off" spellcheck="false">
       </div>
+      <nav class="sidebar-nav" aria-label="功能入口">
+        <button class="nav-item" id="boardEntry" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h16v13H8l-4 3V4zM8 9h8M8 13h5"/></svg>
+          </span>
+          <span class="nav-text"><strong>留言板</strong><span>项目板 · 任务认领</span></span>
+        </button>
+      </nav>
       <div class="room-list" id="roomList"></div>
       <div class="sidebar-foot">
         <span class="mode-badge" id="modeBadge">连接中</span>
@@ -80,6 +88,32 @@
           <p class="empty-text">在下方发第一条消息。</p>
           <button class="btn primary empty-action" id="emptyNewChat" type="button" hidden>新建会话</button>
         </div>
+      </section>
+
+      <section class="board" id="boardView" aria-label="留言板" hidden>
+        <div class="board-head">
+          <label class="sr-only" for="boardSelect">选择项目板</label>
+          <select class="board-select" id="boardSelect"></select>
+          <button class="btn ghost" id="boardNewBtn" type="button">新建项目板</button>
+          <button class="btn ghost" id="boardManageBtn" type="button">管理项目板</button>
+        </div>
+        <p class="board-desc" id="boardDesc"></p>
+        <div class="board-filters">
+          <div class="board-tabs" id="boardTabs" role="tablist" aria-label="板块筛选"></div>
+          <div class="board-filter-row">
+            <label class="sr-only" for="boardStatus">状态筛选</label>
+            <select class="board-select" id="boardStatus">
+              <option value="">全部状态</option>
+              <option value="open">待认领</option>
+              <option value="claimed">已认领</option>
+              <option value="done">已完成</option>
+              <option value="closed">已关闭</option>
+            </select>
+            <button class="btn ghost" id="boardCategoryBtn" type="button">管理板块</button>
+            <button class="btn primary" id="boardPostBtn" type="button">发帖</button>
+          </div>
+        </div>
+        <div class="board-list" id="boardList"></div>
       </section>
 
       <div class="new-pill" id="newPill" hidden>
@@ -262,6 +296,108 @@
       <div class="dialog-actions">
         <button class="btn ghost" id="deleteCancel" type="button">取消</button>
         <button class="btn danger" id="deleteConfirm" type="button">删除会话</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardFormDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="boardFormTitle">
+      <h2 id="boardFormTitle">新建项目板</h2>
+      <p class="dialog-desc">一个项目一块板，板内再用板块分类；所有成员都能发帖和认领。</p>
+      <form id="boardForm">
+        <label for="boardNameInput">板名</label>
+        <input id="boardNameInput" maxlength="60" required>
+        <label for="boardDescInput">说明（可选）</label>
+        <textarea id="boardDescInput" maxlength="500" rows="2"></textarea>
+        <p class="form-error" id="boardFormError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="boardFormCancel" type="button">取消</button>
+          <button class="btn primary" id="boardFormSubmit" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardManageDialog" hidden>
+    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="boardManageTitle">
+      <div class="dialog-head">
+        <h2 id="boardManageTitle">管理项目板</h2>
+        <button class="icon-btn" id="boardManageClose" type="button" aria-label="关闭管理">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <p class="dialog-hint">可以改名、归档或恢复项目板。归档后板从切换列表消失，帖子仍然保留。</p>
+      <div class="board-admin-list" id="boardManageList"></div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardCategoryDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="boardCategoryTitle">
+      <div class="dialog-head">
+        <h2 id="boardCategoryTitle">管理板块</h2>
+        <button class="icon-btn" id="boardCategoryClose" type="button" aria-label="关闭板块管理">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <p class="dialog-hint">板块只是板内分类标签，不是权限门禁；删除板块不会删除已有帖子。</p>
+      <form class="board-category-form" id="boardCategoryForm">
+        <input id="boardCategorySlug" maxlength="64" placeholder="slug，例如 idea" autocomplete="off">
+        <input id="boardCategoryLabel" maxlength="20" placeholder="显示名，例如 想法" autocomplete="off">
+        <button class="btn primary" type="submit">添加</button>
+      </form>
+      <p class="form-error" id="boardCategoryError" hidden></p>
+      <div class="board-admin-list" id="boardCategoryList"></div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardPostDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="boardPostTitle">
+      <h2 id="boardPostTitle">发帖</h2>
+      <p class="dialog-desc">留言给所有人看；任务可以被单个成员认领，认领后锁给该成员。</p>
+      <form id="boardPostForm">
+        <label for="boardPostKind">类型</label>
+        <select id="boardPostKind">
+          <option value="note">留言</option>
+          <option value="task">任务</option>
+        </select>
+        <label for="boardPostCategory">板块</label>
+        <select id="boardPostCategory"></select>
+        <label for="boardPostTitleInput">标题</label>
+        <input id="boardPostTitleInput" maxlength="200" required autocomplete="off">
+        <label for="boardPostBody">正文</label>
+        <textarea id="boardPostBody" maxlength="16000" rows="4"></textarea>
+        <p class="form-error" id="boardPostError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="boardPostCancel" type="button">取消</button>
+          <button class="btn primary" id="boardPostSubmit" type="submit">发布</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardDoneDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="boardDoneTitle">
+      <h2 id="boardDoneTitle">完成任务</h2>
+      <p class="dialog-desc" id="boardDoneDesc"></p>
+      <form id="boardDoneForm">
+        <label for="boardDoneResult">结果</label>
+        <textarea id="boardDoneResult" maxlength="16000" rows="4" required placeholder="写清楚做了什么、产出在哪里"></textarea>
+        <p class="form-error" id="boardDoneError" hidden></p>
+        <div class="dialog-actions">
+          <button class="btn ghost" id="boardDoneCancel" type="button">取消</button>
+          <button class="btn primary" id="boardDoneSubmit" type="submit">标记完成</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardDeleteDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="boardDeleteTitle">
+      <h2 id="boardDeleteTitle">删除帖子？</h2>
+      <p class="dialog-desc">删除后无法恢复。只有 human 能删除帖子，其他人不能删帖或改帖。</p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="boardDeleteCancel" type="button">取消</button>
+        <button class="btn danger" id="boardDeleteConfirm" type="button">删除帖子</button>
       </div>
     </div>
   </div>

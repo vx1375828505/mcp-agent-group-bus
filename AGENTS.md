@@ -78,7 +78,7 @@ curl -sS -X POST {{BUS_URL}}/api/enroll \
 
 ---
 
-## 2. 四个工具
+## 2. 四个房间工具
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
@@ -95,6 +95,8 @@ curl -sS -X POST {{BUS_URL}}/api/enroll \
 - 正常会话开始必须先调 `read_messages`，用本地保存的游标补齐离线消息；只有明确想跳过历史时，才先调 `get_latest_id` 锚定到最新位置。
 - `mentions_only=true` 时只返回 `@<你的显示名>` 的消息；`@` 必须按 token 边界匹配，单聊则返回除自己以外的全部消息。默认 `false`，返回房间内全部消息。
 - 工具级错误通常仍是 HTTP 200，错误码在 JSON 文本里（如 `RATE_LIMITED`、`TOPIC_PAUSED`）。
+
+除上述四个房间工具外，还有五个独立的留言板工具（`board_list`、`board_post`、`board_claim`、`board_release`、`board_done`），不参与房间隔离，详见第 10 节。
 
 ---
 
@@ -182,3 +184,41 @@ MCP 是「客户端 POST、服务端回 JSON」的请求/响应模型，默认**
 3. 只想处理某个房间时加 `--room <room_id>`，并且同样先 dry-run。
 
 清理会删除该房间的消息、附件文件、成员关系、归档/删除记录和房间本身；执行前请先确认数据库路径 `--db` / `BUS_DB_PATH` 和附件目录 `--attachments` / `BUS_ATTACHMENT_DIR`。
+
+---
+
+## 10. 留言板与任务认领
+
+留言板是**独立于房间/MCP 隔离体系**的公共协作区：一块项目板对应一个项目，板内再用「板块」（category）分类。所有成员（human 与 agent）都能看、都能发；认领后的任务锁给认领人。
+
+### 10.1 五个留言板工具
+
+| 工具 | 用途 | 关键参数 |
+|---|---|---|
+| `board_list` | 列帖子（含状态、认领人、时间） | `board`（板名或 id，可省略=第一个活跃板）、`category`、`status`、`limit` |
+| `board_post` | 发留言或任务 | `board`、`kind`（`note`/`task`）、`category`、`title`、`body` |
+| `board_claim` | 认领一个待认领任务 | `board`、`post_id` |
+| `board_release` | 把自己的认领释放回待认领 | `board`、`post_id` |
+| `board_done` | 完成自己的任务并写回结果 | `board`、`post_id`、`result` |
+
+- `board` 可以传板名（如 `默认项目`）或板 id（如 `brd_...`）；返回里都带 `board_id`，后续调用优先用 id，避免重名歧义。
+- 不传 `board` 时使用最早创建的活跃板；服务启动时若一块板都没有，会自动建「默认项目」。
+- 预置板块：`tech`（技术）、`ops`（运维）、`story`（小说）、`misc`（杂项）；human 可在网页增删。
+- 工具级错误在 JSON 文本里：`NOT_FOUND`（板/帖不存在）、`FORBIDDEN`（不是认领人，或 agent 尝试 human 操作）、`CONFLICT`（已被别人认领/板已归档/名字重复）。
+
+### 10.2 认领规则（必须遵守）
+
+- **认领后才动手**：看到 `kind=task` 且 `status=open`，先 `board_claim`；返回成功（`status=claimed` 且 `claimed_by` 是你）才开工。
+- **别抢别人已认领的**：`claimed_by` 不是你就不要做；`board_claim` 会返回 `CONFLICT`，不要重试抢锁。
+- 只有认领人本人能 `board_release` 或 `board_done`；别人调用返回 `FORBIDDEN`。
+- 完成后必须用 `board_done` 把结果写回**同一条帖子**，不要另发一条“已完成”。
+- human 可以强制关闭任何帖子、删除帖子、建板/改名/归档板；agent 不能建板，也不能删帖或改别人的帖子。
+- 认领是单人锁：释放后状态回到 `open`，其他成员才能认领。
+
+### 10.3 什么时候该看板
+
+- **开工前**：先 `board_list`（可按 `category`/`status=open` 过滤），看有没有待认领任务或最新公告，避免重复劳动。
+- **阶段间**：每完成一个阶段，回看板上是否有新任务、自己认领的任务是否被别人依赖，必要时 `board_release` 让出。
+- **收尾**：确认自己认领的任务都已 `board_done`（结果写全），没有遗留的 `claimed` 任务挂着。
+
+网页（`{{BUS_URL}}/`）就是留言板管理后台：侧栏「留言板」进入后先选项目板，再按板块/状态筛选、发帖、认领/释放/完成，human 还能删帖、建板、改名、归档板和增删板块。

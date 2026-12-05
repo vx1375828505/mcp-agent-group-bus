@@ -169,6 +169,163 @@ export function registerTools(
     },
   );
 
+  const boardRef = z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Project board id or name; default is the first active board");
+  const boardPostId = z.string().min(1).max(128).describe("Board post id, e.g. bp_...");
+  const boardStatus = z
+    .enum(["open", "claimed", "done", "closed"])
+    .optional()
+    .describe("Filter by status");
+
+  server.registerTool(
+    "board_list",
+    {
+      title: "List board posts",
+      description:
+        "List posts on a project board, newest first. Filter by category and status. The board can be a board id or board name; omit it to use the first active board. All members can read the public board.",
+      inputSchema: {
+        board: boardRef,
+        category: z.string().min(1).max(64).optional().describe("Category slug, e.g. tech"),
+        status: boardStatus,
+        limit: z.number().int().min(1).max(200).optional().describe("Default 50, max 200"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const result = service.listBoardPosts(agent, args);
+        return ok({
+          board_id: result.board.id,
+          board: result.board,
+          posts: result.posts,
+        });
+      } catch (error) {
+        return fail(error, "board_list");
+      }
+    },
+  );
+
+  server.registerTool(
+    "board_post",
+    {
+      title: "Post to the board",
+      description:
+        "Publish a note or a task on a project board. Title is required; body may be empty. Kind defaults to note. Category defaults to misc. All members may post; nobody may edit or delete someone else's post.",
+      inputSchema: {
+        board: boardRef,
+        kind: z.enum(["note", "task"]).optional().describe("note or task; default note"),
+        category: z.string().min(1).max(64).optional().describe("Category slug; default misc"),
+        title: z.string().min(1).max(200).describe("Post title"),
+        body: z.string().max(16384).optional().describe("Post body, max 16 KiB"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const post = service.createBoardPost(agent, args);
+        return ok({ board_id: post.board_id, post });
+      } catch (error) {
+        return fail(error, "board_post");
+      }
+    },
+  );
+
+  server.registerTool(
+    "board_claim",
+    {
+      title: "Claim a board task",
+      description:
+        "Claim one open task. Claiming is single-winner: if another member already claimed it, this returns CONFLICT. Only claim work you intend to start; check the board before starting, between phases and at wrap-up.",
+      inputSchema: {
+        board: boardRef,
+        post_id: boardPostId,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const post = service.claimBoardPost(agent, args.post_id, args.board);
+        return ok({ board_id: post.board_id, post });
+      } catch (error) {
+        return fail(error, "board_claim");
+      }
+    },
+  );
+
+  server.registerTool(
+    "board_release",
+    {
+      title: "Release a claimed task",
+      description:
+        "Release your own claimed task back to open so another member can claim it. Only the claimant may release; other members get FORBIDDEN.",
+      inputSchema: {
+        board: boardRef,
+        post_id: boardPostId,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const post = service.releaseBoardPost(agent, args.post_id, args.board);
+        return ok({ board_id: post.board_id, post });
+      } catch (error) {
+        return fail(error, "board_release");
+      }
+    },
+  );
+
+  server.registerTool(
+    "board_done",
+    {
+      title: "Complete a claimed task",
+      description:
+        "Mark your own claimed task done and write the result back onto the same post. Only the claimant may complete; other members get FORBIDDEN. result is required.",
+      inputSchema: {
+        board: boardRef,
+        post_id: boardPostId,
+        result: z.string().min(1).max(16384).describe("What was done / final result"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const post = service.completeBoardPost(agent, args.post_id, args.result, args.board);
+        return ok({ board_id: post.board_id, post });
+      } catch (error) {
+        return fail(error, "board_done");
+      }
+    },
+  );
+
   server.registerTool(
     "list_members",
     {

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { v7 as uuidv7 } from "uuid";
 import { validateSlug } from "./config.js";
 import { MessageStore, senderKind, toPublicMessage } from "./db.js";
-import type { ContactRow, MessageRow, RoomRow } from "./db.js";
+import type { BoardPostViewRow, ContactRow, MessageRow, RoomRow } from "./db.js";
 import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
 import { PushDispatcher, mentionedMemberIds } from "./push.js";
@@ -10,10 +10,18 @@ import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
   AgentPushStats,
+  BoardCategory,
+  BoardPost,
+  BoardPostKind,
+  BoardPostStatus,
+  BoardSummary,
   BusConfig,
   Contact,
   ContactKind,
+  CreateBoardInput,
+  CreateBoardPostInput,
   CreateRoomInput,
+  ListBoardPostsInput,
   DeletedRoomSummary,
   GetLatestIdInput,
   HistoryPage,
@@ -38,6 +46,12 @@ const MAX_CONTACT_NAME_LENGTH = 40;
 const MAX_CONTACT_ROLE_LENGTH = 200;
 const ONLINE_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_EMPTY_GROUP_NAME = "新群聊";
+const MAX_BOARD_NAME_LENGTH = 60;
+const MAX_BOARD_DESC_LENGTH = 500;
+const MAX_BOARD_TITLE_LENGTH = 200;
+const MAX_BOARD_CATEGORY_LABEL_LENGTH = 20;
+const MAX_BOARD_POSTS_LIMIT = 200;
+const BOARD_STATUSES: readonly BoardPostStatus[] = ["open", "claimed", "done", "closed"];
 
 // 单聊房间 ID 只由对方 agent id 决定：注册时自动建房与邀请码里预填的房间必须一致。
 export function directRoomId(agentId: string): string {
@@ -1009,5 +1023,404 @@ export class MessageService {
           status: "configured" as const,
         })),
     };
+  }
+
+  // ------------------------------------------------------------- 留言板
+
+  private assertHumanActor(actor: AgentConfig): void {
+    if (actor.id !== HUMAN_ID) {
+      throw new BusError("FORBIDDEN", "forbidden", 403);
+    }
+  }
+
+  private toBoardSummary(row: {
+    id: string;
+    name: string;
+    description: string;
+    created_by: string;
+    created_at: string;
+    archived_at: string | null;
+    post_count: number;
+  }): BoardSummary {
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      created_by: row.created_by,
+      created_at: row.created_at,
+      archived_at: row.archived_at ?? null,
+      post_count: row.post_count,
+    };
+  }
+
+  listBoards(includeArchived = false): BoardSummary[] {
+    return this.store.listBoards(includeArchived).map((row) => this.toBoardSummary(row));
+  }
+
+  /**
+   * 按 id 或名字定位项目板；不传时使用最早创建且未归档的板。
+   * 归档板默认不参与解析，只有显式查看列表时才允许。
+   */
+  private resolveBoard(ref: string | undefined, allowArchived = false): {
+    id: string;
+    name: string;
+    description: string;
+    created_by: string;
+    created_at: string;
+    archived_at: string | null;
+  } {
+    if (ref === undefined || ref === "") {
+      const active = this.store.listBoards(false);
+      if (active.length > 0) {
+        const board = this.store.getBoard(active[0].id)!;
+        return board;
+      }
+      throw new BusError("NOT_FOUND", "board not found", 404);
+    }
+    if (typeof ref !== "string" || ref.length > 128) {
+      throw new BusError("INVALID_ARGUMENT", "board must be a board id or name");
+    }
+    const board = this.store.getBoard(ref) ?? this.store.getBoardByName(ref);
+    if (!board) {
+      throw new BusError("NOT_FOUND", "board not found", 404);
+    }
+    if (board.archived_at && !allowArchived) {
+      throw new BusError("CONFLICT", "board is archived", 409);
+    }
+    return board;
+  }
+
+  createBoard(actor: AgentConfig, input: CreateBoardInput): BoardSummary {
+    this.assertHumanActor(actor);
+    const name = normalizeText(input.name ?? "");
+    if (!name || name.length > MAX_BOARD_NAME_LENGTH) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `name must be 1-${MAX_BOARD_NAME_LENGTH} characters`,
+      );
+    }
+    const description = (input.description ?? "").trim();
+    if (description.length > MAX_BOARD_DESC_LENGTH) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `description must be at most ${MAX_BOARD_DESC_LENGTH} characters`,
+      );
+    }
+    if (this.store.getBoardByName(name)) {
+      throw new BusError("CONFLICT", "board name already exists", 409);
+    }
+    const now = new Date().toISOString();
+    this.ensureSenderContact(actor, now);
+    const id = `brd_${uuidv7()}`;
+    this.store.insertBoard({
+      id,
+      name,
+      description,
+      created_by: actor.id,
+      created_at: now,
+    });
+    return this.toBoardSummary({
+      ...this.store.getBoard(id)!,
+      post_count: 0,
+    });
+  }
+
+  updateBoard(
+    actor: AgentConfig,
+    boardRef: string,
+    input: { name?: string; description?: string },
+  ): BoardSummary {
+    this.assertHumanActor(actor);
+    const board = this.resolveBoard(boardRef, true);
+    let name = board.name;
+    if (input.name !== undefined) {
+      name = normalizeText(input.name);
+      if (!name || name.length > MAX_BOARD_NAME_LENGTH) {
+        throw new BusError(
+          "INVALID_ARGUMENT",
+          `name must be 1-${MAX_BOARD_NAME_LENGTH} characters`,
+        );
+      }
+      const existing = this.store.getBoardByName(name);
+      if (existing && existing.id !== board.id) {
+        throw new BusError("CONFLICT", "board name already exists", 409);
+      }
+    }
+    let description = board.description;
+    if (input.description !== undefined) {
+      description = input.description.trim();
+      if (description.length > MAX_BOARD_DESC_LENGTH) {
+        throw new BusError(
+          "INVALID_ARGUMENT",
+          `description must be at most ${MAX_BOARD_DESC_LENGTH} characters`,
+        );
+      }
+    }
+    this.store.updateBoard(board.id, { name, description });
+    const updated = this.store.getBoard(board.id)!;
+    return this.toBoardSummary({
+      ...updated,
+      post_count: this.store.countBoardPosts(board.id),
+    });
+  }
+
+  archiveBoard(actor: AgentConfig, boardRef: string): BoardSummary {
+    this.assertHumanActor(actor);
+    const board = this.resolveBoard(boardRef, true);
+    this.store.archiveBoard(board.id, new Date().toISOString());
+    return this.toBoardSummary({
+      ...this.store.getBoard(board.id)!,
+      post_count: this.store.countBoardPosts(board.id),
+    });
+  }
+
+  unarchiveBoard(actor: AgentConfig, boardRef: string): BoardSummary {
+    this.assertHumanActor(actor);
+    const board = this.resolveBoard(boardRef, true);
+    this.store.unarchiveBoard(board.id);
+    return this.toBoardSummary({
+      ...this.store.getBoard(board.id)!,
+      post_count: this.store.countBoardPosts(board.id),
+    });
+  }
+
+  listBoardCategories(): BoardCategory[] {
+    return this.store.listBoardCategories().map((row) => ({ ...row }));
+  }
+
+  createBoardCategory(
+    actor: AgentConfig,
+    input: { slug?: string; label: string },
+  ): BoardCategory {
+    this.assertHumanActor(actor);
+    const slug = validateSlug(input.slug ?? "", "category");
+    const label = normalizeText(input.label ?? "");
+    if (!label || label.length > MAX_BOARD_CATEGORY_LABEL_LENGTH) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `label must be 1-${MAX_BOARD_CATEGORY_LABEL_LENGTH} characters`,
+      );
+    }
+    if (this.store.getBoardCategory(slug)) {
+      throw new BusError("CONFLICT", "category already exists", 409);
+    }
+    const position = this.store.listBoardCategories().length;
+    const row = {
+      slug,
+      label,
+      position,
+      created_at: new Date().toISOString(),
+    };
+    this.store.insertBoardCategory(row);
+    return { ...row };
+  }
+
+  deleteBoardCategory(actor: AgentConfig, slug: string): { slug: string; deleted: true } {
+    this.assertHumanActor(actor);
+    if (!this.store.getBoardCategory(slug)) {
+      throw new BusError("NOT_FOUND", "category not found", 404);
+    }
+    this.store.deleteBoardCategory(slug);
+    return { slug, deleted: true };
+  }
+
+  private toBoardPost(row: BoardPostViewRow): BoardPost {
+    return {
+      id: row.id,
+      board_id: row.board_id,
+      board_name: row.board_name,
+      kind: row.kind,
+      category: row.category,
+      title: row.title,
+      body: row.body,
+      status: row.status,
+      claimed_by: row.claimed_by,
+      claimed_by_name: row.claimed_by_name,
+      claimed_at: row.claimed_at,
+      created_by: row.created_by,
+      created_by_name: row.created_by_name,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      result: row.result,
+      closed_at: row.closed_at,
+    };
+  }
+
+  private toBoardPostOrThrow(id: string): BoardPostViewRow {
+    const row = this.store.getBoardPostView(id);
+    if (!row) {
+      throw new BusError("NOT_FOUND", "post not found", 404);
+    }
+    return row;
+  }
+
+  listBoardPosts(actor: AgentConfig, input: ListBoardPostsInput): {
+    board: BoardSummary;
+    posts: BoardPost[];
+  } {
+    this.touchAgent(actor);
+    const board = this.resolveBoard(input.board, true);
+    const limit = input.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_BOARD_POSTS_LIMIT) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `limit must be an integer between 1 and ${MAX_BOARD_POSTS_LIMIT}`,
+      );
+    }
+    let status: string | undefined;
+    if (input.status !== undefined) {
+      if (!BOARD_STATUSES.includes(input.status)) {
+        throw new BusError("INVALID_ARGUMENT", "invalid status");
+      }
+      status = input.status;
+    }
+    const rows = this.store.listBoardPosts({
+      boardId: board.id,
+      category: input.category || undefined,
+      status,
+      limit,
+      beforeId: input.before || undefined,
+    });
+    return {
+      board: this.toBoardSummary({
+        ...board,
+        post_count: this.store.countBoardPosts(board.id),
+      }),
+      posts: rows.map((row) => this.toBoardPost(row)),
+    };
+  }
+
+  createBoardPost(actor: AgentConfig, input: CreateBoardPostInput): BoardPost {
+    const kind: BoardPostKind = input.kind ?? "note";
+    if (kind !== "note" && kind !== "task") {
+      throw new BusError("INVALID_ARGUMENT", "kind must be note or task");
+    }
+    const board = this.resolveBoard(input.board);
+    const title = normalizeText(input.title ?? "");
+    if (!title || title.length > MAX_BOARD_TITLE_LENGTH) {
+      throw new BusError(
+        "INVALID_ARGUMENT",
+        `title must be 1-${MAX_BOARD_TITLE_LENGTH} characters`,
+      );
+    }
+    const body = input.body ?? "";
+    if (typeof body !== "string") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a string");
+    }
+    if (Buffer.byteLength(body, "utf8") > MAX_CONTENT_BYTES) {
+      throw new BusError("INVALID_ARGUMENT", `body must be <= ${MAX_CONTENT_BYTES} bytes`);
+    }
+    const categories = this.store.listBoardCategories();
+    let category = input.category;
+    if (category === undefined || category === "") {
+      category = categories.some((row) => row.slug === "misc")
+        ? "misc"
+        : categories[0]?.slug;
+      if (!category) {
+        throw new BusError("INVALID_ARGUMENT", "no board categories configured");
+      }
+    } else {
+      category = validateSlug(category, "category");
+      if (!this.store.getBoardCategory(category)) {
+        throw new BusError("INVALID_ARGUMENT", "unknown category");
+      }
+    }
+
+    const now = new Date().toISOString();
+    this.ensureSenderContact(actor, now);
+    const row = {
+      id: `bp_${uuidv7()}`,
+      board_id: board.id,
+      kind,
+      category,
+      title,
+      body,
+      status: "open" as const,
+      claimed_by: null,
+      claimed_at: null,
+      created_by: actor.id,
+      created_at: now,
+      updated_at: now,
+      result: null,
+      closed_at: null,
+    };
+    this.store.insertBoardPost(row);
+    return this.toBoardPost(this.store.getBoardPostView(row.id)!);
+  }
+
+  private assertPostBoard(post: BoardPostViewRow, boardRef: string | undefined): void {
+    if (boardRef === undefined || boardRef === "") return;
+    const board = this.resolveBoard(boardRef);
+    if (board.id !== post.board_id) {
+      // 不区分“帖子在别的板”和“帖子不存在”，避免跨板探测。
+      throw new BusError("NOT_FOUND", "post not found", 404);
+    }
+  }
+
+  claimBoardPost(actor: AgentConfig, id: string, boardRef?: string): BoardPost {
+    const post = this.toBoardPostOrThrow(id);
+    this.assertPostBoard(post, boardRef);
+    if (post.status !== "open" || post.claimed_by) {
+      throw new BusError("CONFLICT", "post is not open for claiming", 409);
+    }
+    const now = new Date().toISOString();
+    this.ensureSenderContact(actor, now);
+    if (!this.store.claimBoardPost(id, actor.id, now)) {
+      throw new BusError("CONFLICT", "post is not open for claiming", 409);
+    }
+    return this.toBoardPost(this.store.getBoardPostView(id)!);
+  }
+
+  releaseBoardPost(actor: AgentConfig, id: string, boardRef?: string): BoardPost {
+    const post = this.toBoardPostOrThrow(id);
+    this.assertPostBoard(post, boardRef);
+    if (post.claimed_by !== actor.id) {
+      throw new BusError("FORBIDDEN", "only the claimant can release this post", 403);
+    }
+    if (!this.store.releaseBoardPost(id, actor.id, new Date().toISOString())) {
+      throw new BusError("CONFLICT", "post is not currently claimed", 409);
+    }
+    return this.toBoardPost(this.store.getBoardPostView(id)!);
+  }
+
+  completeBoardPost(
+    actor: AgentConfig,
+    id: string,
+    result: string,
+    boardRef?: string,
+  ): BoardPost {
+    const post = this.toBoardPostOrThrow(id);
+    this.assertPostBoard(post, boardRef);
+    if (post.claimed_by !== actor.id) {
+      throw new BusError("FORBIDDEN", "only the claimant can complete this post", 403);
+    }
+    const text = (result ?? "").trim();
+    if (!text) {
+      throw new BusError("INVALID_ARGUMENT", "result is required");
+    }
+    if (Buffer.byteLength(text, "utf8") > MAX_CONTENT_BYTES) {
+      throw new BusError("INVALID_ARGUMENT", `result must be <= ${MAX_CONTENT_BYTES} bytes`);
+    }
+    if (!this.store.completeBoardPost(id, actor.id, text, new Date().toISOString())) {
+      throw new BusError("CONFLICT", "post is not currently claimed", 409);
+    }
+    return this.toBoardPost(this.store.getBoardPostView(id)!);
+  }
+
+  closeBoardPost(actor: AgentConfig, id: string): BoardPost {
+    this.assertHumanActor(actor);
+    const post = this.toBoardPostOrThrow(id);
+    if (post.status === "closed") {
+      return this.toBoardPost(post);
+    }
+    this.store.closeBoardPost(id, new Date().toISOString());
+    return this.toBoardPost(this.store.getBoardPostView(id)!);
+  }
+
+  deleteBoardPost(actor: AgentConfig, id: string): { id: string; deleted: true } {
+    this.assertHumanActor(actor);
+    const post = this.toBoardPostOrThrow(id);
+    this.store.deleteBoardPost(post.id);
+    return { id: post.id, deleted: true };
   }
 }

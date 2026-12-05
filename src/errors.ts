@@ -10,6 +10,7 @@ export type ErrorCode =
   | "RATE_LIMITED"
   | "TOPIC_PAUSED"
   | "NOT_FOUND"
+  | "CONFLICT"
   | "INVITE_INVALID"
   | "ENROLL_DISABLED"
   | "INTERNAL";
