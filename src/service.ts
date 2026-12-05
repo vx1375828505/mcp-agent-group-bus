@@ -6,6 +6,7 @@ import type { BoardPostViewRow, ContactRow, MessageRow, RoomRow } from "./db.js"
 import type { AttachmentService } from "./attachments.js";
 import { BusError } from "./errors.js";
 import { PushDispatcher, mentionedMemberIds } from "./push.js";
+import { SessionRecords } from "./sessions.js";
 import { HUMAN_ID, HUMAN_NAME } from "./types.js";
 import type {
   AgentConfig,
@@ -22,6 +23,7 @@ import type {
   CreateBoardPostInput,
   CreateRoomInput,
   ListBoardPostsInput,
+  DeletedBoardSummary,
   DeletedRoomSummary,
   GetLatestIdInput,
   HistoryPage,
@@ -205,6 +207,7 @@ export class MessageService {
   private readonly attachments?: AttachmentService;
   private readonly burst: BurstLimiter;
   private readonly push: PushDispatcher;
+  private readonly sessions: SessionRecords;
 
   constructor(
     store: MessageStore,
@@ -217,6 +220,12 @@ export class MessageService {
     this.attachments = attachments;
     this.burst = new BurstLimiter(config.burstLimit, config.burstCooldownMs);
     this.push = push ?? new PushDispatcher(store, config);
+    this.sessions = new SessionRecords(config);
+  }
+
+  /** Per-session chat record folders, shared with the ops cleanup script. */
+  get sessionRecords(): SessionRecords {
+    return this.sessions;
   }
 
   close(): void {
@@ -439,13 +448,20 @@ export class MessageService {
     if (kind === "single") {
       roomId = directRoomId(members[0].id);
       const existing = this.store.getRoom(roomId);
-      if (existing) {
+      if (existing && !this.store.isRoomDeleted(roomId)) {
         const singleName = members[0].name;
         if (existing.name !== singleName) {
           this.store.updateRoomName(roomId, singleName);
           existing.name = singleName;
         }
+        this.sessions.ensure(roomId, { kind: existing.kind, name: existing.name });
         return this.buildRoomSummary(existing);
+      }
+      if (existing) {
+        // 旧单聊已被人工删除：新对话必须是新的 session id / 新窗口，不接着旧记录。
+        do {
+          roomId = `dm_${randomBytes(8).toString("hex")}`;
+        } while (this.store.getRoom(roomId));
       }
     } else {
       do {
@@ -460,6 +476,7 @@ export class MessageService {
       created_at: createdAt,
     };
     this.store.createRoom(room, members.map((member) => member.id));
+    this.sessions.ensure(roomId, { kind: room.kind, name: room.name }, createdAt);
     return this.buildRoomSummary(room);
   }
 
@@ -660,6 +677,11 @@ export class MessageService {
     const now = new Date().toISOString();
     const senderName = this.ensureSenderContact(sender, now);
     this.ensureRoomForSender(roomId, now);
+    const roomMeta = this.store.getRoom(roomId);
+    this.sessions.ensure(roomId, {
+      kind: roomMeta?.kind ?? "group",
+      name: roomMeta?.name ?? roomId,
+    }, now);
 
     const { row, deduplicated } = this.store.insert({
       messageId: `msg_${uuidv7()}`,
@@ -685,6 +707,8 @@ export class MessageService {
       });
       return { ...resolved, topic_state: this.topicState(roomId, topicId) };
     }
+
+    this.sessions.append(row);
 
     // Fire-and-forget: the message is already committed, so an offline or slow
     // receiver cannot delay or fail this send.
@@ -942,6 +966,8 @@ export class MessageService {
     const validRoom = validateSlug(roomId, "room_id");
     this.assertRoomExists(validRoom);
     const marker = this.store.deleteRoom(validRoom, HUMAN_ID, new Date().toISOString());
+    // 对应的聊天记录文件夹只打“待删除”标记，不物理删除，留给运维统一清理。
+    this.sessions.markPendingDelete(validRoom, marker.deleted_by, marker.deleted_at);
     return {
       room_id: validRoom,
       deleted: true,
@@ -954,6 +980,7 @@ export class MessageService {
     const validRoom = validateSlug(roomId, "room_id");
     this.assertRoomExists(validRoom);
     this.store.restoreRoom(validRoom);
+    this.sessions.restore(validRoom);
     return { room_id: validRoom, deleted: false };
   }
 
@@ -1041,6 +1068,8 @@ export class MessageService {
     created_at: string;
     archived_at: string | null;
     post_count: number;
+    deleted_at?: string | null;
+    deleted_by?: string | null;
   }): BoardSummary {
     return {
       id: row.id,
@@ -1050,6 +1079,9 @@ export class MessageService {
       created_at: row.created_at,
       archived_at: row.archived_at ?? null,
       post_count: row.post_count,
+      ...(row.deleted_at !== undefined
+        ? { deleted_at: row.deleted_at, deleted_by: row.deleted_by ?? null }
+        : {}),
     };
   }
 
@@ -1057,11 +1089,23 @@ export class MessageService {
     return this.store.listBoards(includeArchived).map((row) => this.toBoardSummary(row));
   }
 
+  listDeletedBoards(): DeletedBoardSummary[] {
+    return this.store.listDeletedBoards().map((row) => ({
+      ...this.toBoardSummary(row),
+      deleted_at: row.deleted_at,
+      deleted_by: row.deleted_by,
+    }));
+  }
+
   /**
    * 按 id 或名字定位项目板；不传时使用最早创建且未归档的板。
    * 归档板默认不参与解析，只有显式查看列表时才允许。
    */
-  private resolveBoard(ref: string | undefined, allowArchived = false): {
+  private resolveBoard(
+    ref: string | undefined,
+    allowArchived = false,
+    allowDeleted = false,
+  ): {
     id: string;
     name: string;
     description: string;
@@ -1082,6 +1126,10 @@ export class MessageService {
     }
     const board = this.store.getBoard(ref) ?? this.store.getBoardByName(ref);
     if (!board) {
+      throw new BusError("NOT_FOUND", "board not found", 404);
+    }
+    // 已软删除的项目对普通查看/发帖等同于不存在；只有删除/恢复操作显式允许。
+    if (this.store.isBoardDeleted(board.id) && !allowDeleted) {
       throw new BusError("NOT_FOUND", "board not found", 404);
     }
     if (board.archived_at && !allowArchived) {
@@ -1182,6 +1230,47 @@ export class MessageService {
       ...this.store.getBoard(board.id)!,
       post_count: this.store.countBoardPosts(board.id),
     });
+  }
+
+  /**
+   * 软删除项目（留言板）：只写删除标记，帖子与文件都不物理删除。
+   * 文件模块由调用方把该项目整体标记为待删除；restoreBoard 负责回档。
+   */
+  deleteBoard(
+    actor: AgentConfig,
+    boardRef: string,
+  ): DeletedBoardSummary & { deleted: true } {
+    this.assertHumanActor(actor);
+    const board = this.resolveBoard(boardRef, true, true);
+    const marker = this.store.markBoardDeleted(
+      board.id,
+      actor.id,
+      new Date().toISOString(),
+    );
+    const updated = this.store.getBoard(board.id)!;
+    return {
+      ...this.toBoardSummary({
+        ...updated,
+        post_count: this.store.countBoardPosts(board.id),
+      }),
+      deleted_at: marker.deleted_at,
+      deleted_by: marker.deleted_by,
+      deleted: true,
+    };
+  }
+
+  restoreBoard(actor: AgentConfig, boardRef: string): BoardSummary & { deleted: false } {
+    this.assertHumanActor(actor);
+    const board = this.resolveBoard(boardRef, true, true);
+    this.store.clearBoardDeleted(board.id);
+    const updated = this.store.getBoard(board.id)!;
+    return {
+      ...this.toBoardSummary({
+        ...updated,
+        post_count: this.store.countBoardPosts(board.id),
+      }),
+      deleted: false,
+    };
   }
 
   listBoardCategories(): BoardCategory[] {

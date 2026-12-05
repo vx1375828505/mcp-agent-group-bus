@@ -376,8 +376,24 @@
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
-      <p class="dialog-hint">可以改名、归档或恢复项目板。归档后板从切换列表消失，帖子仍然保留。</p>
+      <p class="dialog-hint">可以改名、归档、删除或回档项目板。删除只打待清理标记，帖子与文件仍保留，可随时回档。</p>
       <div class="board-admin-list" id="boardManageList"></div>
+      <div class="dialog-section-head">
+        <span>已删除项目</span>
+        <span class="dialog-section-hint">可回档</span>
+      </div>
+      <div class="board-admin-list" id="boardDeletedList"></div>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" id="boardProjectDeleteDialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="boardProjectDeleteTitle">
+      <h2 id="boardProjectDeleteTitle">删除项目？</h2>
+      <p class="dialog-desc" id="boardProjectDeleteDesc"></p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="boardProjectDeleteCancel" type="button">取消</button>
+        <button class="btn danger" id="boardProjectDeleteConfirm" type="button">删除项目</button>
+      </div>
     </div>
   </div>
 

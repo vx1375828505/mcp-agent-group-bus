@@ -36,6 +36,10 @@ from pathlib import Path
 DEFAULT_BUS_URL = os.environ.get("BUS_URL", "http://127.0.0.1:8787")
 DEFAULT_DB = os.environ.get("BUS_DB_PATH", "./data/bus.db")
 DEFAULT_ATTACHMENTS = os.environ.get("BUS_ATTACHMENT_DIR", "./data/attachments")
+DEFAULT_SESSIONS = os.environ.get(
+    "BUS_SESSION_DIR",
+    str(Path(DEFAULT_DB).resolve().parent / "sessions"),
+)
 DEFAULT_OLDER_THAN = "30d"
 
 
@@ -140,7 +144,24 @@ def attachment_files(conn: sqlite3.Connection, root: Path, room_id: str) -> list
     return files
 
 
-def purge_room(conn: sqlite3.Connection, root: Path, room_id: str) -> dict:
+def session_files(root: Path, room_id: str) -> list[Path]:
+    folder = (root / room_id).resolve()
+    try:
+        folder.relative_to(root)
+    except ValueError:
+        print(f"跳过越界会话目录：{room_id}", file=sys.stderr)
+        return []
+    if not folder.is_dir():
+        return []
+    return [path for path in folder.rglob("*") if path.is_file()]
+
+
+def purge_room(
+    conn: sqlite3.Connection,
+    root: Path,
+    room_id: str,
+    sessions: Path | None = None,
+) -> dict:
     files = attachment_files(conn, root, room_id)
     deleted_files = 0
     for file in files:
@@ -150,6 +171,23 @@ def purge_room(conn: sqlite3.Connection, root: Path, room_id: str) -> dict:
                 deleted_files += 1
         except OSError as exc:
             print(f"删除附件失败 {file}: {exc}", file=sys.stderr)
+
+    session_removed = 0
+    if sessions is not None:
+        folder = (sessions / room_id).resolve()
+        try:
+            folder.relative_to(sessions)
+        except ValueError:
+            print(f"跳过越界会话目录：{room_id}", file=sys.stderr)
+        else:
+            if folder.is_dir():
+                try:
+                    import shutil
+
+                    shutil.rmtree(folder)
+                    session_removed = 1
+                except OSError as exc:
+                    print(f"删除会话目录失败 {folder}: {exc}", file=sys.stderr)
 
     message_count = conn.execute(
         "SELECT COUNT(*) FROM messages WHERE room_id = ?", (room_id,)
@@ -180,6 +218,7 @@ def purge_room(conn: sqlite3.Connection, root: Path, room_id: str) -> dict:
         "messages": message_count,
         "attachments": attachment_count,
         "files": deleted_files,
+        "session_removed": session_removed,
     }
 
 
@@ -206,6 +245,11 @@ def main() -> int:
         "--attachments",
         default=DEFAULT_ATTACHMENTS,
         help=f"附件目录，默认 {DEFAULT_ATTACHMENTS}（也可用 BUS_ATTACHMENT_DIR）",
+    )
+    parser.add_argument(
+        "--sessions",
+        default=DEFAULT_SESSIONS,
+        help=f"会话聊天记录目录，默认 {DEFAULT_SESSIONS}（也可用 BUS_SESSION_DIR）",
     )
     parser.add_argument(
         "--older-than",
@@ -254,12 +298,16 @@ def main() -> int:
         f"合计：{total_messages} 条消息，{total_attachments} 个附件，"
         f"估算占用 {human_bytes(total_bytes)}"
     )
+    sessions_root = Path(args.sessions)
     for room in rooms:
+        room_id = str(room.get("room_id"))
+        session_count = len(session_files(sessions_root, room_id))
         print(
             f"- {room.get('room_id')} | {room.get('name') or '(未命名)'}\n"
             f"    删除于 {room.get('deleted_at')}，操作者 {room.get('deleted_by') or 'unknown'}；"
             f"消息 {int(room.get('message_count') or 0)} 条，"
             f"附件 {int(room.get('attachment_count') or 0)} 个，"
+            f"会话记录文件 {session_count} 个，"
             f"估算 {human_bytes(int(room.get('estimated_bytes') or 0))}"
         )
 
@@ -271,15 +319,17 @@ def main() -> int:
     if not db_path.is_file():
         raise SystemExit(f"数据库不存在：{db_path}")
     root = Path(args.attachments).resolve()
+    sessions_root = Path(args.sessions).resolve()
     conn = sqlite3.connect(str(db_path), timeout=15)
     conn.execute("PRAGMA foreign_keys = ON")
     try:
         for room in rooms:
             room_id = str(room.get("room_id"))
-            result = purge_room(conn, root, room_id)
+            result = purge_room(conn, root, room_id, sessions_root)
             print(
                 f"已清理 {room_id}：消息 {result['messages']} 条，"
-                f"附件 {result['attachments']} 个，文件 {result['files']} 个"
+                f"附件 {result['attachments']} 个，文件 {result['files']} 个，"
+                f"会话目录 {result['session_removed']} 个"
             )
     finally:
         conn.close()

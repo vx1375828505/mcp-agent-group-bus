@@ -78,6 +78,10 @@ export type BusConfig = {
   attachmentMaxBytes: number;
   attachmentRetentionDays: number;
   attachmentKeepOriginal: boolean;
+  /** Per-session chat record folders; defaults next to the database file. */
+  sessionDir?: string;
+  /** Project-scoped file module directory; reserved for future use. */
+  projectFilesDir?: string;
   publicBaseUrl?: string;
   maxBodyBytes: number;
   pushEnabled: boolean;
@@ -239,6 +243,13 @@ export type BoardSummary = {
   created_at: string;
   archived_at: string | null;
   post_count: number;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+};
+
+export type DeletedBoardSummary = BoardSummary & {
+  deleted_at: string;
+  deleted_by: string;
 };
 
 export type BoardCategory = {

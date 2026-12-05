@@ -348,6 +348,14 @@ export function registerTools(
       .max(64)
       .optional()
       .describe("Alias for branch_slug");
+    const projectRef = z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "Project id (use the board id); files are stored under files/<project>/ inside the file module. sessions/ and boards/ are reserved.",
+      );
 
     server.registerTool(
       "file_list",
@@ -361,6 +369,7 @@ export function registerTools(
             .max(512)
             .optional()
             .describe("Directory relative to the configured subdir; empty means the subdir root"),
+          project: projectRef,
           branch_slug: branchSlug,
           slug: slugAlias,
         },
@@ -388,6 +397,7 @@ export function registerTools(
           "Read a text file, or an image as base64, from your own work branch. Before your first write, reads fall back to the main branch. The maximum read size is the server file limit.",
         inputSchema: {
           path: filePath,
+          project: projectRef,
           branch_slug: branchSlug,
           slug: slugAlias,
           encoding: z
@@ -425,6 +435,7 @@ export function registerTools(
             .max(24 * 1024 * 1024)
             .optional()
             .describe("Base64 content; required for images"),
+          project: projectRef,
           branch_slug: branchSlug,
           slug: slugAlias,
           message: z.string().max(500).optional().describe("Optional commit message"),

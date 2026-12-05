@@ -4,6 +4,8 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -107,7 +109,18 @@ export type FileWriteInput = {
   branch_slug?: string;
   /** Alias for branch_slug. */
   slug?: string;
+  /** Project (board id/name); writes are classified under files/<project>/. */
+  project?: string;
   message?: string;
+};
+
+export type ProjectFileMark = {
+  project: string;
+  files: Record<string, { bytes: number; commit: string | null; updated_at: string }>;
+  pending_delete: boolean;
+  updated_at: string;
+  deleted_at?: string;
+  deleted_by?: string;
 };
 
 export type FileWriteResult = {
@@ -171,6 +184,43 @@ function assertBranchName(branch: string): { agentId: string; slug: string } {
     throw new BusError("INVALID_ARGUMENT", "invalid branch name");
   }
   return { agentId: match[1], slug: match[2] };
+}
+
+const RESERVED_FILE_ROOTS = new Set(["sessions", "boards"]);
+
+/**
+ * AI 上传的文件只能进文件模块：会话目录（sessions/）和留言板目录（boards/）
+ * 由服务端自己管理，拒绝智能体写入。
+ */
+function assertFileModulePath(rel: string): void {
+  const root = rel.split("/")[0];
+  if (RESERVED_FILE_ROOTS.has(root)) {
+    throw new BusError(
+      "FORBIDDEN",
+      "sessions/ and boards/ are managed by the server; upload into the file module instead",
+      403,
+    );
+  }
+}
+
+function normalizeProject(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw === null || `${raw}`.trim() === "") return undefined;
+  return validateSlug(`${raw}`.trim(), "project");
+}
+
+/** Prefix a path with files/<project>/ unless it already points at that project. */
+function withProjectPath(rel: string, project: string | undefined): string {
+  if (!project) return rel;
+  const prefix = `files/${project}/`;
+  if (rel.startsWith(prefix)) return rel;
+  if (rel.startsWith("files/")) {
+    throw new BusError(
+      "FORBIDDEN",
+      `path belongs to another project; use files/${project}/...`,
+      403,
+    );
+  }
+  return `${prefix}${rel}`;
 }
 
 /** Video sniffing is deliberately conservative: reject when either the
@@ -305,14 +355,19 @@ export class FileBridge {
   /** List one directory on the agent's own branch (or main before any write). */
   list(
     agent: AgentConfig,
-    input: { path?: string; branch_slug?: string; slug?: string },
+    input: { path?: string; branch_slug?: string; slug?: string; project?: string },
   ): {
     branch: string;
     path: string;
     entries: FileEntry[];
   } {
     this.ensureRepo();
-    const rel = input.path ? normalizeRelativePath(input.path) : "";
+    const base = input.path ? normalizeRelativePath(input.path) : "";
+    if (base) assertFileModulePath(base);
+    const project = normalizeProject(input.project);
+    const rel = project
+      ? (base ? withProjectPath(base, project) : `files/${project}`)
+      : base;
     const { branch, ref } = this.resolveRef(agent, input.branch_slug ?? input.slug);
     const repoPath = this.toRepoPath(rel);
     const spec = repoPath ? `${ref}:${repoPath}` : ref;
@@ -367,11 +422,15 @@ export class FileBridge {
       path: string;
       branch_slug?: string;
       slug?: string;
+      project?: string;
       encoding?: "utf8" | "base64";
     },
   ): FileReadResult {
     this.ensureRepo();
-    const rel = normalizeRelativePath(input.path);
+    const base = normalizeRelativePath(input.path);
+    assertFileModulePath(base);
+    const project = normalizeProject(input.project);
+    const rel = withProjectPath(base, project);
     const { branch, ref } = this.resolveRef(agent, input.branch_slug ?? input.slug);
     const spec = `${ref}:${this.toRepoPath(rel)}`;
     const type = this.git(["-C", this.mirror, "cat-file", "-t", spec], {
@@ -416,7 +475,10 @@ export class FileBridge {
   async write(agent: AgentConfig, input: FileWriteInput): Promise<FileWriteResult> {
     const slug = input.branch_slug ?? input.slug ?? "work";
     validateSlug(slug, "branch_slug");
-    const rel = normalizeRelativePath(input.path);
+    const base = normalizeRelativePath(input.path);
+    assertFileModulePath(base);
+    const project = normalizeProject(input.project);
+    const rel = withProjectPath(base, project);
     const branch = this.branchFor(agent, slug);
 
     const hasText = input.content !== undefined;
@@ -480,6 +542,10 @@ export class FileBridge {
     if (commit.status !== 0) {
       throw new BusError("INTERNAL", this.gitMessage(commit), 500);
     }
+    const commitId = commit.stdout.trim();
+    if (project) {
+      this.recordProjectFile(project, rel, data.length, commitId);
+    }
     return {
       branch,
       agent_id: agent.id,
@@ -487,9 +553,84 @@ export class FileBridge {
       path: rel,
       bytes: data.length,
       changed: true,
-      commit: commit.stdout.trim(),
+      commit: commitId,
       pushed: false,
     };
+  }
+
+  private projectManifestPath(project: string): string {
+    return join(this.repoDir, "projects", `${project}.json`);
+  }
+
+  private readProjectManifest(project: string): ProjectFileMark {
+    const file = this.projectManifestPath(project);
+    try {
+      return JSON.parse(readFileSync(file, "utf8")) as ProjectFileMark;
+    } catch {
+      return {
+        project,
+        files: {},
+        pending_delete: false,
+        updated_at: new Date().toISOString(),
+      };
+    }
+  }
+
+  private writeProjectManifest(manifest: ProjectFileMark): void {
+    const dir = join(this.repoDir, "projects");
+    mkdirSync(dir, { recursive: true });
+    const file = this.projectManifestPath(manifest.project);
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`);
+    renameSync(tmp, file);
+  }
+
+  private recordProjectFile(
+    project: string,
+    rel: string,
+    bytes: number,
+    commit: string | null,
+  ): void {
+    const manifest = this.readProjectManifest(project);
+    manifest.files[rel] = {
+      bytes,
+      commit,
+      updated_at: new Date().toISOString(),
+    };
+    manifest.updated_at = new Date().toISOString();
+    this.writeProjectManifest(manifest);
+  }
+
+  /** Mark every file recorded under a project as pending delete (soft delete). */
+  markProjectPendingDelete(
+    projectRef: string,
+    deletedBy: string,
+    deletedAt = new Date().toISOString(),
+  ): ProjectFileMark {
+    const project = validateSlug(projectRef, "project");
+    const manifest = this.readProjectManifest(project);
+    manifest.pending_delete = true;
+    manifest.deleted_at = deletedAt;
+    manifest.deleted_by = deletedBy;
+    manifest.updated_at = new Date().toISOString();
+    this.writeProjectManifest(manifest);
+    return manifest;
+  }
+
+  /** Restore a project and clear its pending-delete mark; files were never removed. */
+  restoreProject(projectRef: string): ProjectFileMark {
+    const project = validateSlug(projectRef, "project");
+    const manifest = this.readProjectManifest(project);
+    manifest.pending_delete = false;
+    delete manifest.deleted_at;
+    delete manifest.deleted_by;
+    manifest.updated_at = new Date().toISOString();
+    this.writeProjectManifest(manifest);
+    return manifest;
+  }
+
+  projectStatus(projectRef: string): ProjectFileMark {
+    return this.readProjectManifest(validateSlug(projectRef, "project"));
   }
 
   /** Summarize the agent's branches and their un-pushed changes. */

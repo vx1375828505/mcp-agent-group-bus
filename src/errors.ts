@@ -12,6 +12,7 @@ export type ErrorCode =
   | "TOPIC_PAUSED"
   | "NOT_FOUND"
   | "CONFLICT"
+  | "CONFIRMATION_REQUIRED"
   | "INVITE_INVALID"
   | "ENROLL_DISABLED"
   | "INTERNAL";

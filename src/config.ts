@@ -308,6 +308,8 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     tlsCertPath,
     tlsKeyPath,
     attachmentDir: optional("BUS_ATTACHMENT_DIR") ?? "./data/attachments",
+    sessionDir: optional("BUS_SESSION_DIR") ?? "./data/sessions",
+    projectFilesDir: optional("BUS_PROJECT_FILES_DIR") ?? "./data/files",
     attachmentMaxBytes: parseInteger(
       "BUS_ATTACHMENT_MAX_BYTES",
       optional("BUS_ATTACHMENT_MAX_BYTES"),

@@ -804,7 +804,20 @@ async function handleApi(
     return true;
   }
 
-  const boardMetaMatch = /^\/api\/boards\/([^/]+)(?:\/(archive|unarchive))?$/.exec(pathname);
+  // 已删除项目清单只给人类，用于回档；普通列表不展示。
+  if (pathname === "/api/boards/deleted") {
+    requireHuman(identity);
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    writeJson(res, 200, { boards: service.listDeletedBoards() });
+    return true;
+  }
+
+  const boardMetaMatch =
+    /^\/api\/boards\/([^/]+)(?:\/(archive|unarchive|delete|restore))?$/.exec(pathname);
   if (boardMetaMatch) {
     requireHuman(identity);
     const boardId = decodeURIComponent(boardMetaMatch[1]);
@@ -827,8 +840,53 @@ async function handleApi(
       );
       return true;
     }
+    if (action === "delete" || action === "restore") {
+      if (req.method !== "POST") {
+        res.writeHead(405, { allow: "POST" });
+        res.end();
+        return true;
+      }
+      if (action === "delete") {
+        // 项目删除是软删除入口：要求显式二次确认，且只有人类能调用。
+        const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+          | Record<string, unknown>
+          | null;
+        if (!body || body.confirm !== true) {
+          throw new BusError(
+            "CONFIRMATION_REQUIRED",
+            "project deletion requires confirm=true",
+            400,
+          );
+        }
+        const board = service.deleteBoard(identity, boardId);
+        files?.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
+        writeJson(res, 200, { board });
+        return true;
+      }
+      const board = service.restoreBoard(identity, boardId);
+      files?.restoreProject(board.id);
+      writeJson(res, 200, { board });
+      return true;
+    }
+    if (req.method === "DELETE") {
+      // REST 风格删除也要求二次确认；没有确认体时不执行。
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || body.confirm !== true) {
+        throw new BusError(
+          "CONFIRMATION_REQUIRED",
+          "project deletion requires confirm=true",
+          400,
+        );
+      }
+      const board = service.deleteBoard(identity, boardId);
+      files?.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
+      writeJson(res, 200, { board });
+      return true;
+    }
     if (req.method !== "PATCH") {
-      res.writeHead(405, { allow: "PATCH, POST" });
+      res.writeHead(405, { allow: "PATCH, POST, DELETE" });
       res.end();
       return true;
     }

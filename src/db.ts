@@ -115,6 +115,17 @@ export type BoardRow = {
 
 export type BoardSummaryRow = BoardRow & { post_count: number };
 
+export type BoardDeletionRow = {
+  board_id: string;
+  deleted_at: string;
+  deleted_by: string;
+};
+
+export type DeletedBoardRow = BoardSummaryRow & {
+  deleted_at: string;
+  deleted_by: string;
+};
+
 export type BoardCategoryRow = {
   slug: string;
   label: string;
@@ -287,6 +298,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_boards_name
 
 CREATE INDEX IF NOT EXISTS idx_boards_created
   ON boards (created_at);
+
+-- 项目（留言板）软删除：只标记待清理，不动帖子；文件模块按 project 整体标记待删除。
+CREATE TABLE IF NOT EXISTS board_deletions (
+  board_id   TEXT PRIMARY KEY,
+  deleted_at TEXT NOT NULL,
+  deleted_by TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_deletions_at
+  ON board_deletions (deleted_at);
 
 -- 板块只是板内分类标签，不是权限门禁。
 CREATE TABLE IF NOT EXISTS board_categories (
@@ -968,8 +989,15 @@ export class MessageStore {
 
   // ---------------------------------------------------------------- board
 
-  listBoards(includeArchived = false): BoardSummaryRow[] {
-    const where = includeArchived ? "" : "WHERE b.archived_at IS NULL";
+  listBoards(includeArchived = false, includeDeleted = false): BoardSummaryRow[] {
+    const conditions: string[] = [];
+    if (!includeArchived) conditions.push("b.archived_at IS NULL");
+    if (!includeDeleted) {
+      conditions.push(
+        "NOT EXISTS (SELECT 1 FROM board_deletions d WHERE d.board_id = b.id)",
+      );
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     return this.db
       .prepare(
         `SELECT b.*,
@@ -979,6 +1007,44 @@ export class MessageStore {
           ORDER BY b.rowid ASC`,
       )
       .all() as BoardSummaryRow[];
+  }
+
+  listDeletedBoards(): DeletedBoardRow[] {
+    return this.db
+      .prepare(
+        `SELECT b.*,
+                d.deleted_at,
+                d.deleted_by,
+                (SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id) AS post_count
+           FROM board_deletions d
+           JOIN boards b ON b.id = d.board_id
+          ORDER BY d.deleted_at DESC, b.id ASC`,
+      )
+      .all() as DeletedBoardRow[];
+  }
+
+  isBoardDeleted(id: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS present FROM board_deletions WHERE board_id = ?")
+      .get(id) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
+  /** 软删除项目：重复删除不会重置第一次的删除时间。 */
+  markBoardDeleted(id: string, deletedBy: string, deletedAt: string): BoardDeletionRow {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO board_deletions (board_id, deleted_at, deleted_by)
+         VALUES (?, ?, ?)`,
+      )
+      .run(id, deletedAt, deletedBy);
+    return this.db
+      .prepare("SELECT * FROM board_deletions WHERE board_id = ?")
+      .get(id) as BoardDeletionRow;
+  }
+
+  clearBoardDeleted(id: string): boolean {
+    return this.db.prepare("DELETE FROM board_deletions WHERE board_id = ?").run(id).changes > 0;
   }
 
   getBoard(id: string): BoardRow | undefined {
