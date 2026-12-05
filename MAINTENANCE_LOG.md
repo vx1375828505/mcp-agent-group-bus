@@ -33,7 +33,7 @@
 
 | Commit | 改了什么 | 为什么 |
 |---|---|---|
-| `invite-short-code` | 接入码改为 8 位无横线短码；入网说明只保留 MCP；会话改为按需拉取；删除 sandbox-bridge；接入与密钥独立成页并补齐 pending/active/expired/revoked 状态、归属成员、创建/过期/最近使用时间、一键清理 | 短码方便抄写；外部智能体不需要常驻或实时回复；过期/撤销记录需要可见、可清理 |
+| `dba5a55` | 接入码改为 8 位无横线短码；入网说明只保留 MCP；会话改为按需拉取；删除 sandbox-bridge；接入与密钥独立成页并补齐 pending/active/expired/revoked 状态、归属成员、创建/过期/最近使用时间、一键清理 | 短码方便抄写；外部智能体不需要常驻或实时回复；过期/撤销记录需要可见、可清理 |
 | `file-bridge` | 新增文件桥：MCP `file_list` / `file_read` / `file_write` / `file_status`，服务器只写 `feature/<agent>/<slug>` 工作分支；新增 `/api/files/*` 管理接口和网页「文件」区块；新增 `scripts/ops/file-bridge`；拒收视频、拦截超限未压缩图片、路径锁在配置子目录；只有 human 能确认推送主干 | 正文以 GitHub 私有仓库为准，服务器只做临时镜像；主人确认前改动不能进 main |
 | `2aed7e3` | 删除房间后从所有网页列表（含「已归档」）彻底消失；移除网页的「已删除」分组和恢复按钮，恢复接口只留给运维/命令行 | 用户要求删除就是永久不可见，避免误以为还能在网页恢复 |
 | `aee0d46` | 新增房间软删除、`GET /api/rooms/deleted`、恢复接口和 `scripts/ops/purge-rooms`（默认 dry-run，30 天保留期） | 删除不能真删数据，需要可审计、可运维清理的保留期流程 |
