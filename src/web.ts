@@ -596,6 +596,50 @@ async function handleApi(
     return true;
   }
 
+  // 自由命令：主人在网页输入任意 shell 命令，原样交给云助手以 root 执行。
+  // 权限检查与预设命令共用 ops.run（仅 human），不做白名单或前缀过滤。
+  if (pathname === "/api/ops/command") {
+    requirePermission(identity, "ops.run");
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    if (!cloudAssist) {
+      throw new BusError("INTERNAL", "ops runner is not configured", 503);
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    const keys = Object.keys(body);
+    if (keys.length !== 1 || keys[0] !== "command") {
+      throw new BusError("INVALID_ARGUMENT", "body must contain only command");
+    }
+    const run = cloudAssist.startFree(identity, body.command);
+    writeJson(res, 202, { run });
+    return true;
+  }
+
+  // 审计回看：预设命令与自由命令的统一记录，按时间倒序。
+  if (pathname === "/api/ops/runs") {
+    requirePermission(identity, "ops.read");
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    if (!cloudAssist) {
+      throw new BusError("INTERNAL", "ops runner is not configured", 503);
+    }
+    const requested = Number(searchParams.get("limit") ?? "50");
+    const limit = Number.isFinite(requested) ? requested : 50;
+    writeJson(res, 200, { runs: cloudAssist.list(limit) });
+    return true;
+  }
+
   const opsRunMatch = /^\/api\/ops\/runs\/([^/]+)$/.exec(pathname);
   if (opsRunMatch) {
     requirePermission(identity, "ops.read");

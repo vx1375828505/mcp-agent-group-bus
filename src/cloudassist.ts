@@ -322,7 +322,9 @@ export function createAliyunEcsClient(
         // RunCommand 的实例参数是数组形式，单个实例也使用 InstanceId.1。
         "InstanceId.1": credentials.instanceId,
         Type: "RunShellScript",
-        CommandContent: command,
+        // 命令原文只作为 base64 载荷传递，不参与任何 shell 拼接。
+        CommandContent: encodeCommandContent(command),
+        ContentEncoding: "Base64",
         Timeout: String(timeoutSeconds),
       });
       const invokeId = payload.InvokeId ?? payload.invokeId;
@@ -392,7 +394,22 @@ const TERMINAL_STATUSES = new Set([
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const POLL_GRACE_MS = 30_000;
 const MAX_DESCRIBE_FAILURES = 3;
-const MAX_OUTPUT_BYTES = 64 * 1024;
+
+/** 预设命令用各自的超时；自由命令用统一的 600 秒。 */
+function timeoutFor(commandId: string): number {
+  const spec = OPS_COMMANDS[commandId as OpsCommandId];
+  if (spec) return spec.timeoutSeconds;
+  return commandId === FREE_COMMAND_ID ? FREE_COMMAND_TIMEOUT_SECONDS : 0;
+}
+
+function parseFreeCommand(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new BusError("INVALID_ARGUMENT", "command must be a non-empty string");
+  }
+  // 只做长度校验，不解析、不白名单、不前缀过滤；原文原样执行。
+  encodeCommandContent(value);
+  return value;
+}
 
 /** 服务端等待云助手结果的上限：命令超时 + 固定宽限。前端直接读这个值。 */
 function deadlineFor(startedAt: string, timeoutSeconds: number): number {
@@ -425,12 +442,6 @@ function describeError(error: unknown): string {
     return parts.length > 0 ? `${error.message}（${parts.join(" · ")}）` : error.message;
   }
   return error instanceof Error ? error.message : "unknown error";
-}
-
-function truncateOutput(value: string): string {
-  if (Buffer.byteLength(value) <= MAX_OUTPUT_BYTES) return value;
-  const body = Buffer.from(value).slice(0, MAX_OUTPUT_BYTES).toString("utf8");
-  return `${body}\n…（输出过长，已截断）`;
 }
 
 function actorId(actor: PermissionActor): string {
@@ -475,7 +486,7 @@ export class CloudAssistService {
   }
 
   /**
-   * 校验命令 id → 校验凭据 → 写审计记录 → 后台执行。
+   * 预设命令：校验命令 id → 校验凭据 → 写审计 → 后台执行。
    * 命令 id 与凭据错误都在这里同步抛出，HTTP 层能直接给出明确状态码。
    */
   start(actor: PermissionActor, commandIdInput: unknown): OpsRunView {
@@ -485,6 +496,41 @@ export class CloudAssistService {
     const client =
       this.client ??
       this.createClient(credentials);
+    return this.startRun(
+      actor,
+      commandId,
+      spec.command,
+      spec.timeoutSeconds,
+      client,
+    );
+  }
+
+  /**
+   * 自由命令：主人在网页输入的任意 shell 命令。
+   * 只校验非空与 base64 后的长度上限，不解析内容、不做白名单或前缀过滤。
+   */
+  startFree(actor: PermissionActor, commandInput: unknown): OpsRunView {
+    const command = parseFreeCommand(commandInput);
+    const credentials = readAliyunCredentials(this.env);
+    const client =
+      this.client ??
+      this.createClient(credentials);
+    return this.startRun(
+      actor,
+      FREE_COMMAND_ID,
+      command,
+      FREE_COMMAND_TIMEOUT_SECONDS,
+      client,
+    );
+  }
+
+  private startRun(
+    actor: PermissionActor,
+    commandId: string,
+    command: string,
+    timeoutSeconds: number,
+    client: EcsClient,
+  ): OpsRunView {
     const runId = `ops_${randomUUID()}`;
     const startedAt = this.now().toISOString();
 
@@ -493,7 +539,7 @@ export class CloudAssistService {
       actor_id: actorId(actor),
       actor_kind: actorKind(actor),
       command_id: commandId,
-      command: spec.command,
+      command,
       status: "running",
       invoke_id: null,
       exit_code: null,
@@ -503,7 +549,7 @@ export class CloudAssistService {
       finished_at: null,
     });
 
-    const task = this.execute(runId, spec, client).finally(() => {
+    const task = this.execute(runId, command, timeoutSeconds, client).finally(() => {
       this.tasks.delete(runId);
     });
     this.tasks.set(runId, task);
@@ -514,6 +560,12 @@ export class CloudAssistService {
   get(runId: string): OpsRunView | undefined {
     const row = this.audit.getOpsRun(runId);
     return row ? this.view(row) : undefined;
+  }
+
+  /** 审计回看：按时间倒序列出最近的执行记录（含预设与自由命令）。 */
+  list(limit = 50): OpsRunView[] {
+    const safeLimited = Math.min(Math.max(Math.trunc(limit) || 50, 1), 200);
+    return this.audit.listOpsRuns(safeLimited).map((row) => this.view(row));
   }
 
   /** 测试或脚本可以等待某次执行结束；运行中的任务才会被等待。 */
@@ -544,24 +596,34 @@ export class CloudAssistService {
 
     for (const row of rows) {
       if (this.tasks.has(row.run_id)) continue;
-      const spec = OPS_COMMANDS[row.command_id as OpsCommandId];
       if (!client) {
         this.markInterrupted(row.run_id, "缺少阿里云凭据，无法继续查询云助手");
         continue;
       }
-      if (!spec) {
-        this.markInterrupted(row.run_id, "预设命令已不存在");
+      const preset = OPS_COMMANDS[row.command_id as OpsCommandId];
+      if (!preset && row.command_id !== FREE_COMMAND_ID) {
+        this.markInterrupted(row.run_id, "命令已不存在");
+        continue;
+      }
+      if (!row.command) {
+        this.markInterrupted(row.run_id, "审计记录缺少命令原文");
         continue;
       }
       if (!row.invoke_id) {
         this.markInterrupted(row.run_id, "进程重启时命令尚未提交到云助手");
         continue;
       }
-      const deadline = deadlineFor(row.started_at, spec.timeoutSeconds);
-      const task = this.pollExisting(row.run_id, spec, client, row.invoke_id, deadline)
-        .finally(() => {
-          this.tasks.delete(row.run_id);
-        });
+      const timeoutSeconds = timeoutFor(row.command_id);
+      const deadline = deadlineFor(row.started_at, timeoutSeconds);
+      const task = this.pollExisting(
+        row.run_id,
+        timeoutSeconds,
+        client,
+        row.invoke_id,
+        deadline,
+      ).finally(() => {
+        this.tasks.delete(row.run_id);
+      });
       this.tasks.set(row.run_id, task);
     }
   }
@@ -576,13 +638,13 @@ export class CloudAssistService {
 
   private async pollExisting(
     runId: string,
-    spec: OpsCommandSpec,
+    timeoutSeconds: number,
     client: EcsClient,
     invokeId: string,
     deadline: number,
   ): Promise<void> {
     try {
-      await this.poll(runId, spec, client, invokeId, deadline);
+      await this.poll(runId, timeoutSeconds, client, invokeId, deadline);
     } catch (error) {
       this.audit.updateOpsRun(runId, {
         status: "error",
@@ -599,8 +661,7 @@ export class CloudAssistService {
       Number.isFinite(started) && Number.isFinite(ended)
         ? Math.max(0, ended - started)
         : 0;
-    const spec = OPS_COMMANDS[row.command_id as OpsCommandId];
-    const timeoutSeconds = spec?.timeoutSeconds ?? 0;
+    const timeoutSeconds = timeoutFor(row.command_id);
     return {
       ...row,
       elapsed_ms: elapsed,
@@ -614,22 +675,20 @@ export class CloudAssistService {
 
   private async execute(
     runId: string,
-    spec: OpsCommandSpec,
+    command: string,
+    timeoutSeconds: number,
     client: EcsClient,
   ): Promise<void> {
     const row = this.audit.getOpsRun(runId);
     const deadline = deadlineFor(
       row?.started_at ?? this.now().toISOString(),
-      spec.timeoutSeconds,
+      timeoutSeconds,
     );
 
     try {
-      const invokeId = await client.runCommand(
-        spec.command,
-        spec.timeoutSeconds,
-      );
+      const invokeId = await client.runCommand(command, timeoutSeconds);
       this.audit.updateOpsRun(runId, { invoke_id: invokeId });
-      await this.poll(runId, spec, client, invokeId, deadline);
+      await this.poll(runId, timeoutSeconds, client, invokeId, deadline);
     } catch (error) {
       this.audit.updateOpsRun(runId, {
         status: "error",
@@ -641,7 +700,7 @@ export class CloudAssistService {
 
   private async poll(
     runId: string,
-    spec: OpsCommandSpec,
+    timeoutSeconds: number,
     client: EcsClient,
     invokeId: string,
     deadline: number,
@@ -673,7 +732,7 @@ export class CloudAssistService {
         this.audit.updateOpsRun(runId, {
           status: succeeded ? "success" : status === "timeout" ? "timeout" : "failed",
           exit_code: snapshot.exitCode,
-          output: truncateOutput(snapshot.output),
+          output: snapshot.output,
           error: succeeded ? null : describeInvocationFailure(snapshot),
           finished_at: snapshot.finishedAt ?? this.now().toISOString(),
         });
@@ -682,14 +741,14 @@ export class CloudAssistService {
 
       this.audit.updateOpsRun(runId, {
         status: "running",
-        output: truncateOutput(snapshot.output),
+        output: snapshot.output,
         error: null,
       });
 
       if (this.now().getTime() >= deadline) {
         this.audit.updateOpsRun(runId, {
           status: "timeout",
-          error: `命令在 ${spec.timeoutSeconds} 秒内未完成，服务端已停止等待（云助手最终状态 ${snapshot.status || "Unknown"}）`,
+          error: `命令在 ${timeoutSeconds} 秒内未完成，服务端已停止等待（云助手最终状态 ${snapshot.status || "Unknown"}）`,
           finished_at: this.now().toISOString(),
         });
         return;

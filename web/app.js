@@ -113,12 +113,18 @@
     opsView: $("#opsView"),
     opsActions: $("#opsActions"),
     opsRefresh: $("#opsRefresh"),
+    opsFreeForm: $("#opsFreeForm"),
+    opsFreeCommand: $("#opsFreeCommand"),
+    opsFreeSubmit: $("#opsFreeSubmit"),
     opsRun: $("#opsRun"),
     opsStatus: $("#opsStatus"),
     opsMeta: $("#opsMeta"),
     opsCommand: $("#opsCommand"),
     opsOutput: $("#opsOutput"),
     opsEmpty: $("#opsEmpty"),
+    opsCopy: $("#opsCopy"),
+    opsHistoryList: $("#opsHistoryList"),
+    opsHistoryRefresh: $("#opsHistoryRefresh"),
     fileView: $("#fileView"),
     fileDesc: $("#fileDesc"),
     fileList: $("#fileList"),
@@ -263,6 +269,7 @@
       timer: null,
       pollToken: 0,
       failures: 0,
+      history: [],
     },
     invitesActive: false,
     inviteStatus: "",
@@ -2262,8 +2269,8 @@
     running: "执行中",
     success: "成功",
     failed: "失败",
-    timeout: "超时",
-    error: "出错",
+    timeout: "失败（超时）",
+    error: "失败（出错）",
   };
   const OPS_COMMAND_LABELS = {
     deploy: "部署",
@@ -2271,6 +2278,7 @@
     status: "查看状态",
     logs: "最近日志",
     "purge-pending": "清理待删除",
+    free: "自由命令",
   };
   const OPS_TERMINAL = new Set(["success", "failed", "timeout", "error"]);
   const OPS_POLL_FIRST_DELAY_MS = 700;
@@ -2317,9 +2325,20 @@
     for (const button of els.opsActions.querySelectorAll("button[data-ops-command]")) {
       button.disabled = busy;
     }
+    if (els.opsFreeSubmit) els.opsFreeSubmit.disabled = busy;
+    if (els.opsFreeCommand) els.opsFreeCommand.disabled = busy;
   }
 
-  function opsDeadlineMs(run) {
+  function formatOpsTime(value) {
+    const date = new Date(value || "");
+    return Number.isFinite(date.getTime()) ? date.toLocaleString() : "—";
+  }
+
+  function opsCommandLabel(run) {
+    return OPS_COMMAND_LABELS[run?.command_id] || run?.command_id || "命令";
+  }
+
+  function opsWaitDeadline(run) {
     const fromServer = Date.parse(run?.deadline_at || "");
     if (Number.isFinite(fromServer)) return fromServer;
     const started = Date.parse(run?.started_at || "");
@@ -2328,6 +2347,24 @@
       return started + timeoutSeconds * 1000 + 30_000;
     }
     return Date.now() + 60_000;
+  }
+
+  function opsRunText(run) {
+    const exitCode =
+      run.exit_code === null || run.exit_code === undefined
+        ? "—"
+        : String(run.exit_code);
+    const body = run.error
+      ? `${run.error}${run.output ? `\n\n${run.output}` : ""}`
+      : run.output || "（暂无输出）";
+    return [
+      `命令：${run.command || ""}`,
+      `执行人：${run.actor_id || "—"}`,
+      `时间：${formatOpsTime(run.started_at)}`,
+      `退出码：${exitCode}`,
+      "",
+      body,
+    ].join("\n");
   }
 
   function renderOpsRun(run) {
@@ -2349,17 +2386,13 @@
     const elapsed = run.elapsed_ms >= 1000
       ? `${(run.elapsed_ms / 1000).toFixed(1)} 秒`
       : `${run.elapsed_ms || 0} 毫秒`;
-    const shortRun = run.run_id
-      ? ` · run ${run.run_id.replace(/^ops_/, "").slice(0, 8)}`
-      : "";
     els.opsMeta.textContent =
-      `${OPS_COMMAND_LABELS[run.command_id] || run.command_id} · ` +
-      `退出码 ${exitCode} · 耗时 ${elapsed}${shortRun}`;
+      `${opsCommandLabel(run)} · ${run.actor_id || "—"} · ` +
+      `${formatOpsTime(run.started_at)} · 退出码 ${exitCode} · 耗时 ${elapsed}`;
     els.opsCommand.textContent = run.command || "";
-    const output = run.error
+    els.opsOutput.textContent = run.error
       ? `${run.error}${run.output ? `\n\n${run.output}` : ""}`
       : run.output || "（暂无输出）";
-    els.opsOutput.textContent = output;
     setOpsBusy(run.status === "running");
   }
 
@@ -2377,7 +2410,7 @@
     state.ops.runId = runId;
     state.ops.failures = 0;
     const run = state.ops.run?.run_id === runId ? state.ops.run : null;
-    let deadline = opsDeadlineMs(run);
+    let deadline = opsWaitDeadline(run);
 
     const isCurrent = () =>
       state.ops.active &&
@@ -2434,11 +2467,12 @@
       }
       state.ops.failures = 0;
       state.ops.run = next;
-      deadline = opsDeadlineMs(next);
+      deadline = opsWaitDeadline(next);
       rememberOpsRunId(runId);
       renderOpsRun(next);
       if (OPS_TERMINAL.has(next.status)) {
         state.ops.timer = null;
+        void refreshOpsHistory();
         return;
       }
       if (Date.now() >= deadline + OPS_DEADLINE_BUFFER_MS) {
@@ -2485,8 +2519,7 @@
     }
   }
 
-  async function runOpsCommand(commandId) {
-    if (!commandId) return;
+  async function submitOpsRequest(path, body, label, commandText) {
     stopOpsPolling();
     const token = state.ops.pollToken;
     state.ops.runId = null;
@@ -2495,15 +2528,14 @@
     els.opsRun.hidden = false;
     els.opsStatus.dataset.state = "running";
     els.opsStatus.textContent = "提交中";
-    els.opsMeta.textContent =
-      `正在提交「${OPS_COMMAND_LABELS[commandId] || commandId}」…`;
-    els.opsCommand.textContent = "";
+    els.opsMeta.textContent = `正在提交「${label}」…`;
+    els.opsCommand.textContent = commandText || "";
     els.opsOutput.textContent = "";
     setOpsBusy(true);
     try {
-      const payload = await api("/api/ops/run", {
+      const payload = await api(path, {
         method: "POST",
-        body: { id: commandId },
+        body,
         timeoutMs: OPS_REQUEST_TIMEOUT_MS,
       });
       if (!state.ops.active || state.ops.pollToken !== token) return;
@@ -2516,21 +2548,100 @@
       state.ops.run = run;
       rememberOpsRunId(run.run_id);
       renderOpsRun(run);
+      void refreshOpsHistory();
       pollOpsRun(run.run_id);
     } catch (error) {
       if (!state.ops.active || state.ops.pollToken !== token) return;
       setOpsBusy(false);
       if (error.status === 401) return;
       els.opsStatus.dataset.state = "error";
-      els.opsStatus.textContent = "提交失败";
+      els.opsStatus.textContent = "失败";
       els.opsMeta.textContent = error.status
         ? `命令没有提交成功（HTTP ${error.status}）`
         : "命令没有提交成功";
       const hint = error.status === 0
-        ? "\n\n如果总线正在重启，等几秒后重新点击即可；不要连续重复提交。"
+        ? "\n\n如果总线正在重启，等几秒后重新提交即可；不要连续重复提交。"
         : "";
       els.opsOutput.textContent = `${error.message || "未知错误"}${hint}`;
     }
+  }
+
+  function runOpsCommand(commandId) {
+    if (!commandId) return Promise.resolve();
+    return submitOpsRequest(
+      "/api/ops/run",
+      { id: commandId },
+      OPS_COMMAND_LABELS[commandId] || commandId,
+      "",
+    );
+  }
+
+  function runOpsFreeCommand() {
+    const command = els.opsFreeCommand.value;
+    if (!command.trim()) {
+      toast("请输入要执行的命令");
+      els.opsFreeCommand.focus();
+      return Promise.resolve();
+    }
+    return submitOpsRequest("/api/ops/command", { command }, "自由命令", command);
+  }
+
+  function renderOpsHistory() {
+    els.opsHistoryList.replaceChildren();
+    if (state.ops.history.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "ops-history-empty";
+      empty.textContent = "还没有执行记录。";
+      els.opsHistoryList.append(empty);
+      return;
+    }
+    for (const run of state.ops.history) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "ops-history-row";
+      row.dataset.runId = run.run_id;
+      row.dataset.state = run.status;
+
+      const title = document.createElement("span");
+      title.className = "ops-history-title";
+      title.textContent =
+        `${opsCommandLabel(run)} · ${OPS_STATUS_LABELS[run.status] || run.status}`;
+      const meta = document.createElement("span");
+      meta.className = "ops-history-meta";
+      const exitCode =
+        run.exit_code === null || run.exit_code === undefined
+          ? "—"
+          : String(run.exit_code);
+      meta.textContent =
+        `${run.actor_id || "—"} · ${formatOpsTime(run.started_at)} · 退出码 ${exitCode}`;
+      const preview = document.createElement("code");
+      preview.className = "ops-history-command";
+      const firstLine = (run.command || "").split("\n")[0];
+      preview.textContent = firstLine || "（空命令）";
+      row.append(title, meta, preview);
+      els.opsHistoryList.append(row);
+    }
+  }
+
+  async function refreshOpsHistory() {
+    if (!state.ops.active) return;
+    try {
+      const payload = await api("/api/ops/runs?limit=50", {
+        timeoutMs: OPS_REQUEST_TIMEOUT_MS,
+      });
+      if (!state.ops.active) return;
+      state.ops.history = Array.isArray(payload?.runs) ? payload.runs : [];
+      renderOpsHistory();
+    } catch (error) {
+      if (error.status === 401) return;
+      els.opsHistoryList.textContent =
+        `加载执行记录失败：${error.message || "未知错误"}`;
+    }
+  }
+
+  function copyOpsRun() {
+    if (!state.ops.run) return Promise.resolve(false);
+    return copyText(opsRunText(state.ops.run), "命令与输出已复制");
   }
 
   async function showOpsView() {
@@ -2554,8 +2665,9 @@
     els.loadMore.hidden = true;
     els.roomMembersBtn.hidden = true;
     els.roomTitle.textContent = "服务器助理";
-    els.roomMeta.textContent = "阿里云云助手 · 只读协助与预设命令";
+    els.roomMeta.textContent = "阿里云云助手 · 预设与自由命令 · 全量审计";
     setConnection("idle", "服务器助理");
+    void refreshOpsHistory();
     if (state.ops.run) {
       renderOpsRun(state.ops.run);
       if (state.ops.run.status === "running") pollOpsRun(state.ops.run.run_id);
@@ -3372,12 +3484,31 @@
   els.opsActions.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-ops-command]");
     if (!button || button.disabled) return;
+    // 预设按钮与自由命令一致：点击就提交，不弹确认。
     void runOpsCommand(button.dataset.opsCommand);
+  });
+  els.opsFreeForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void runOpsFreeCommand();
+  });
+  els.opsFreeCommand.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      void runOpsFreeCommand();
+    }
+  });
+  els.opsCopy.addEventListener("click", () => void copyOpsRun());
+  els.opsHistoryRefresh.addEventListener("click", () => void refreshOpsHistory());
+  els.opsHistoryList.addEventListener("click", (event) => {
+    const row = event.target.closest("button[data-run-id]");
+    if (!row) return;
+    void refreshOpsRun(row.dataset.runId);
   });
   els.opsRefresh.addEventListener("click", () => {
     const runId = state.ops.run?.run_id || state.ops.runId || restoreOpsRunId();
     if (runId) void refreshOpsRun(runId);
     else renderOpsRun(null);
+    void refreshOpsHistory();
   });
   els.inviteRefresh.addEventListener("click", () => {
     void Promise.all([refreshContacts(), refreshInvites()]).then(() => {

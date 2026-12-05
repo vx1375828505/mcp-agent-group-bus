@@ -49,7 +49,7 @@
           <span class="nav-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4zM9 12l2 2 4-4"/></svg>
           </span>
-          <span class="nav-text"><strong>服务器助理</strong><span>云助手 · 只读协助</span></span>
+          <span class="nav-text"><strong>服务器助理</strong><span>云助手 · 预设与自由命令</span></span>
         </button>
         <button class="admin-nav-item" id="navFiles" type="button">
           <span class="nav-icon" aria-hidden="true">
@@ -219,10 +219,11 @@
           <button class="btn ghost" id="opsRefresh" type="button">刷新状态</button>
         </div>
         <p class="board-desc">
-          通过阿里云云助手在固定实例上执行预设命令；前端只能选择命令，不能自定义命令内容。
-          预设命令只能由人类在这里点击触发，AI 不能调用相关接口。日常协助只做只读查询
-          （状态、日志、健康检查、磁盘与挂载），不修改系统配置、不删除文件、不自行部署或推送、不改动挂载与权限。
-          每次执行都会写一条审计记录（谁、何时、哪个命令、退出码）。
+          通过阿里云云助手在固定实例上执行命令，全部以 root 运行。预设命令只能由人类点击触发；
+          也可以在下面输入任意 shell 命令，前端原样提交，不做白名单或前缀过滤。
+          预设按钮与自由命令行为一致：点击或提交后立即执行，不再弹任何确认。
+          AI 不能调用相关接口。每次执行都会写一条审计记录（谁、何时、命令原文、退出码、完整输出），
+          下方执行记录可回看。
         </p>
         <div class="ops-actions" id="opsActions">
           <button class="btn primary" type="button" data-ops-command="deploy">部署</button>
@@ -231,15 +232,32 @@
           <button class="btn ghost" type="button" data-ops-command="logs">最近日志</button>
           <button class="btn danger" type="button" data-ops-command="purge-pending">清理待删除</button>
         </div>
+        <form class="ops-free" id="opsFreeForm">
+          <label class="ops-free-label" for="opsFreeCommand">自由命令（root）</label>
+          <textarea class="ops-free-input" id="opsFreeCommand" rows="3" spellcheck="false"
+            placeholder="输入任意 shell 命令，例如：uptime && df -h"></textarea>
+          <div class="ops-free-actions">
+            <span class="ops-free-hint" id="opsFreeHint">Ctrl / ⌘ + Enter 执行；所有命令都会留下审计记录。</span>
+            <button class="btn primary" id="opsFreeSubmit" type="submit">执行命令</button>
+          </div>
+        </form>
         <div class="ops-run" id="opsRun" hidden>
           <div class="ops-run-head">
             <span class="ops-status" id="opsStatus">执行中</span>
             <span class="ops-meta" id="opsMeta"></span>
+            <button class="btn ghost ops-copy" id="opsCopy" type="button">复制</button>
           </div>
           <code class="ops-command" id="opsCommand"></code>
           <pre class="ops-output" id="opsOutput"></pre>
         </div>
-        <p class="ops-empty" id="opsEmpty">选择上面的命令开始。</p>
+        <p class="ops-empty" id="opsEmpty">点击预设命令，或输入自由命令开始。</p>
+        <section class="ops-history" aria-label="执行记录">
+          <div class="ops-history-head">
+            <strong>执行记录</strong>
+            <button class="btn ghost" id="opsHistoryRefresh" type="button">刷新记录</button>
+          </div>
+          <div class="ops-history-list" id="opsHistoryList"></div>
+        </section>
       </section>
 
       <div class="new-pill" id="newPill" hidden>

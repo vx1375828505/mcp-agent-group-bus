@@ -277,6 +277,8 @@ export interface OpsAuditStore {
   getOpsRun(runId: string): OpsRunRecord | undefined;
   /** 进程重启后用于恢复中断的执行轮询。 */
   listRunningOpsRuns(): OpsRunRecord[];
+  /** 审计回看：按时间倒序取最近的执行记录。 */
+  listOpsRuns(limit: number): OpsRunRecord[];
 }
 
 export type BoardPostKind = "note" | "task";

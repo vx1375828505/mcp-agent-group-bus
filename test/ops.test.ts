@@ -5,6 +5,8 @@ import type { Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   CloudAssistService,
+  FREE_COMMAND_ID,
+  MAX_FREE_COMMAND_BYTES,
   OPS_COMMANDS,
   createAliyunEcsClient,
   readAliyunCredentials,
@@ -240,7 +242,11 @@ describe("云助手客户端", () => {
     const runUrl = new URL(urls[0]);
     expect(runUrl.searchParams.get("InstanceId.1")).toBe(CREDS_ENV.ALIYUN_INSTANCE_ID);
     expect(runUrl.searchParams.get("Type")).toBe("RunShellScript");
-    expect(runUrl.searchParams.get("CommandContent")).toBe("echo hello");
+    // 命令原文只以 base64 传输，避免特殊字符参与 URL/签名拼接。
+    expect(runUrl.searchParams.get("CommandContent")).toBe(
+      Buffer.from("echo hello", "utf8").toString("base64"),
+    );
+    expect(runUrl.searchParams.get("ContentEncoding")).toBe("Base64");
     expect(runUrl.searchParams.get("Timeout")).toBe("30");
     expect(runUrl.searchParams.get("RegionId")).toBe("cn-shanghai");
     expect(runUrl.searchParams.get("Signature")).toBeTruthy();
@@ -249,6 +255,40 @@ describe("云助手客户端", () => {
     expect(snapshot.status).toBe("Success");
     expect(snapshot.exitCode).toBe(0);
     expect(snapshot.output).toBe("hello\n");
+  });
+
+  it("带引号、换行、$() 的命令按原字节 base64 传输，不经过 shell 拼接", async () => {
+    let captured = "";
+    const fetchImpl: FetchLike = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.searchParams.get("Action") === "RunCommand") {
+        captured = parsed.searchParams.get("CommandContent") || "";
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ InvokeId: "inv-special" }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ Invocation: { Results: { InvocationResult: [] } } }),
+      };
+    };
+    const command = `printf '%s\\n' "a b" 'c'\n$(echo sub) \`id\``;
+    const client = createAliyunEcsClient(
+      {
+        accessKeyId: CREDS_ENV.ALIYUN_ACCESS_KEY_ID!,
+        accessKeySecret: CREDS_ENV.ALIYUN_ACCESS_KEY_SECRET!,
+        regionId: CREDS_ENV.ALIYUN_REGION_ID!,
+        instanceId: CREDS_ENV.ALIYUN_INSTANCE_ID!,
+      },
+      { fetch: fetchImpl, now: () => new Date("2026-01-01T00:00:00Z") },
+    );
+
+    await client.runCommand(command, 30);
+    expect(captured).toBe(Buffer.from(command, "utf8").toString("base64"));
+    expect(Buffer.from(captured, "base64").toString("utf8")).toBe(command);
   });
 });
 
@@ -450,10 +490,122 @@ describe("CloudAssistService", () => {
     expect(run.status).toBe("success");
     expect(calls).toBe(3);
   });
+
+  it("自由命令原样执行，审计记录命令原文、执行人、退出码与完整输出", async () => {
+    const captured: Array<{ command: string; timeout: number }> = [];
+    const bigOutput = "x".repeat(70 * 1024);
+    const client: EcsClient = {
+      async runCommand(command, timeoutSeconds) {
+        captured.push({ command, timeout: timeoutSeconds });
+        return "inv-free";
+      },
+      async describeInvocationResults() {
+        return {
+          status: "Finished",
+          exitCode: 0,
+          output: bigOutput,
+          finishedAt: new Date().toISOString(),
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const command = `set -e\nprintf '%s\\n' "hello world" 'a b'\nls -la /tmp`;
+    const started = cloud.startFree(HUMAN_AGENT, command);
+    expect(started.command_id).toBe(FREE_COMMAND_ID);
+    expect(started.command).toBe(command);
+    expect(started.actor_id).toBe("human");
+    expect(started.status).toBe("running");
+
+    await cloud.waitFor(started.run_id);
+    const run = cloud.get(started.run_id)!;
+    expect(captured).toEqual([{ command, timeout: 600 }]);
+    expect(run.status).toBe("success");
+    expect(run.exit_code).toBe(0);
+    expect(run.command).toBe(command);
+    expect(run.actor_id).toBe("human");
+    expect(run.actor_kind).toBe("human");
+    expect(run.output).toBe(bigOutput);
+    expect(run.error).toBeNull();
+    expect(run.started_at).toBeTruthy();
+  });
+
+  it("自由命令不做白名单或前缀过滤，rm 也会直接提交", async () => {
+    const commands: string[] = [];
+    const client: EcsClient = {
+      async runCommand(command) {
+        commands.push(command);
+        return "inv-rm";
+      },
+      async describeInvocationResults() {
+        return {
+          status: "Finished",
+          exitCode: 0,
+          output: "",
+          finishedAt: new Date().toISOString(),
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const command = "rm -f /tmp/bus-free-command-test";
+    const started = cloud.startFree(HUMAN_AGENT, command);
+    await cloud.waitFor(started.run_id);
+    expect(commands).toEqual([command]);
+    expect(cloud.get(started.run_id)!.status).toBe("success");
+  });
+
+  it("自由命令为空或超过长度上限时拒绝，且不写审计", () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: successClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    expect(() => cloud.startFree(HUMAN_AGENT, "   \n")).toThrowError(BusError);
+    expect(() =>
+      cloud.startFree(HUMAN_AGENT, "a".repeat(MAX_FREE_COMMAND_BYTES + 1)),
+    ).toThrowError(/命令过长/);
+    const rows = store!.raw.prepare("SELECT COUNT(*) AS count FROM ops_runs").get() as {
+      count: number;
+    };
+    expect(rows.count).toBe(0);
+  });
+
+  it("审计列表按时间倒序返回预设与自由命令", async () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const first = cloud.start(HUMAN_AGENT, "status");
+    await cloud.waitFor(first.run_id);
+    const second = cloud.startFree(HUMAN_AGENT, "echo free");
+    await cloud.waitFor(second.run_id);
+
+    const runs = cloud.list(50);
+    expect(runs.length).toBeGreaterThanOrEqual(2);
+    expect(runs[0].run_id).toBe(second.run_id);
+    expect(runs[0].command_id).toBe(FREE_COMMAND_ID);
+    expect(runs.some((run) => run.run_id === first.run_id)).toBe(true);
+  });
 });
 
 describe("HTTP 运维接口", () => {
-  it("agent 调用执行与查询都返回 403", async () => {
+  it("agent 调用预设、自由命令与审计查询都返回 403", async () => {
     const cloud = new CloudAssistService({
       audit: store!,
       env: CREDS_ENV,
@@ -470,10 +622,22 @@ describe("HTTP 运维接口", () => {
     });
     expect(runResponse.status).toBe(403);
 
+    const freeResponse = await fetch(`${baseUrl}/api/ops/command`, {
+      method: "POST",
+      headers: { ...bearer(agentA.token), "content-type": "application/json" },
+      body: JSON.stringify({ command: "id" }),
+    });
+    expect(freeResponse.status).toBe(403);
+
     const readResponse = await fetch(`${baseUrl}/api/ops/runs/ops_anything`, {
       headers: bearer(agentA.token),
     });
     expect(readResponse.status).toBe(403);
+
+    const listResponse = await fetch(`${baseUrl}/api/ops/runs`, {
+      headers: bearer(agentA.token),
+    });
+    expect(listResponse.status).toBe(403);
 
     const rows = store!.raw.prepare("SELECT COUNT(*) AS count FROM ops_runs").get() as {
       count: number;
@@ -580,5 +744,77 @@ describe("HTTP 运维接口", () => {
 
     const missing = await fetch(`${baseUrl}/api/ops/runs/ops_not_found`);
     expect(missing.status).toBe(404);
+  });
+
+  it("human 可提交自由命令，并通过审计列表回看完整命令与输出", async () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: successClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    await startServer(cloud);
+
+    const command = `printf '%s\\n' "hello world"\necho $HOME`;
+    const started = await fetch(`${baseUrl}/api/ops/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command }),
+    });
+    expect(started.status).toBe(202);
+    const startedPayload = (await started.json()) as {
+      run: { run_id: string; command_id: string; command: string; actor_id: string };
+    };
+    expect(startedPayload.run.command_id).toBe(FREE_COMMAND_ID);
+    expect(startedPayload.run.command).toBe(command);
+    expect(startedPayload.run.actor_id).toBe("human");
+
+    await cloud.waitFor(startedPayload.run.run_id);
+
+    const list = await fetch(`${baseUrl}/api/ops/runs?limit=10`);
+    expect(list.status).toBe(200);
+    const listPayload = (await list.json()) as {
+      runs: Array<{
+        run_id: string;
+        command: string;
+        status: string;
+        exit_code: number;
+        output: string;
+      }>;
+    };
+    const current = listPayload.runs.find(
+      (run) => run.run_id === startedPayload.run.run_id,
+    );
+    expect(current).toBeTruthy();
+    expect(current!.command).toBe(command);
+    expect(current!.status).toBe("success");
+    expect(current!.exit_code).toBe(0);
+    expect(current!.output).toBe("deployed ok\n");
+  });
+
+  it("自由命令 body 只接受 command 字段", async () => {
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: successClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    await startServer(cloud);
+
+    const missing = await fetch(`${baseUrl}/api/ops/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(missing.status).toBe(400);
+
+    const extra = await fetch(`${baseUrl}/api/ops/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command: "id", timeout: 1 }),
+    });
+    expect(extra.status).toBe(400);
   });
 });

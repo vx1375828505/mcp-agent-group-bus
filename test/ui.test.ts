@@ -212,7 +212,7 @@ afterEach(async () => {
 });
 
 describe("web page", () => {
-  it("serves the page and its native assets under 200 KB uncompressed", async () => {
+  it("serves the page and its native assets under 220 KB uncompressed", async () => {
     const page = await api("/");
     expect(page.status).toBe(200);
     expect(page.headers.get("content-type")).toContain("text/html");
@@ -227,7 +227,52 @@ describe("web page", () => {
     const total = Buffer.byteLength(pageText) +
       Buffer.byteLength(await css.text()) +
       Buffer.byteLength(await js.text());
-    expect(total).toBeLessThan(200 * 1024);
+    expect(total).toBeLessThan(220 * 1024);
+  });
+
+  it("ships the free-form ops command, copy and audit history entry points", async () => {
+    const html = await (await api("/")).text();
+    for (const id of [
+      "opsFreeForm",
+      "opsFreeCommand",
+      "opsFreeSubmit",
+      "opsCopy",
+      "opsHistoryList",
+      "opsHistoryRefresh",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain("自由命令（root）");
+    expect(html).toContain("执行记录");
+
+    const script = await (await api("/ui/app.js")).text();
+    for (const token of [
+      "/api/ops/command",
+      "/api/ops/runs?limit=50",
+      "runOpsFreeCommand",
+      "copyOpsRun",
+      "opsRunText",
+    ]) {
+      expect(script).toContain(token);
+    }
+
+    const css = await (await api("/ui/style.css")).text();
+    expect(css).toContain(".ops-free-input");
+    expect(css).toContain(".ops-history-row");
+  });
+
+  it("submits preset ops commands directly without a confirmation dialog", async () => {
+    const script = await (await api("/ui/app.js")).text();
+    const start = script.indexOf('els.opsActions.addEventListener');
+    const end = script.indexOf('els.opsFreeForm.addEventListener');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const handler = script.slice(start, end);
+    expect(handler).toContain("runOpsCommand(button.dataset.opsCommand)");
+    expect(handler).not.toContain("confirm");
+
+    const html = await (await api("/")).text();
+    expect(html).toContain("点击或提交后立即执行，不再弹任何确认");
   });
 
   it("keeps a single copy entry in the add-agent card", async () => {

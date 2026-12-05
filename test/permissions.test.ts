@@ -73,6 +73,15 @@ const AGENT_DENIED_CASES: DeniedCase[] = [
   { name: "会话回档", method: "POST", path: () => "/api/rooms/perm-room/restore" },
   { name: "查看已删除会话", method: "GET", path: () => "/api/rooms/deleted" },
   { name: "查看推送统计", method: "GET", path: () => "/api/push-stats" },
+  { name: "执行预设运维命令", method: "POST", path: () => "/api/ops/run", body: () => ({ id: "status" }) },
+  {
+    name: "执行自由运维命令",
+    method: "POST",
+    path: () => "/api/ops/command",
+    body: () => ({ command: "id" }),
+  },
+  { name: "查看运维审计记录", method: "GET", path: () => "/api/ops/runs" },
+  { name: "查看单次运维记录", method: "GET", path: () => "/api/ops/runs/ops_anything" },
   { name: "查看待推送分支", method: "GET", path: () => "/api/files/pending" },
   { name: "查看分支差异", method: "GET", path: () => "/api/files/diff?branch=feature/agent-a/work" },
   {
@@ -335,6 +344,7 @@ describe("pending 接入码", () => {
     { name: "读留言板", method: "GET", path: "/api/board" },
     { name: "读成员", method: "GET", path: "/api/contacts" },
     { name: "读附件", method: "GET", path: "/api/attachments/att_missing" },
+    { name: "查看运维审计记录", method: "GET", path: "/api/ops/runs" },
   ];
 
   it.each(pendingCases)("$name 返回 403", async (testCase) => {
@@ -356,6 +366,19 @@ describe("pending 接入码", () => {
     });
     expect(response.status).toBe(403);
     expect(snapshot()).toBe(before);
+  });
+
+  it("执行自由运维命令返回 403 且不落审计", async () => {
+    const response = await fetch(`${baseUrl}/api/ops/command`, {
+      method: "POST",
+      headers: { ...bearer(pendingToken), "content-type": "application/json" },
+      body: JSON.stringify({ command: "id" }),
+    });
+    expect(response.status).toBe(403);
+    const rows = store!.raw.prepare("SELECT COUNT(*) AS count FROM ops_runs").get() as {
+      count: number;
+    };
+    expect(rows.count).toBe(0);
   });
 
   it("MCP 入口返回 403", async () => {
