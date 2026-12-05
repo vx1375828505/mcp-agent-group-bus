@@ -119,21 +119,9 @@ export type BoardRow = {
   description: string;
   created_by: string;
   created_at: string;
-  archived_at: string | null;
 };
 
 export type BoardSummaryRow = BoardRow & { post_count: number };
-
-export type BoardDeletionRow = {
-  board_id: string;
-  deleted_at: string;
-  deleted_by: string;
-};
-
-export type DeletedBoardRow = BoardSummaryRow & {
-  deleted_at: string;
-  deleted_by: string;
-};
 
 export type BoardCategoryRow = {
   slug: string;
@@ -308,16 +296,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_boards_name
 CREATE INDEX IF NOT EXISTS idx_boards_created
   ON boards (created_at);
 
--- 项目（留言板）软删除：只标记待清理，不动帖子；文件模块按 project 整体标记待删除。
-CREATE TABLE IF NOT EXISTS board_deletions (
-  board_id   TEXT PRIMARY KEY,
-  deleted_at TEXT NOT NULL,
-  deleted_by TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_board_deletions_at
-  ON board_deletions (deleted_at);
-
 -- 板块只是板内分类标签，不是权限门禁。
 CREATE TABLE IF NOT EXISTS board_categories (
   slug       TEXT PRIMARY KEY,
@@ -455,6 +433,25 @@ function seedBoardDefaults(db: Database.Database): void {
   }
 }
 
+/**
+ * 旧库迁移：项目板生命周期已改为物理删除。
+ * - 旧 `board_deletions` 里标记待清理的板连同帖子一并物理删除，名字立即释放；
+ * - 归档状态不再使用，统一清空，避免板藏在列表之外仍占用名字；
+ * - 最后删除遗留的 `board_deletions` 表。
+ */
+function migrateBoardLifecycle(db: Database.Database): void {
+  db.exec("UPDATE boards SET archived_at = NULL WHERE archived_at IS NOT NULL");
+  const legacy = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'board_deletions'")
+    .get() as { name: string } | undefined;
+  if (!legacy) return;
+  const transaction = db.transaction(() => {
+    db.prepare("DELETE FROM boards WHERE id IN (SELECT board_id FROM board_deletions)").run();
+    db.exec("DROP TABLE board_deletions");
+  });
+  transaction();
+}
+
 export function openDatabase(filePath: string): Database.Database {
   if (filePath !== ":memory:") {
     mkdirSync(dirname(filePath), { recursive: true });
@@ -465,6 +462,7 @@ export function openDatabase(filePath: string): Database.Database {
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA);
+  migrateBoardLifecycle(db);
   seedBoardDefaults(db);
   return db;
 }
@@ -1156,62 +1154,15 @@ export class MessageStore {
 
   // ---------------------------------------------------------------- board
 
-  listBoards(includeArchived = false, includeDeleted = false): BoardSummaryRow[] {
-    const conditions: string[] = [];
-    if (!includeArchived) conditions.push("b.archived_at IS NULL");
-    if (!includeDeleted) {
-      conditions.push(
-        "NOT EXISTS (SELECT 1 FROM board_deletions d WHERE d.board_id = b.id)",
-      );
-    }
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  listBoards(): BoardSummaryRow[] {
     return this.db
       .prepare(
         `SELECT b.*,
                 (SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id) AS post_count
            FROM boards b
-           ${where}
           ORDER BY b.rowid ASC`,
       )
       .all() as BoardSummaryRow[];
-  }
-
-  listDeletedBoards(): DeletedBoardRow[] {
-    return this.db
-      .prepare(
-        `SELECT b.*,
-                d.deleted_at,
-                d.deleted_by,
-                (SELECT COUNT(*) FROM board_posts p WHERE p.board_id = b.id) AS post_count
-           FROM board_deletions d
-           JOIN boards b ON b.id = d.board_id
-          ORDER BY d.deleted_at DESC, b.id ASC`,
-      )
-      .all() as DeletedBoardRow[];
-  }
-
-  isBoardDeleted(id: string): boolean {
-    const row = this.db
-      .prepare("SELECT 1 AS present FROM board_deletions WHERE board_id = ?")
-      .get(id) as { present: number } | undefined;
-    return row !== undefined;
-  }
-
-  /** 软删除项目：重复删除不会重置第一次的删除时间。 */
-  markBoardDeleted(id: string, deletedBy: string, deletedAt: string): BoardDeletionRow {
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO board_deletions (board_id, deleted_at, deleted_by)
-         VALUES (?, ?, ?)`,
-      )
-      .run(id, deletedAt, deletedBy);
-    return this.db
-      .prepare("SELECT * FROM board_deletions WHERE board_id = ?")
-      .get(id) as BoardDeletionRow;
-  }
-
-  clearBoardDeleted(id: string): boolean {
-    return this.db.prepare("DELETE FROM board_deletions WHERE board_id = ?").run(id).changes > 0;
   }
 
   getBoard(id: string): BoardRow | undefined {
@@ -1222,7 +1173,7 @@ export class MessageStore {
     return this.db.prepare("SELECT * FROM boards WHERE name = ?").get(name) as BoardRow | undefined;
   }
 
-  insertBoard(row: Omit<BoardRow, "archived_at">): void {
+  insertBoard(row: BoardRow): void {
     this.db
       .prepare(
         `INSERT INTO boards (id, name, description, created_by, created_at)
@@ -1239,14 +1190,9 @@ export class MessageStore {
       .run(patch.name ?? current.name, patch.description ?? current.description, id);
   }
 
-  archiveBoard(id: string, now: string): void {
-    this.db
-      .prepare("UPDATE boards SET archived_at = COALESCE(archived_at, ?) WHERE id = ?")
-      .run(now, id);
-  }
-
-  unarchiveBoard(id: string): void {
-    this.db.prepare("UPDATE boards SET archived_at = NULL WHERE id = ?").run(id);
+  /** 物理删除项目板；帖子由外键 ON DELETE CASCADE 一并删除。 */
+  deleteBoard(id: string): boolean {
+    return this.db.prepare("DELETE FROM boards WHERE id = ?").run(id).changes > 0;
   }
 
   listBoardCategories(): BoardCategoryRow[] {

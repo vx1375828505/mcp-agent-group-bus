@@ -165,7 +165,7 @@ describe("session records and soft delete", () => {
   });
 });
 
-describe("project soft delete and restore", () => {
+describe("project physical delete", () => {
   let dir: string;
   let store: MessageStore;
   let service: MessageService;
@@ -186,30 +186,26 @@ describe("project soft delete and restore", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("marks a board deleted without removing posts, then restores it", () => {
+  it("physically deletes a board and its posts, then frees the name", () => {
     const board = service.createBoard(HUMAN_AGENT, { name: "项目甲" });
-    service.createBoardPost(agentA, { board: board.id, title: "保留的帖子", body: "正文" });
+    service.createBoardPost(agentA, { board: board.id, title: "一起删掉的帖子", body: "正文" });
 
     const deleted = service.deleteBoard(HUMAN_AGENT, board.id);
-    expect(deleted.deleted).toBe(true);
-    expect(deleted.deleted_by).toBe("human");
+    expect(deleted).toMatchObject({ id: board.id, deleted: true });
     expect(service.listBoards().some((item) => item.id === board.id)).toBe(false);
-    expect(service.listDeletedBoards().map((item) => item.id)).toContain(board.id);
-    expect(store.countBoardPosts(board.id)).toBe(1);
+    expect(store.getBoard(board.id)).toBeUndefined();
+    expect(store.countBoardPosts(board.id)).toBe(0);
     expect(captureError(() => service.createBoardPost(agentA, { board: board.id, title: "x" })).code)
       .toBe("NOT_FOUND");
 
-    const restored = service.restoreBoard(HUMAN_AGENT, board.id);
-    expect(restored.deleted).toBe(false);
-    expect(service.listBoards().some((item) => item.id === board.id)).toBe(true);
-    expect(service.listDeletedBoards().some((item) => item.id === board.id)).toBe(false);
-    expect(service.listBoardPosts(agentA, { board: board.id }).posts).toHaveLength(1);
+    const reused = service.createBoard(HUMAN_AGENT, { name: "项目甲" });
+    expect(reused.id).not.toBe(board.id);
   });
 
-  it("only lets humans delete or restore a project", () => {
+  it("only lets humans delete a project", () => {
     const board = service.createBoard(HUMAN_AGENT, { name: "项目乙" });
     expect(captureError(() => service.deleteBoard(agentA, board.id)).code).toBe("FORBIDDEN");
-    expect(captureError(() => service.restoreBoard(agentA, board.id)).code).toBe("FORBIDDEN");
+    expect(store.getBoard(board.id)).toBeDefined();
   });
 });
 
@@ -267,7 +263,7 @@ describe("file module project folders", () => {
     expect((escape as BusError).code).toBe("INVALID_ARGUMENT");
   });
 
-  it("marks and restores a project's files without deleting them", async () => {
+  it("physically removes a project's files and prunes orphan directories", async () => {
     for (const name of ["a.md", "b.md"]) {
       await files.upload(agentA, {
         project: "brd_default",
@@ -276,14 +272,20 @@ describe("file module project folders", () => {
         data: Buffer.from(name),
       });
     }
+    await files.upload(agentA, {
+      project: "brd_orphan",
+      path: "",
+      filename: "c.md",
+      data: Buffer.from("c"),
+    });
 
-    const marked = files.markProjectPendingDelete("brd_default", "human");
-    expect(marked.pending_delete).toBe(true);
-    expect(Object.keys(marked.files).sort()).toEqual(["a.md", "b.md"]);
+    expect(files.deleteProject("brd_default")).toBe(true);
+    expect(existsSync(join(dir, "files", "brd_default"))).toBe(false);
+    expect(files.deleteProject("brd_default")).toBe(false);
 
-    const restored = files.restoreProject("brd_default");
-    expect(restored.pending_delete).toBe(false);
-    expect(files.read("brd_default", { path: "a.md" }).content).toBe("a.md");
+    const removed = files.pruneOrphans(["brd_default"]);
+    expect(removed).toEqual(["brd_orphan"]);
+    expect(existsSync(join(dir, "files", "brd_orphan"))).toBe(false);
   });
 });
 
@@ -388,10 +390,11 @@ describe("human-only deletion endpoints", () => {
     expect(store.countRoomMessages("lifecycle-room")).toBe(0);
   });
 
-  it("requires confirmation, rejects agents, and marks project files pending delete", async () => {
+  it("requires confirmation, rejects agents, and physically deletes project files", async () => {
     const created = await postJson("/api/boards", { name: "带文件的项目" });
     expect(created.status).toBe(201);
     const board = ((await created.json()) as { board: { id: string } }).board;
+    service.createBoardPost(HUMAN_AGENT, { board: board.id, title: "一起删的帖子" });
 
     await files.upload(agentA, {
       project: board.id,
@@ -399,6 +402,7 @@ describe("human-only deletion endpoints", () => {
       filename: "report.md",
       data: Buffer.from("project file\n"),
     });
+    expect(existsSync(join(dir, "files", board.id, "report.md"))).toBe(true);
 
     const noConfirm = await postJson(`/api/boards/${board.id}/delete`, {});
     expect(noConfirm.status).toBe(400);
@@ -413,20 +417,13 @@ describe("human-only deletion endpoints", () => {
 
     const deleted = await postJson(`/api/boards/${board.id}/delete`, { confirm: true });
     expect(deleted.status).toBe(200);
-    expect(service.listDeletedBoards().some((item) => item.id === board.id)).toBe(true);
-    expect(files.projectStatus(board.id)).toMatchObject({
-      pending_delete: true,
-      deleted_by: "human",
-    });
+    expect(service.listBoards().some((item) => item.id === board.id)).toBe(false);
+    expect(store.getBoard(board.id)).toBeUndefined();
+    expect(store.countBoardPosts(board.id)).toBe(0);
+    expect(existsSync(join(dir, "files", board.id))).toBe(false);
 
-    const listed = await api("/api/boards/deleted");
-    expect(listed.status).toBe(200);
-    const listedBody = (await listed.json()) as { boards: Array<{ id: string }> };
-    expect(listedBody.boards.some((item) => item.id === board.id)).toBe(true);
-
-    const restored = await postJson(`/api/boards/${board.id}/restore`, {});
-    expect(restored.status).toBe(200);
-    expect(files.projectStatus(board.id).pending_delete).toBe(false);
-    expect(service.listBoards().some((item) => item.id === board.id)).toBe(true);
+    // 名字随物理删除释放，可以重新创建同名项目。
+    const recreated = await postJson("/api/boards", { name: "带文件的项目" });
+    expect(recreated.status).toBe(201);
   });
 });

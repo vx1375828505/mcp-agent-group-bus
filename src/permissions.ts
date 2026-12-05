@@ -43,7 +43,6 @@ export type Capability =
   | "project.create"
   | "project.manage"
   | "project.delete"
-  | "project.restore"
   // 接入码
   | "invite.list"
   | "invite.create"
@@ -93,7 +92,6 @@ export const PERMISSION_MATRIX: Record<Capability, PermissionRow> = {
   "project.create": { human: true, agent: false, pending: false },
   "project.manage": { human: true, agent: false, pending: false },
   "project.delete": { human: true, agent: false, pending: false },
-  "project.restore": { human: true, agent: false, pending: false },
 
   "invite.list": { human: true, agent: false, pending: false },
   "invite.create": { human: true, agent: false, pending: false },

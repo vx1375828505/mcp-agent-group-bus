@@ -24,7 +24,6 @@ import type {
   CreateBoardPostInput,
   CreateRoomInput,
   ListBoardPostsInput,
-  DeletedBoardSummary,
   DeletedRoomSummary,
   GetLatestIdInput,
   HistoryPage,
@@ -1067,10 +1066,7 @@ export class MessageService {
     description: string;
     created_by: string;
     created_at: string;
-    archived_at: string | null;
     post_count: number;
-    deleted_at?: string | null;
-    deleted_by?: string | null;
   }): BoardSummary {
     return {
       id: row.id,
@@ -1078,47 +1074,28 @@ export class MessageService {
       description: row.description,
       created_by: row.created_by,
       created_at: row.created_at,
-      archived_at: row.archived_at ?? null,
       post_count: row.post_count,
-      ...(row.deleted_at !== undefined
-        ? { deleted_at: row.deleted_at, deleted_by: row.deleted_by ?? null }
-        : {}),
     };
   }
 
-  listBoards(includeArchived = false): BoardSummary[] {
-    return this.store.listBoards(includeArchived).map((row) => this.toBoardSummary(row));
-  }
-
-  listDeletedBoards(): DeletedBoardSummary[] {
-    return this.store.listDeletedBoards().map((row) => ({
-      ...this.toBoardSummary(row),
-      deleted_at: row.deleted_at,
-      deleted_by: row.deleted_by,
-    }));
+  listBoards(): BoardSummary[] {
+    return this.store.listBoards().map((row) => this.toBoardSummary(row));
   }
 
   /**
-   * 按 id 或名字定位项目板；不传时使用最早创建且未归档的板。
-   * 归档板默认不参与解析，只有显式查看列表时才允许。
+   * 按 id 或名字定位项目板；不传时使用最早创建的一块板。
    */
-  private resolveBoard(
-    ref: string | undefined,
-    allowArchived = false,
-    allowDeleted = false,
-  ): {
+  private resolveBoard(ref: string | undefined): {
     id: string;
     name: string;
     description: string;
     created_by: string;
     created_at: string;
-    archived_at: string | null;
   } {
     if (ref === undefined || ref === "") {
-      const active = this.store.listBoards(false);
-      if (active.length > 0) {
-        const board = this.store.getBoard(active[0].id)!;
-        return board;
+      const boards = this.store.listBoards();
+      if (boards.length > 0) {
+        return this.store.getBoard(boards[0].id)!;
       }
       throw new BusError("NOT_FOUND", "board not found", 404);
     }
@@ -1128,13 +1105,6 @@ export class MessageService {
     const board = this.store.getBoard(ref) ?? this.store.getBoardByName(ref);
     if (!board) {
       throw new BusError("NOT_FOUND", "board not found", 404);
-    }
-    // 已软删除的项目对普通查看/发帖等同于不存在；只有删除/恢复操作显式允许。
-    if (this.store.isBoardDeleted(board.id) && !allowDeleted) {
-      throw new BusError("NOT_FOUND", "board not found", 404);
-    }
-    if (board.archived_at && !allowArchived) {
-      throw new BusError("CONFLICT", "board is archived", 409);
     }
     return board;
   }
@@ -1180,7 +1150,7 @@ export class MessageService {
     input: { name?: string; description?: string },
   ): BoardSummary {
     requirePermission(actor, "project.manage");
-    const board = this.resolveBoard(boardRef, true);
+    const board = this.resolveBoard(boardRef);
     let name = board.name;
     if (input.name !== undefined) {
       name = normalizeText(input.name);
@@ -1213,65 +1183,18 @@ export class MessageService {
     });
   }
 
-  archiveBoard(actor: AgentConfig, boardRef: string): BoardSummary {
-    requirePermission(actor, "project.manage");
-    const board = this.resolveBoard(boardRef, true);
-    this.store.archiveBoard(board.id, new Date().toISOString());
-    return this.toBoardSummary({
-      ...this.store.getBoard(board.id)!,
-      post_count: this.store.countBoardPosts(board.id),
-    });
-  }
-
-  unarchiveBoard(actor: AgentConfig, boardRef: string): BoardSummary {
-    requirePermission(actor, "project.manage");
-    const board = this.resolveBoard(boardRef, true);
-    this.store.unarchiveBoard(board.id);
-    return this.toBoardSummary({
-      ...this.store.getBoard(board.id)!,
-      post_count: this.store.countBoardPosts(board.id),
-    });
-  }
-
   /**
-   * 软删除项目（留言板）：只写删除标记，帖子与文件都不物理删除。
-   * 文件模块由调用方把该项目整体标记为待删除；restoreBoard 负责回档。
+   * 物理删除项目（留言板）：板本身与帖子立即从数据库删除，名字随之释放。
+   * 文件目录由调用方同步物理删除。
    */
   deleteBoard(
     actor: AgentConfig,
     boardRef: string,
-  ): DeletedBoardSummary & { deleted: true } {
+  ): { id: string; name: string; deleted: true } {
     requirePermission(actor, "project.delete");
-    const board = this.resolveBoard(boardRef, true, true);
-    const marker = this.store.markBoardDeleted(
-      board.id,
-      actor.id,
-      new Date().toISOString(),
-    );
-    const updated = this.store.getBoard(board.id)!;
-    return {
-      ...this.toBoardSummary({
-        ...updated,
-        post_count: this.store.countBoardPosts(board.id),
-      }),
-      deleted_at: marker.deleted_at,
-      deleted_by: marker.deleted_by,
-      deleted: true,
-    };
-  }
-
-  restoreBoard(actor: AgentConfig, boardRef: string): BoardSummary & { deleted: false } {
-    requirePermission(actor, "project.restore");
-    const board = this.resolveBoard(boardRef, true, true);
-    this.store.clearBoardDeleted(board.id);
-    const updated = this.store.getBoard(board.id)!;
-    return {
-      ...this.toBoardSummary({
-        ...updated,
-        post_count: this.store.countBoardPosts(board.id),
-      }),
-      deleted: false,
-    };
+    const board = this.resolveBoard(boardRef);
+    this.store.deleteBoard(board.id);
+    return { id: board.id, name: board.name, deleted: true };
   }
 
   listBoardCategories(): BoardCategory[] {
@@ -1350,7 +1273,7 @@ export class MessageService {
   } {
     requirePermission(actor, "board.read");
     this.touchAgent(actor);
-    const board = this.resolveBoard(input.board, true);
+    const board = this.resolveBoard(input.board);
     const limit = input.limit ?? 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_BOARD_POSTS_LIMIT) {
       throw new BusError(

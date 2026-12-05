@@ -201,10 +201,7 @@ export type FileMetaEntry = {
 export type ProjectFileStatus = {
   project: string;
   files: Record<string, FileMetaEntry>;
-  pending_delete: boolean;
   updated_at: string;
-  deleted_at?: string;
-  deleted_by?: string;
 };
 
 export const DEFAULT_FILE_STORAGE: FileStorageConfig = {
@@ -802,30 +799,34 @@ export class FileService {
     return this.readManifest(project);
   }
 
-  markProjectPendingDelete(
-    projectRef: string,
-    deletedBy: string,
-    deletedAt = new Date().toISOString(),
-  ): ProjectFileStatus {
+  /** 物理删除整个项目目录；项目板删除时同步调用。 */
+  deleteProject(projectRef: string): boolean {
     const project = validateProject(projectRef, "project");
-    const manifest = this.readManifest(project);
-    manifest.pending_delete = true;
-    manifest.deleted_at = deletedAt;
-    manifest.deleted_by = deletedBy;
-    manifest.updated_at = new Date().toISOString();
-    this.writeManifest(project, manifest);
-    return manifest;
+    const dir = join(this.root, project);
+    if (!existsSync(dir)) return false;
+    const stat = lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new BusError("FORBIDDEN", "refusing to delete a non-directory project path", 403);
+    }
+    rmSync(dir, { recursive: true, force: false });
+    return true;
   }
 
-  restoreProject(projectRef: string): ProjectFileStatus {
-    const project = validateProject(projectRef, "project");
-    const manifest = this.readManifest(project);
-    manifest.pending_delete = false;
-    delete manifest.deleted_at;
-    delete manifest.deleted_by;
-    manifest.updated_at = new Date().toISOString();
-    this.writeManifest(project, manifest);
-    return manifest;
+  /**
+   * 启动时清理没有对应项目板的孤儿目录。
+   * 旧版本的软删除项目被物理清理后，文件目录也在这里一并移除。
+   */
+  pruneOrphans(validProjects: Iterable<string>): string[] {
+    mkdirSync(this.root, { recursive: true });
+    const keep = new Set(validProjects);
+    const removed: string[] = [];
+    for (const dirent of readdirSync(this.root, { withFileTypes: true })) {
+      if (!dirent.isDirectory() || dirent.isSymbolicLink()) continue;
+      if (keep.has(dirent.name)) continue;
+      rmSync(join(this.root, dirent.name), { recursive: true, force: true });
+      removed.push(dirent.name);
+    }
+    return removed;
   }
 
   private assertCapacity(incoming: number, replacing: number): void {
@@ -955,16 +956,12 @@ export class FileService {
       return {
         project,
         files: parsed.files && typeof parsed.files === "object" ? parsed.files : {},
-        pending_delete: Boolean(parsed.pending_delete),
         updated_at: parsed.updated_at ?? new Date().toISOString(),
-        ...(parsed.deleted_at ? { deleted_at: parsed.deleted_at } : {}),
-        ...(parsed.deleted_by ? { deleted_by: parsed.deleted_by } : {}),
       };
     } catch {
       return {
         project,
         files: {},
-        pending_delete: false,
         updated_at: new Date().toISOString(),
       };
     }

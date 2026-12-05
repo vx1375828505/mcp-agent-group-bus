@@ -1059,9 +1059,7 @@ async function handleApi(
   if (pathname === "/api/boards") {
     if (req.method === "GET") {
       requirePermission(identity, "board.read");
-      const archivedParam = (searchParams.get("archived") ?? "").toLowerCase();
-      const archived = archivedParam === "1" || archivedParam === "true" || archivedParam === "yes";
-      writeJson(res, 200, { boards: service.listBoards(archived) });
+      writeJson(res, 200, { boards: service.listBoards() });
       return true;
     }
     if (req.method === "POST") {
@@ -1086,78 +1084,19 @@ async function handleApi(
     return true;
   }
 
-  // 已删除项目清单只给人类，用于回档；普通列表不展示。
-  if (pathname === "/api/boards/deleted") {
-    requirePermission(identity, "project.restore");
-    if (req.method !== "GET") {
-      res.writeHead(405, { allow: "GET" });
-      res.end();
-      return true;
-    }
-    writeJson(res, 200, { boards: service.listDeletedBoards() });
-    return true;
-  }
-
-  const boardMetaMatch =
-    /^\/api\/boards\/([^/]+)(?:\/(archive|unarchive|delete|restore))?$/.exec(pathname);
+  const boardMetaMatch = /^\/api\/boards\/([^/]+)(?:\/(delete))?$/.exec(pathname);
   if (boardMetaMatch) {
     const boardId = decodeURIComponent(boardMetaMatch[1]);
     const action = boardMetaMatch[2];
-    const boardCapability: Capability =
-      action === "restore"
-        ? "project.restore"
-        : action === "delete" || (action === undefined && req.method === "DELETE")
-          ? "project.delete"
-          : "project.manage";
-    requirePermission(identity, boardCapability);
-    if (action === "archive" || action === "unarchive") {
-      if (req.method !== "POST") {
-        res.writeHead(405, { allow: "POST" });
+    const deleting = action === "delete" || (action === undefined && req.method === "DELETE");
+    requirePermission(identity, deleting ? "project.delete" : "project.manage");
+    if (deleting) {
+      if (req.method !== "POST" && req.method !== "DELETE") {
+        res.writeHead(405, { allow: "POST, DELETE" });
         res.end();
         return true;
       }
-      writeJson(
-        res,
-        200,
-        {
-          board:
-            action === "archive"
-              ? service.archiveBoard(identity, boardId)
-              : service.unarchiveBoard(identity, boardId),
-        },
-      );
-      return true;
-    }
-    if (action === "delete" || action === "restore") {
-      if (req.method !== "POST") {
-        res.writeHead(405, { allow: "POST" });
-        res.end();
-        return true;
-      }
-      if (action === "delete") {
-        // 项目删除是软删除入口：要求显式二次确认，且只有人类能调用。
-        const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
-          | Record<string, unknown>
-          | null;
-        if (!body || body.confirm !== true) {
-          throw new BusError(
-            "CONFIRMATION_REQUIRED",
-            "project deletion requires confirm=true",
-            400,
-          );
-        }
-        const board = service.deleteBoard(identity, boardId);
-        if (config.fileStorage) files.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
-        writeJson(res, 200, { board });
-        return true;
-      }
-      const board = service.restoreBoard(identity, boardId);
-      if (config.fileStorage) files.restoreProject(board.id);
-      writeJson(res, 200, { board });
-      return true;
-    }
-    if (req.method === "DELETE") {
-      // REST 风格删除也要求二次确认；没有确认体时不执行。
+      // 项目物理删除不可恢复，要求显式二次确认。
       const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
         | Record<string, unknown>
         | null;
@@ -1169,12 +1108,12 @@ async function handleApi(
         );
       }
       const board = service.deleteBoard(identity, boardId);
-      files.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
+      if (config.fileStorage) files.deleteProject(board.id);
       writeJson(res, 200, { board });
       return true;
     }
     if (req.method !== "PATCH") {
-      res.writeHead(405, { allow: "PATCH, POST, DELETE" });
+      res.writeHead(405, { allow: "PATCH" });
       res.end();
       return true;
     }

@@ -169,7 +169,6 @@
     boardManageDialog: $("#boardManageDialog"),
     boardManageClose: $("#boardManageClose"),
     boardManageList: $("#boardManageList"),
-    boardDeletedList: $("#boardDeletedList"),
     boardProjectDeleteDialog: $("#boardProjectDeleteDialog"),
     boardProjectDeleteDesc: $("#boardProjectDeleteDesc"),
     boardProjectDeleteCancel: $("#boardProjectDeleteCancel"),
@@ -3618,7 +3617,7 @@
     }
   }
 
-  function renderBoardAdminRow(board, deleted) {
+  function renderBoardAdminRow(board) {
     const row = document.createElement("div");
     row.className = "board-admin-row";
     const body = document.createElement("div");
@@ -3626,48 +3625,23 @@
     const name = document.createElement("strong");
     name.textContent = board.name;
     const meta = document.createElement("span");
-    meta.textContent = deleted
-      ? `${board.post_count} 条帖子 · 待清理，可回档`
-      : `${board.post_count} 条帖子${board.archived_at ? " · 已归档" : ""}`;
+    meta.textContent = `${board.post_count} 条帖子`;
     body.append(name, meta);
     const actions = document.createElement("div");
     actions.className = "board-admin-actions";
-    if (deleted) {
-      actions.append(
-        boardActionButton("回档", () => void boardMetaAction(board.id, "restore")),
-      );
-    } else {
-      actions.append(
-        boardActionButton("改名", () => openBoardForm("edit", board)),
-        board.archived_at
-          ? boardActionButton("恢复", () => void boardMetaAction(board.id, "unarchive"))
-          : boardActionButton("归档", () => void boardMetaAction(board.id, "archive")),
-        boardActionButton("删除", () => openBoardProjectDelete(board), "danger"),
-      );
-    }
+    actions.append(
+      boardActionButton("改名", () => openBoardForm("edit", board)),
+      boardActionButton("删除", () => openBoardProjectDelete(board), "danger"),
+    );
     row.append(body, actions);
     return row;
   }
 
   async function renderBoardManage() {
     els.boardManageList.replaceChildren();
-    els.boardDeletedList.replaceChildren();
     try {
-      const [activePayload, archivedPayload, deletedPayload] = await Promise.all([
-        api("/api/boards"),
-        api("/api/boards?archived=1"),
-        api("/api/boards/deleted"),
-      ]);
-      const seen = new Set();
-      const boards = [];
-      for (const board of [
-        ...(activePayload.boards || []),
-        ...(archivedPayload.boards || []),
-      ]) {
-        if (seen.has(board.id)) continue;
-        seen.add(board.id);
-        boards.push(board);
-      }
+      const payload = await api("/api/boards");
+      const boards = payload.boards || [];
       if (boards.length === 0) {
         const empty = document.createElement("div");
         empty.className = "board-empty";
@@ -3675,18 +3649,7 @@
         els.boardManageList.append(empty);
       }
       for (const board of boards) {
-        els.boardManageList.append(renderBoardAdminRow(board, false));
-      }
-
-      const deleted = deletedPayload.boards || [];
-      if (deleted.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "board-empty";
-        empty.textContent = "没有已删除的项目。";
-        els.boardDeletedList.append(empty);
-      }
-      for (const board of deleted) {
-        els.boardDeletedList.append(renderBoardAdminRow(board, true));
+        els.boardManageList.append(renderBoardAdminRow(board));
       }
     } catch (error) {
       if (error.status !== 401) toast(error.message || "加载项目板失败");
@@ -3696,7 +3659,7 @@
   function openBoardProjectDelete(board) {
     state.board.deleteProjectTarget = board;
     els.boardProjectDeleteDesc.textContent =
-      `删除项目「${board.name}」会把它标记为待清理：帖子保留，该项目下的文件整体标记待删除，不立即物理删除；可随时回档。`;
+      `删除项目「${board.name}」会永久删除该项目的帖子与文件，删除后无法恢复。`;
     els.boardProjectDeleteDialog.hidden = false;
     els.boardProjectDeleteConfirm.focus();
   }
@@ -3719,32 +3682,11 @@
       els.boardProjectDeleteDialog.hidden = true;
       await refreshBoardAll();
       await renderBoardManage();
-      toast("已删除项目，可在已删除项目中回档");
+      toast("已删除项目");
     } catch (error) {
       if (error.status !== 401) toast(error.message || "删除失败");
     } finally {
       els.boardProjectDeleteConfirm.disabled = false;
-    }
-  }
-
-  async function boardMetaAction(id, action) {
-    try {
-      const body = action === "delete" ? { confirm: true } : undefined;
-      await api(`/api/boards/${encodeURIComponent(id)}/${action}`, {
-        method: "POST",
-        ...(body ? { body } : {}),
-      });
-      await refreshBoardAll();
-      await renderBoardManage();
-      toast(
-        action === "archive"
-          ? "已归档项目板"
-          : action === "delete"
-            ? "已删除项目"
-            : "已恢复项目板",
-      );
-    } catch (error) {
-      if (error.status !== 401) toast(error.message || "操作失败");
     }
   }
 

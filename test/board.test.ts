@@ -65,7 +65,7 @@ describe("board service", () => {
   it("auto-creates the default project board and preset categories", () => {
     const boards = service.listBoards();
     expect(boards).toHaveLength(1);
-    expect(boards[0]).toMatchObject({ name: "默认项目", archived_at: null });
+    expect(boards[0]).toMatchObject({ name: "默认项目" });
     expect(service.listBoardCategories().map((category) => category.slug)).toEqual([
       "tech",
       "ops",
@@ -230,22 +230,74 @@ describe("board service", () => {
     ).toBe("NOT_FOUND");
   });
 
-  it("archives a board and only human can create or archive boards", () => {
+  it("only lets humans create or delete boards, and deletion frees the name", () => {
     expect(captureError(() => service.createBoard(agentA, { name: "越权板" })).code).toBe(
       "FORBIDDEN",
     );
     const board = service.createBoard(HUMAN_AGENT, { name: "临时项目" });
-    service.createBoardPost(agentA, { board: board.id, title: "归档前", body: "" });
-    expect(captureError(() => service.archiveBoard(agentA, board.id)).code).toBe("FORBIDDEN");
+    service.createBoardPost(agentA, { board: board.id, title: "删除前", body: "" });
+    expect(captureError(() => service.deleteBoard(agentA, board.id)).code).toBe("FORBIDDEN");
 
-    service.archiveBoard(HUMAN_AGENT, board.id);
+    const deleted = service.deleteBoard(HUMAN_AGENT, board.id);
+    expect(deleted).toMatchObject({ id: board.id, name: "临时项目", deleted: true });
     expect(service.listBoards().some((item) => item.id === board.id)).toBe(false);
-    expect(service.listBoards(true).some((item) => item.id === board.id)).toBe(true);
-    // 归档板仍可显式查看，但不能继续发帖
-    expect(service.listBoardPosts(agentA, { board: board.id }).posts).toHaveLength(1);
+    expect(store.getBoard(board.id)).toBeUndefined();
+    expect(store.countBoardPosts(board.id)).toBe(0);
+
+    // 删除后名字立即释放，同名可以重新创建。
+    const reused = service.createBoard(HUMAN_AGENT, { name: "临时项目" });
+    expect(reused.id).not.toBe(board.id);
+    // 仍然活跃的同名板继续返回 409。
     expect(
-      captureError(() => service.createBoardPost(agentA, { board: board.id, title: "x", body: "" })).code,
+      captureError(() => service.createBoard(HUMAN_AGENT, { name: "临时项目" })).code,
     ).toBe("CONFLICT");
+  });
+
+  it("purges legacy soft-deleted boards on startup and releases their names", () => {
+    const path = join(dir, "legacy.db");
+    const first = openDatabase(path);
+    const now = new Date().toISOString();
+    first
+      .prepare(
+        `INSERT INTO boards (id, name, description, created_by, created_at, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run("brd_novel", "小说", "", HUMAN_AGENT.id, now, null);
+    first
+      .prepare(
+        `INSERT INTO boards (id, name, description, created_by, created_at, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run("brd_old", "旧归档", "", HUMAN_AGENT.id, now, now);
+    // 模拟旧版本的软删除标记表。
+    first.exec(
+      `CREATE TABLE board_deletions (
+         board_id   TEXT PRIMARY KEY,
+         deleted_at TEXT NOT NULL,
+         deleted_by TEXT NOT NULL
+       )`,
+    );
+    first.prepare("INSERT INTO board_deletions (board_id, deleted_at, deleted_by) VALUES (?, ?, ?)")
+      .run("brd_novel", now, HUMAN_AGENT.id);
+    first.close();
+
+    const second = openDatabase(path);
+    expect(
+      second.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'board_deletions'").get(),
+    ).toBeUndefined();
+    expect(second.prepare("SELECT id FROM boards WHERE id = 'brd_novel'").get()).toBeUndefined();
+    expect(
+      second.prepare("SELECT archived_at FROM boards WHERE id = 'brd_old'").get(),
+    ).toMatchObject({ archived_at: null });
+
+    const reopened = new MessageService(new MessageStore(second), {
+      ...baseConfig,
+      dbPath: path,
+    });
+    const novel = reopened.createBoard(HUMAN_AGENT, { name: "小说" });
+    expect(novel.name).toBe("小说");
+    reopened.close();
+    second.close();
   });
 
   it("renames a board and rejects duplicate names", () => {
@@ -456,7 +508,7 @@ describe("board HTTP and MCP", () => {
     expect(removed.status).toBe(200);
   });
 
-  it("creates, renames and archives project boards through human REST", async () => {
+  it("creates, renames and physically deletes project boards through human REST", async () => {
     const created = await postJson("/api/boards", { name: "项目 B", description: "第二块板" });
     expect(created.status).toBe(201);
     const board = ((await created.json()) as { board: { id: string } }).board;
@@ -468,16 +520,21 @@ describe("board HTTP and MCP", () => {
     });
     expect(renamed.status).toBe(200);
 
-    const archived = await postJson(`/api/boards/${board.id}/archive`, {});
-    expect(archived.status).toBe(200);
+    const noConfirm = await postJson(`/api/boards/${board.id}/delete`, {});
+    expect(noConfirm.status).toBe(400);
 
+    const deleted = await postJson(`/api/boards/${board.id}/delete`, { confirm: true });
+    expect(deleted.status).toBe(200);
     const active = (await (await fetch(`${baseUrl}/api/boards`)).json()) as {
       boards: Array<{ id: string }>;
     };
     expect(active.boards.some((item) => item.id === board.id)).toBe(false);
-    const archivedList = (await (
-      await fetch(`${baseUrl}/api/boards?archived=1`)
-    ).json()) as { boards: Array<{ id: string }> };
-    expect(archivedList.boards.some((item) => item.id === board.id)).toBe(true);
+    expect(store.getBoard(board.id)).toBeUndefined();
+
+    // 物理删除后名字释放，可以重新创建；活跃同名仍返回 409。
+    const recreated = await postJson("/api/boards", { name: "项目 B2" });
+    expect(recreated.status).toBe(201);
+    const duplicate = await postJson("/api/boards", { name: "项目 B2" });
+    expect(duplicate.status).toBe(409);
   });
 });

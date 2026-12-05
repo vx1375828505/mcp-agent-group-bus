@@ -320,15 +320,7 @@ export type BoardSummary = {
   description: string;
   created_by: string;
   created_at: string;
-  archived_at: string | null;
   post_count: number;
-  deleted_at?: string | null;
-  deleted_by?: string | null;
-};
-
-export type DeletedBoardSummary = BoardSummary & {
-  deleted_at: string;
-  deleted_by: string;
 };
 
 export type BoardCategory = {

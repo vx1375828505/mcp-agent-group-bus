@@ -144,6 +144,11 @@ async function main(): Promise<void> {
   const attachments = new AttachmentService(store, config);
   const service = new MessageService(store, config, attachments);
   const files = new FileService(config.fileStorage);
+  // 旧版本软删除的项目板已在 openDatabase 中物理清理，这里同步移除遗留的文件目录。
+  const prunedProjects = files.pruneOrphans(store.listBoards().map((board) => board.id));
+  if (prunedProjects.length > 0) {
+    log("info", "files_prune_orphans", { projects: prunedProjects });
+  }
 
   if (args.cleanupAttachments) {
     const result = attachments.cleanup();

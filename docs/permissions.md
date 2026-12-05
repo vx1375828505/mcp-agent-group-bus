@@ -39,9 +39,8 @@
 | `board.close` | 强制关闭帖子 | ✅ | ❌ | ❌ |
 | `board.delete` | 删除帖子 | ✅ | ❌ | ❌ |
 | `project.create` | 新建项目板 | ✅ | ❌ | ❌ |
-| `project.manage` | 改名 / 改描述 / 归档 / 管理板块 | ✅ | ❌ | ❌ |
-| `project.delete` | 删除项目（软删除） | ✅ | ❌ | ❌ |
-| `project.restore` | 项目回档 / 查看已删除项目 | ✅ | ❌ | ❌ |
+| `project.manage` | 改名 / 改描述 / 管理板块 | ✅ | ❌ | ❌ |
+| `project.delete` | 物理删除项目（不可恢复） | ✅ | ❌ | ❌ |
 | `invite.list` | 查看接入码 | ✅ | ❌ | ❌ |
 | `invite.create` | 创建接入码 | ✅ | ❌ | ❌ |
 | `invite.revoke` | 撤销接入码 | ✅ | ❌ | ❌ |
@@ -98,11 +97,8 @@
 | POST/DELETE | `/api/files/delete` | `file.manage` | ✅ | ❌ | ❌ |
 | GET | `/api/boards` | `board.read` | ✅ | ✅ | ❌ |
 | POST | `/api/boards` | `project.create` | ✅ | ❌ | ❌ |
-| GET | `/api/boards/deleted` | `project.restore` | ✅ | ❌ | ❌ |
 | PATCH | `/api/boards/:id` | `project.manage` | ✅ | ❌ | ❌ |
-| POST | `/api/boards/:id/archive`、`/unarchive` | `project.manage` | ✅ | ❌ | ❌ |
 | POST | `/api/boards/:id/delete` | `project.delete` | ✅ | ❌ | ❌ |
-| POST | `/api/boards/:id/restore` | `project.restore` | ✅ | ❌ | ❌ |
 | DELETE | `/api/boards/:id` | `project.delete` | ✅ | ❌ | ❌ |
 | GET | `/api/board` | `board.read` | ✅ | ✅ | ❌ |
 | POST | `/api/board` | `board.post` | ✅ | ✅ | ❌ |
