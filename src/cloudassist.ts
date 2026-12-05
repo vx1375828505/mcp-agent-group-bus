@@ -4,8 +4,10 @@ import { actorKind } from "./permissions.js";
 import type { PermissionActor } from "./permissions.js";
 import type {
   OpsAuditStore,
+  OpsCloudInvocationRecord,
   OpsRunPatch,
   OpsRunRecord,
+  OpsRunStatus,
   OpsRunView,
 } from "./types.js";
 
@@ -190,9 +192,37 @@ export type InvocationSnapshot = {
   errorInfo?: string | null;
 };
 
+/** DescribeInvocations 返回的单条命令执行摘要（不含完整输出）。 */
+export type CloudInvocationSummary = {
+  invokeId: string;
+  command: string;
+  /** 云助手原始状态，如 Finished / Failed / Running。 */
+  status: string;
+  exitCode: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  errorCode: string | null;
+  errorInfo: string | null;
+};
+
+export type DescribeInvocationsOptions = {
+  maxResults?: number;
+  nextToken?: string;
+  /** 只查指定 invoke_id（详情页缺少列表元数据时补齐命令原文）。 */
+  invokeId?: string;
+};
+
+export type DescribeInvocationsResult = {
+  invocations: CloudInvocationSummary[];
+  nextToken: string | null;
+};
+
 export interface EcsClient {
   runCommand(command: string, timeoutSeconds: number): Promise<string>;
   describeInvocationResults(invokeId: string): Promise<InvocationSnapshot>;
+  describeInvocations?(
+    options?: DescribeInvocationsOptions,
+  ): Promise<DescribeInvocationsResult>;
 }
 
 export type FetchLike = (
@@ -226,6 +256,77 @@ function percentEncode(value: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** DescribeInvocations 的 CommandContent 通常是 base64；不像 base64 时按原文使用。 */
+function decodeCloudCommand(value: unknown): string {
+  if (typeof value !== "string" || !value) return "";
+  const trimmed = value.trim();
+  if (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && trimmed.length % 4 === 0) {
+    const decoded = Buffer.from(trimmed, "base64").toString("utf8");
+    if (!decoded.includes("\uFFFD")) return decoded;
+  }
+  return value;
+}
+
+function pickString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value) return value;
+  }
+  return null;
+}
+
+function pickNumber(...values: unknown[]): number | null {
+  for (const value of values) {
+    if (value === undefined || value === null || value === "") continue;
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/** 单实例查询时结果可能直接挂在命令上，也可能在 InvocationResults / InvokeInstances 里。 */
+function nestedInvocationResult(
+  item: Record<string, unknown>,
+  instanceId: string,
+): Record<string, unknown> {
+  const fromResults = isRecord(item.InvocationResults)
+    ? item.InvocationResults.InvocationResult
+    : undefined;
+  const fromInstances = isRecord(item.InvokeInstances)
+    ? item.InvokeInstances.InvokeInstance
+    : undefined;
+  const list = [fromResults, fromInstances]
+    .flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
+    .filter(isRecord);
+  return (
+    list.find((entry) => entry.InstanceId === instanceId) ?? list[0] ?? {}
+  );
+}
+
+function toCloudInvocationSummary(
+  item: Record<string, unknown>,
+  instanceId: string,
+): CloudInvocationSummary | null {
+  const invokeId = pickString(item.InvokeId, item.invokeId);
+  if (!invokeId) return null;
+  const nested = nestedInvocationResult(item, instanceId);
+  return {
+    invokeId,
+    command: decodeCloudCommand(item.CommandContent ?? item.commandContent),
+    status:
+      pickString(
+        item.InvokeStatus,
+        item.InvokeRecordStatus,
+        nested.InvokeRecordStatus,
+        nested.InvokeStatus,
+      ) ?? "Unknown",
+    exitCode: pickNumber(item.ExitCode, nested.ExitCode),
+    startedAt: pickString(item.StartTime, item.CreationTime, nested.StartTime),
+    finishedAt: pickString(item.EndTime, nested.FinishedTime),
+    errorCode: pickString(item.ErrorCode, nested.ErrorCode),
+    errorInfo: pickString(item.ErrorInfo, nested.ErrorInfo),
+  };
 }
 
 /**
@@ -399,6 +500,29 @@ export function createAliyunEcsClient(
           typeof data.ErrorInfo === "string" && data.ErrorInfo ? data.ErrorInfo : null,
       };
     },
+
+    async describeInvocations(options = {}) {
+      const params: Record<string, string> = {
+        "InstanceId.1": credentials.instanceId,
+        MaxResults: String(Math.min(Math.max(Math.trunc(options.maxResults ?? 50), 1), 50)),
+      };
+      if (options.invokeId) params.InvokeId = options.invokeId;
+      if (options.nextToken) params.NextToken = options.nextToken;
+
+      const payload = await request("DescribeInvocations", params);
+      const container = isRecord(payload.Invocations) ? payload.Invocations : {};
+      const raw = container.Invocation;
+      const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+      const invocations = list
+        .filter(isRecord)
+        .map((item) => toCloudInvocationSummary(item, credentials.instanceId))
+        .filter((item): item is CloudInvocationSummary => item !== null);
+      const nextToken =
+        typeof payload.NextToken === "string" && payload.NextToken
+          ? payload.NextToken
+          : null;
+      return { invocations, nextToken };
+    },
   };
 }
 
@@ -417,6 +541,11 @@ const TERMINAL_STATUSES = new Set([
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const POLL_GRACE_MS = 30_000;
 const MAX_DESCRIBE_FAILURES = 3;
+/** 云端历史列表的 run_id 前缀；本地记录使用 ops_ 前缀，二者不会冲突。 */
+const CLOUD_RUN_PREFIX = "cloud_";
+/** 一次合并视图最多拉取多少条云端记录（默认 50，允许前端请求到 100）。 */
+const MAX_CLOUD_HISTORY = 100;
+const CLOUD_HISTORY_PAGE_SIZE = 50;
 /** 启动恢复扫描遇到临时错误时的退避重试次数与基数。 */
 const MAX_RECOVERY_ATTEMPTS = 5;
 const RECOVERY_RETRY_BASE_MS = 500;
@@ -472,6 +601,65 @@ function describeError(error: unknown): string {
 
 function actorId(actor: PermissionActor): string {
   return typeof actor === "string" ? actor : actor.id;
+}
+
+/** 云助手状态映射到面板统一状态；退出码非 0 一律算失败。 */
+function mapCloudStatus(raw: string, exitCode: number | null): OpsRunStatus {
+  const status = raw.toLowerCase();
+  if (status === "finished" || status === "success") {
+    return exitCode !== null && exitCode !== 0 ? "failed" : "success";
+  }
+  if (status === "timeout") return "timeout";
+  if (
+    status === "failed" ||
+    status === "stopped" ||
+    status === "stopping" ||
+    status === "invalid" ||
+    status === "cancelled" ||
+    status === "canceled"
+  ) {
+    return "failed";
+  }
+  return "running";
+}
+
+function cloudErrorMessage(
+  mapped: OpsRunStatus,
+  rawStatus: string,
+  exitCode: number | null,
+  errorCode?: string | null,
+  errorInfo?: string | null,
+): string | null {
+  if (mapped === "success" || mapped === "running") return null;
+  const parts = [`云助手状态 ${rawStatus || "Unknown"}`];
+  if (exitCode !== null) parts.push(`退出码 ${exitCode}`);
+  if (errorCode) parts.push(`ErrorCode ${errorCode}`);
+  if (errorInfo) parts.push(errorInfo);
+  return mapped === "timeout"
+    ? `命令超时：${parts.join(" · ")}`
+    : `命令执行失败：${parts.join(" · ")}`;
+}
+
+/** 403 / NoPermission 说明 RAM 没授权读云端历史，应降级而不是让整个列表失败。 */
+function isCloudPermissionError(error: unknown): boolean {
+  if (!(error instanceof BusError)) return false;
+  const details = isRecord(error.details) ? error.details : {};
+  const status = Number(details.status);
+  const code = String(details.code ?? "");
+  return (
+    status === 403 ||
+    /NoPermission|AccessDenied|Forbidden|Unauthorized/i.test(code) ||
+    /NoPermission|AccessDenied|Forbidden|Unauthorized/i.test(error.message)
+  );
+}
+
+function cloudRunId(invokeId: string): string {
+  return `${CLOUD_RUN_PREFIX}${invokeId}`;
+}
+
+function timeline(view: OpsRunView): number {
+  const started = Date.parse(view.started_at);
+  return Number.isFinite(started) ? started : 0;
 }
 
 export type CloudAssistOptions = {
@@ -594,6 +782,244 @@ export class CloudAssistService {
   list(limit = 50): OpsRunView[] {
     const safeLimited = Math.min(Math.max(Math.trunc(limit) || 50, 1), 200);
     return this.audit.listOpsRuns(safeLimited).map((row) => this.view(row));
+  }
+
+  /**
+   * 合并视图：本地审计记录 + 云控制台/外部直发的命令历史。
+   * - 按 invoke_id 去重，本地记录优先（保留是谁发的）；
+   * - 云端独有记录标 source=cloud、没有发送人；
+   * - 读取云端失败时降级为本地记录，并返回一行可读提示，不抛 500。
+   */
+  async listMerged(
+    limit = 50,
+  ): Promise<{ runs: OpsRunView[]; notice: string | null }> {
+    const safeLimited = Math.min(Math.max(Math.trunc(limit) || 50, 1), 200);
+    const local = this.audit.listOpsRuns(safeLimited).map((row) => this.view(row));
+
+    let client: EcsClient;
+    if (this.client) {
+      client = this.client;
+    } else {
+      try {
+        client = this.createClient(readAliyunCredentials(this.env));
+      } catch {
+        return {
+          runs: local,
+          notice: "未配置阿里云凭据，仅显示本地执行记录。",
+        };
+      }
+    }
+    // 测试桩或旧客户端可能没有 DescribeInvocations；跳过云端即可。
+    if (!client.describeInvocations) return { runs: local, notice: null };
+
+    let cloudItems: CloudInvocationSummary[];
+    try {
+      cloudItems = await this.fetchCloudInvocations(client, safeLimited);
+    } catch (error) {
+      return {
+        runs: local,
+        notice: isCloudPermissionError(error)
+          ? "未授权读取云端历史记录（RAM 策略缺少 ecs:DescribeInvocations）。"
+          : `云端历史记录暂时不可用，仅显示本地执行记录：${describeError(error)}`,
+      };
+    }
+
+    const localInvokeIds = new Set(
+      local
+        .map((run) => run.invoke_id)
+        .filter((invokeId): invokeId is string => Boolean(invokeId)),
+    );
+    const merged = [...local];
+    for (const item of cloudItems) {
+      if (!item.invokeId) continue;
+      if (
+        localInvokeIds.has(item.invokeId) ||
+        this.audit.findOpsRunByInvokeId(item.invokeId)
+      ) {
+        continue;
+      }
+      const cached = this.audit.getCloudInvocation(item.invokeId);
+      // 列表阶段只补命令原文与状态等元数据；完整输出等点开时再取。
+      this.audit.upsertCloudInvocation({
+        invoke_id: item.invokeId,
+        command: item.command,
+        status: item.status,
+        exit_code: item.exitCode,
+        error: null,
+        started_at: item.startedAt,
+        finished_at: item.finishedAt,
+      });
+      merged.push(this.cloudSummaryView(item, cached));
+      localInvokeIds.add(item.invokeId);
+    }
+
+    merged.sort((left, right) => timeline(right) - timeline(left));
+    return { runs: merged.slice(0, safeLimited), notice: null };
+  }
+
+  /** 云端记录使用 cloud_ 前缀，避免与本地 ops_ 记录冲突。 */
+  isCloudRunId(runId: string): boolean {
+    return runId.startsWith(CLOUD_RUN_PREFIX);
+  }
+
+  /** 详情入口：本地记录走 get，云端独有记录按需要拉取输出并落缓存。 */
+  async getCloudRun(runId: string): Promise<OpsRunView | undefined> {
+    if (!this.isCloudRunId(runId)) return undefined;
+    const invokeId = runId.slice(CLOUD_RUN_PREFIX.length);
+    return this.getCloud(invokeId);
+  }
+
+  /**
+   * 按需读取云端独有记录的完整输出：
+   * - 已有终态输出缓存时直接返回，不再请求阿里云；
+   * - 否则调用 DescribeInvocationResults，并把结果写回本地库。
+   */
+  async getCloud(invokeId: string): Promise<OpsRunView | undefined> {
+    if (!invokeId) return undefined;
+    let cached = this.audit.getCloudInvocation(invokeId);
+    if (cached?.output_cached) return this.cloudViewFromRecord(cached);
+
+    let client: EcsClient | undefined;
+    try {
+      client = this.client ?? this.createClient(readAliyunCredentials(this.env));
+    } catch {
+      client = undefined;
+    }
+    if (!client) return cached ? this.cloudViewFromRecord(cached) : undefined;
+
+    // 直接打开详情、库里还没有列表元数据时，补一次命令原文与时间。
+    if (!cached && client.describeInvocations) {
+      try {
+        const found = await client.describeInvocations({
+          invokeId,
+          maxResults: 10,
+        });
+        const item =
+          found.invocations.find((entry) => entry.invokeId === invokeId) ??
+          found.invocations[0];
+        if (item) {
+          this.audit.upsertCloudInvocation({
+            invoke_id: item.invokeId,
+            command: item.command,
+            status: item.status,
+            exit_code: item.exitCode,
+            error: null,
+            started_at: item.startedAt,
+            finished_at: item.finishedAt,
+          });
+          cached = this.audit.getCloudInvocation(item.invokeId);
+        }
+      } catch {
+        // 元数据失败不影响输出读取，下面仍会尝试 DescribeInvocationResults。
+      }
+    }
+
+    let snapshot: InvocationSnapshot;
+    try {
+      snapshot = await client.describeInvocationResults(invokeId);
+    } catch {
+      // 云端暂时不可用时保留已缓存内容，前端仍能看到列表里的状态。
+      return cached ? this.cloudViewFromRecord(cached) : undefined;
+    }
+
+    const mapped = mapCloudStatus(snapshot.status, snapshot.exitCode);
+    const terminal = mapped !== "running";
+    this.audit.upsertCloudInvocation({
+      invoke_id: invokeId,
+      command: cached?.command ?? "",
+      status: snapshot.status,
+      exit_code: snapshot.exitCode,
+      error: cloudErrorMessage(
+        mapped,
+        snapshot.status,
+        snapshot.exitCode,
+        snapshot.errorCode,
+        snapshot.errorInfo,
+      ),
+      started_at: cached?.started_at ?? null,
+      finished_at: snapshot.finishedAt ?? cached?.finished_at ?? null,
+      output: snapshot.output,
+      // 只有终态才永久缓存；执行中下次打开仍会重新拉取。
+      output_cached: terminal,
+    });
+    const updated = this.audit.getCloudInvocation(invokeId);
+    return updated ? this.cloudViewFromRecord(updated) : undefined;
+  }
+
+  private async fetchCloudInvocations(
+    client: EcsClient,
+    limit: number,
+  ): Promise<CloudInvocationSummary[]> {
+    const describe = client.describeInvocations;
+    if (!describe) return [];
+    const want = Math.min(Math.max(limit, 1), MAX_CLOUD_HISTORY);
+    const items: CloudInvocationSummary[] = [];
+    let nextToken: string | undefined;
+    // 阿里云单页最多 50 条；按 NextToken 翻页，最多 4 页覆盖 100 条。
+    for (let page = 0; page < 4 && items.length < want; page += 1) {
+      const result = await describe.call(client, {
+        maxResults: Math.min(CLOUD_HISTORY_PAGE_SIZE, want - items.length),
+        nextToken,
+      });
+      items.push(...result.invocations);
+      if (!result.nextToken || result.nextToken === nextToken) break;
+      nextToken = result.nextToken;
+    }
+    return items.slice(0, want);
+  }
+
+  private cloudSummaryView(
+    item: CloudInvocationSummary,
+    cached: OpsCloudInvocationRecord | undefined,
+  ): OpsRunView {
+    return this.cloudViewFromRecord({
+      invoke_id: item.invokeId,
+      command: item.command,
+      status: item.status,
+      exit_code: item.exitCode,
+      output: "",
+      error: cloudErrorMessage(
+        mapCloudStatus(item.status, item.exitCode),
+        item.status,
+        item.exitCode,
+        item.errorCode,
+        item.errorInfo,
+      ),
+      started_at: item.startedAt,
+      finished_at: item.finishedAt,
+      output_cached: cached?.output_cached ?? false,
+      cached_at: cached?.cached_at ?? "",
+    });
+  }
+
+  private cloudViewFromRecord(record: OpsCloudInvocationRecord): OpsRunView {
+    const status = mapCloudStatus(record.status, record.exit_code);
+    const started = record.started_at ? Date.parse(record.started_at) : NaN;
+    const finished = record.finished_at ? Date.parse(record.finished_at) : NaN;
+    const ended = Number.isFinite(finished) ? finished : this.now().getTime();
+    const elapsed =
+      Number.isFinite(started) && Number.isFinite(ended)
+        ? Math.max(0, ended - started)
+        : 0;
+    return {
+      run_id: cloudRunId(record.invoke_id),
+      actor_id: "",
+      actor_kind: "cloud",
+      command_id: "cloud",
+      command: record.command,
+      status,
+      invoke_id: record.invoke_id,
+      exit_code: record.exit_code,
+      output: record.output,
+      error: record.error,
+      started_at: record.started_at ?? "",
+      finished_at: record.finished_at,
+      elapsed_ms: elapsed,
+      timeout_seconds: 0,
+      deadline_at: null,
+      source: "cloud",
+      output_cached: record.output_cached,
+    };
   }
 
   /** 测试或脚本可以等待某次执行结束；运行中的任务才会被等待。 */
@@ -753,6 +1179,7 @@ export class CloudAssistService {
         timeoutSeconds > 0
           ? new Date(deadlineFor(row.started_at, timeoutSeconds)).toISOString()
           : null,
+      source: "local",
     };
   }
 

@@ -127,6 +127,8 @@
     opsCopy: $("#opsCopy"),
     opsHistoryList: $("#opsHistoryList"),
     opsHistoryRefresh: $("#opsHistoryRefresh"),
+    opsHistoryFilter: $("#opsHistoryFilter"),
+    opsHistoryNotice: $("#opsHistoryNotice"),
     fileView: $("#fileView"),
     fileDesc: $("#fileDesc"),
     fileList: $("#fileList"),
@@ -272,6 +274,8 @@
       pollToken: 0,
       failures: 0,
       history: [],
+      historyFilter: "all",
+      historyNotice: "",
       signal: "",
       signalAt: 0,
       reconciledAt: 0,
@@ -2389,7 +2393,9 @@
     logs: "最近日志",
     "purge-pending": "清理待删除",
     free: "自由命令",
+    cloud: "云端命令",
   };
+  const OPS_CLOUD_SOURCE = "云控制台 / 外部";
   const OPS_TERMINAL = new Set(["success", "failed", "timeout", "error"]);
   const OPS_POLL_FIRST_DELAY_MS = 700;
   const OPS_POLL_INTERVAL_MS = 1000;
@@ -2461,6 +2467,10 @@
     return Date.now() + 60_000;
   }
 
+  function opsActorLabel(run) {
+    return run.source === "cloud" ? OPS_CLOUD_SOURCE : run.actor_id || "—";
+  }
+
   function opsRunText(run) {
     const exitCode =
       run.exit_code === null || run.exit_code === undefined
@@ -2471,7 +2481,7 @@
       : run.output || "（暂无输出）";
     return [
       `命令：${run.command || ""}`,
-      `执行人：${run.actor_id || "—"}`,
+      `执行人：${opsActorLabel(run)}`,
       `时间：${formatOpsTime(run.started_at)}`,
       `退出码：${exitCode}`,
       "",
@@ -2499,13 +2509,14 @@
       ? `${(run.elapsed_ms / 1000).toFixed(1)} 秒`
       : `${run.elapsed_ms || 0} 毫秒`;
     els.opsMeta.textContent =
-      `${opsCommandLabel(run)} · ${run.actor_id || "—"} · ` +
+      `${opsCommandLabel(run)} · ${opsActorLabel(run)} · ` +
       `${formatOpsTime(run.started_at)} · 退出码 ${exitCode} · 耗时 ${elapsed}`;
     els.opsCommand.textContent = run.command || "";
     els.opsOutput.textContent = run.error
       ? `${run.error}${run.output ? `\n\n${run.output}` : ""}`
       : run.output || "（暂无输出）";
-    setOpsBusy(run.status === "running");
+    // 云端历史记录只是回看，不应锁住本面板的命令按钮。
+    setOpsBusy(run.status === "running" && run.source !== "cloud");
   }
 
   function showOpsUnknown(message) {
@@ -2692,7 +2703,9 @@
       state.ops.run = run;
       rememberOpsRunId(runId);
       renderOpsRun(run);
-      if (run.status === "running") {
+      // 云端历史记录没有本地轮询任务；执行中的记录点「刷新状态」时再拉一次即可，
+      // 避免每秒都去请求阿里云。
+      if (run.status === "running" && run.source !== "cloud") {
         pollOpsRun(runId);
       } else {
         stopOpsPolling();
@@ -2781,16 +2794,39 @@
     return submitOpsRequest("/api/ops/command", { command }, "自由命令", command);
   }
 
+  function formatOpsElapsed(ms) {
+    const value = Number(ms) || 0;
+    return value >= 1000 ? `${(value / 1000).toFixed(1)} 秒` : `${value} 毫秒`;
+  }
+
+  function opsHistoryMatchesFilter(run) {
+    const filter = state.ops.historyFilter;
+    if (filter === "all") return true;
+    if (filter === "failed") {
+      return run.status === "failed" || run.status === "timeout" || run.status === "error";
+    }
+    return run.status === filter;
+  }
+
+  function renderOpsHistoryNotice() {
+    const message = state.ops.historyNotice;
+    els.opsHistoryNotice.hidden = !message;
+    els.opsHistoryNotice.textContent = message || "";
+  }
+
   function renderOpsHistory() {
     els.opsHistoryList.replaceChildren();
-    if (state.ops.history.length === 0) {
+    renderOpsHistoryNotice();
+    const runs = state.ops.history.filter(opsHistoryMatchesFilter);
+    if (runs.length === 0) {
       const empty = document.createElement("p");
       empty.className = "ops-history-empty";
-      empty.textContent = "还没有执行记录。";
+      empty.textContent =
+        state.ops.history.length === 0 ? "还没有执行记录。" : "没有符合筛选条件的记录。";
       els.opsHistoryList.append(empty);
       return;
     }
-    for (const run of state.ops.history) {
+    for (const run of runs) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "ops-history-row";
@@ -2807,8 +2843,10 @@
         run.exit_code === null || run.exit_code === undefined
           ? "—"
           : String(run.exit_code);
+      // 时间与耗时都来自服务端；云端独有记录显示来源而非发送人。
       meta.textContent =
-        `${run.actor_id || "—"} · ${formatOpsTime(run.started_at)} · 退出码 ${exitCode}`;
+        `${opsActorLabel(run)} · ${formatOpsTime(run.started_at)} · ` +
+        `退出码 ${exitCode} · 耗时 ${formatOpsElapsed(run.elapsed_ms)}`;
       const preview = document.createElement("code");
       preview.className = "ops-history-command";
       const firstLine = (run.command || "").split("\n")[0];
@@ -2826,11 +2864,14 @@
       });
       if (!state.ops.active) return;
       state.ops.history = Array.isArray(payload?.runs) ? payload.runs : [];
+      state.ops.historyNotice =
+        typeof payload?.notice === "string" ? payload.notice : "";
       renderOpsHistory();
     } catch (error) {
       if (error.status === 401) return;
-      els.opsHistoryList.textContent =
+      state.ops.historyNotice =
         `加载执行记录失败：${error.message || "未知错误"}`;
+      renderOpsHistory();
     }
   }
 
@@ -2865,7 +2906,9 @@
     void refreshOpsHistory();
     if (state.ops.run) {
       renderOpsRun(state.ops.run);
-      if (state.ops.run.status === "running") pollOpsRun(state.ops.run.run_id);
+      if (state.ops.run.status === "running" && state.ops.run.source !== "cloud") {
+        pollOpsRun(state.ops.run.run_id);
+      }
       return;
     }
     // 页面被移动端 WebView 回收后重新打开时，接着看上一次 run，而不是空白。
@@ -3692,6 +3735,10 @@
   });
   els.opsCopy.addEventListener("click", () => void copyOpsRun());
   els.opsHistoryRefresh.addEventListener("click", () => void refreshOpsHistory());
+  els.opsHistoryFilter.addEventListener("change", () => {
+    state.ops.historyFilter = els.opsHistoryFilter.value || "all";
+    renderOpsHistory();
+  });
   els.opsHistoryList.addEventListener("click", (event) => {
     const row = event.target.closest("button[data-run-id]");
     if (!row) return;

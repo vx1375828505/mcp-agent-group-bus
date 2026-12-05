@@ -636,7 +636,9 @@ async function handleApi(
     }
     const requested = Number(searchParams.get("limit") ?? "50");
     const limit = Number.isFinite(requested) ? requested : 50;
-    writeJson(res, 200, { runs: cloudAssist.list(limit) });
+    // 本地审计 + 云端控制台历史合并；云端读取失败只降级为本地，并附一行提示。
+    const { runs, notice } = await cloudAssist.listMerged(limit);
+    writeJson(res, 200, { runs, notice });
     return true;
   }
 
@@ -672,7 +674,11 @@ async function handleApi(
     if (!cloudAssist) {
       throw new BusError("INTERNAL", "ops runner is not configured", 503);
     }
-    const run = cloudAssist.get(decodeURIComponent(opsRunMatch[1]));
+    const runId = decodeURIComponent(opsRunMatch[1]);
+    // 云端独有记录：首次打开按需拉取输出并写入本地缓存，之后直接读缓存。
+    const run = cloudAssist.isCloudRunId(runId)
+      ? await cloudAssist.getCloudRun(runId)
+      : cloudAssist.get(runId);
     if (!run) {
       throw new BusError("NOT_FOUND", "ops run not found", 404);
     }

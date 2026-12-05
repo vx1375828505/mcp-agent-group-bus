@@ -5,6 +5,8 @@ import { BusError, isBusError } from "./errors.js";
 import { HUMAN_ID } from "./types.js";
 import type {
   AttachmentRef,
+  OpsCloudInvocationInput,
+  OpsCloudInvocationRecord,
   OpsRunInsert,
   OpsRunPatch,
   OpsRunRecord,
@@ -369,6 +371,27 @@ CREATE TABLE IF NOT EXISTS ops_runs (
 CREATE INDEX IF NOT EXISTS idx_ops_runs_started
   ON ops_runs (started_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_ops_runs_invoke
+  ON ops_runs (invoke_id);
+
+-- 云端执行历史缓存：面向在云控制台直接下发的命令，列表来自 DescribeInvocations，
+-- 完整输出按需从 DescribeInvocationResults 取回后写入，避免每次打开记录都打阿里云。
+CREATE TABLE IF NOT EXISTS ops_cloud_invocations (
+  invoke_id     TEXT PRIMARY KEY,
+  command       TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL,
+  exit_code     INTEGER,
+  output        TEXT NOT NULL DEFAULT '',
+  error         TEXT,
+  started_at    TEXT,
+  finished_at   TEXT,
+  output_cached INTEGER NOT NULL DEFAULT 0,
+  cached_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ops_cloud_invocations_started
+  ON ops_cloud_invocations (started_at DESC);
+
 -- 迁移/种子版本标记，保证自动建板与预置板块只发生一次，human 删除后不会被重新塞回。
 CREATE TABLE IF NOT EXISTS bus_meta (
   key   TEXT PRIMARY KEY,
@@ -532,6 +555,67 @@ export class MessageStore {
     return this.db
       .prepare("SELECT * FROM ops_runs ORDER BY started_at DESC, rowid DESC LIMIT ?")
       .all(limit) as OpsRunRecord[];
+  }
+
+  findOpsRunByInvokeId(invokeId: string): OpsRunRecord | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM ops_runs WHERE invoke_id = ? ORDER BY started_at DESC LIMIT 1",
+      )
+      .get(invokeId) as OpsRunRecord | undefined;
+  }
+
+  getCloudInvocation(invokeId: string): OpsCloudInvocationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM ops_cloud_invocations WHERE invoke_id = ?")
+      .get(invokeId) as
+      | (Omit<OpsCloudInvocationRecord, "output_cached"> & { output_cached: number })
+      | undefined;
+    if (!row) return undefined;
+    return { ...row, output_cached: row.output_cached === 1 };
+  }
+
+  upsertCloudInvocation(record: OpsCloudInvocationInput): void {
+    const hasOutput = record.output !== undefined;
+    this.db
+      .prepare(
+        `INSERT INTO ops_cloud_invocations (
+           invoke_id, command, status, exit_code, output, error,
+           started_at, finished_at, output_cached, cached_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(invoke_id) DO UPDATE SET
+           command = CASE
+             WHEN excluded.command <> '' THEN excluded.command
+             ELSE ops_cloud_invocations.command END,
+           status = excluded.status,
+           exit_code = excluded.exit_code,
+           error = excluded.error,
+           started_at = COALESCE(excluded.started_at, ops_cloud_invocations.started_at),
+           finished_at = COALESCE(excluded.finished_at, ops_cloud_invocations.finished_at),
+           output = CASE
+             WHEN ? = 1 THEN excluded.output
+             ELSE ops_cloud_invocations.output END,
+           output_cached = CASE
+             WHEN ? = 1 THEN excluded.output_cached
+             WHEN ops_cloud_invocations.status = excluded.status
+               THEN ops_cloud_invocations.output_cached
+             ELSE 0 END,
+           cached_at = excluded.cached_at`,
+      )
+      .run(
+        record.invoke_id,
+        record.command,
+        record.status,
+        record.exit_code,
+        record.output ?? "",
+        record.error,
+        record.started_at,
+        record.finished_at,
+        record.output_cached ? 1 : 0,
+        new Date().toISOString(),
+        hasOutput ? 1 : 0,
+        hasOutput ? 1 : 0,
+      );
   }
 
   findByClientMsgId(senderId: string, clientMsgId: string): MessageRow | undefined {

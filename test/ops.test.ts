@@ -808,6 +808,286 @@ describe("CloudAssistService", () => {
   });
 });
 
+describe("云控制台执行历史", () => {
+  const localRun = (runId = "ops_merge_local") => ({
+    run_id: runId,
+    actor_id: "human",
+    actor_kind: "human",
+    command_id: "deploy",
+    command: "local deploy",
+    status: "success" as const,
+    invoke_id: "inv-shared",
+    exit_code: 0,
+    output: "local output\n",
+    error: null,
+    started_at: "2026-12-05T08:00:00.000Z",
+    finished_at: "2026-12-05T08:00:05.000Z",
+  });
+
+  it("DescribeInvocations 解码命令原文并支持 NextToken 翻页", async () => {
+    const urls: string[] = [];
+    const fetchImpl: FetchLike = async (url) => {
+      urls.push(url);
+      const parsed = new URL(url);
+      if (parsed.searchParams.get("Action") !== "DescribeInvocations") {
+        throw new Error(`unexpected action ${parsed.searchParams.get("Action")}`);
+      }
+      const token = parsed.searchParams.get("NextToken");
+      const invocation = token
+        ? {
+            InvokeId: "inv-page-2",
+            CommandContent: Buffer.from("systemctl status nginx").toString("base64"),
+            InvokeStatus: "Failed",
+            ExitCode: 3,
+            StartTime: "2026-12-05T09:00:00Z",
+            EndTime: "2026-12-05T09:00:01Z",
+          }
+        : {
+            InvokeId: "inv-page-1",
+            CommandContent: Buffer.from("echo first").toString("base64"),
+            InvokeStatus: "Finished",
+            ExitCode: 0,
+            StartTime: "2026-12-05T08:00:00Z",
+            EndTime: "2026-12-05T08:00:02Z",
+          };
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            Invocations: { Invocation: [invocation] },
+            NextToken: token ? "" : "next-page",
+          }),
+      };
+    };
+    const client = createAliyunEcsClient(
+      {
+        accessKeyId: CREDS_ENV.ALIYUN_ACCESS_KEY_ID!,
+        accessKeySecret: CREDS_ENV.ALIYUN_ACCESS_KEY_SECRET!,
+        regionId: CREDS_ENV.ALIYUN_REGION_ID!,
+        instanceId: CREDS_ENV.ALIYUN_INSTANCE_ID!,
+      },
+      { fetch: fetchImpl, now: () => new Date("2026-12-05T00:00:00Z") },
+    );
+
+    const first = await client.describeInvocations!({ maxResults: 1 });
+    expect(first.invocations[0]).toMatchObject({
+      invokeId: "inv-page-1",
+      command: "echo first",
+      status: "Finished",
+      exitCode: 0,
+    });
+    expect(first.nextToken).toBe("next-page");
+    const firstUrl = new URL(urls[0]);
+    expect(firstUrl.searchParams.get("InstanceId.1")).toBe(
+      CREDS_ENV.ALIYUN_INSTANCE_ID,
+    );
+    expect(firstUrl.searchParams.get("MaxResults")).toBe("1");
+
+    const second = await client.describeInvocations!({
+      maxResults: 1,
+      nextToken: first.nextToken ?? undefined,
+    });
+    expect(second.invocations[0]).toMatchObject({
+      invokeId: "inv-page-2",
+      command: "systemctl status nginx",
+      status: "Failed",
+      exitCode: 3,
+    });
+    expect(new URL(urls[1]).searchParams.get("NextToken")).toBe("next-page");
+  });
+
+  it("合并本地与云端记录：按 invoke_id 去重，云端独有记录标来源且无发送人", async () => {
+    store!.createOpsRun(localRun());
+    let resultsCalls = 0;
+    let describeCalls = 0;
+    const client: EcsClient = {
+      async runCommand() {
+        throw new Error("not used");
+      },
+      async describeInvocationResults() {
+        resultsCalls += 1;
+        throw new Error("列表阶段不应拉取输出");
+      },
+      async describeInvocations() {
+        describeCalls += 1;
+        return {
+          invocations: [
+            {
+              invokeId: "inv-shared",
+              command: "cloud duplicate",
+              status: "Finished",
+              exitCode: 0,
+              startedAt: "2026-12-05T08:00:01.000Z",
+              finishedAt: "2026-12-05T08:00:06.000Z",
+              errorCode: null,
+              errorInfo: null,
+            },
+            {
+              invokeId: "inv-external",
+              command: "apt-get update && apt-get install -y nginx",
+              status: "Failed",
+              exitCode: 2,
+              startedAt: "2026-12-05T07:00:00.000Z",
+              finishedAt: "2026-12-05T07:00:09.000Z",
+              errorCode: "CommandError",
+              errorInfo: "exit status 2",
+            },
+          ],
+          nextToken: null,
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    const { runs, notice } = await cloud.listMerged(50);
+    expect(notice).toBeNull();
+    expect(describeCalls).toBe(1);
+    // 列表阶段不拉完整输出。
+    expect(resultsCalls).toBe(0);
+
+    const shared = runs.filter((run) => run.invoke_id === "inv-shared");
+    expect(shared).toHaveLength(1);
+    expect(shared[0].source).toBe("local");
+    expect(shared[0].actor_id).toBe("human");
+    expect(shared[0].command).toBe("local deploy");
+    expect(shared[0].output).toBe("local output\n");
+
+    const external = runs.find((run) => run.invoke_id === "inv-external")!;
+    expect(external).toBeTruthy();
+    expect(external.source).toBe("cloud");
+    expect(external.actor_id).toBe("");
+    expect(external.run_id).toBe("cloud_inv-external");
+    expect(external.status).toBe("failed");
+    expect(external.exit_code).toBe(2);
+    expect(external.command).toBe("apt-get update && apt-get install -y nginx");
+    expect(external.started_at).toBe("2026-12-05T07:00:00.000Z");
+    expect(external.elapsed_ms).toBe(9_000);
+    // 云端元数据已落本地缓存，但输出仍未缓存。
+    const cached = store!.getCloudInvocation("inv-external")!;
+    expect(cached.output).toBe("");
+    expect(cached.output_cached).toBe(false);
+  });
+
+  it("DescribeInvocations 403 时降级为本地记录并给出可读提示", async () => {
+    store!.createOpsRun(localRun("ops_denied_local"));
+    const client: EcsClient = {
+      async runCommand() {
+        throw new Error("not used");
+      },
+      async describeInvocationResults() {
+        throw new Error("not used");
+      },
+      async describeInvocations() {
+        throw new BusError(
+          "INTERNAL",
+          "Aliyun DescribeInvocations failed: NoPermission: not authorized",
+          502,
+          { status: 403, code: "NoPermission" },
+        );
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    const { runs, notice } = await cloud.listMerged(50);
+    expect(runs.map((run) => run.run_id)).toEqual(["ops_denied_local"]);
+    expect(runs[0].source).toBe("local");
+    expect(notice).toContain("未授权读取云端历史记录");
+  });
+
+  it("云端独有记录点开时才拉输出，终态结果写入本地缓存后不再请求阿里云", async () => {
+    let resultsCalls = 0;
+    const client: EcsClient = {
+      async runCommand() {
+        throw new Error("not used");
+      },
+      async describeInvocations() {
+        return {
+          invocations: [
+            {
+              invokeId: "inv-cloud-only",
+              command: "cat /etc/os-release",
+              status: "Finished",
+              exitCode: 0,
+              startedAt: "2026-12-05T06:00:00.000Z",
+              finishedAt: "2026-12-05T06:00:03.000Z",
+              errorCode: null,
+              errorInfo: null,
+            },
+          ],
+          nextToken: null,
+        };
+      },
+      async describeInvocationResults(invokeId) {
+        resultsCalls += 1;
+        expect(invokeId).toBe("inv-cloud-only");
+        return {
+          status: "Finished",
+          exitCode: 0,
+          output: "Ubuntu 24.04 LTS\n",
+          finishedAt: "2026-12-05T06:00:03.000Z",
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    const listed = await cloud.listMerged(50);
+    const entry = listed.runs.find((run) => run.invoke_id === "inv-cloud-only")!;
+    expect(entry.output).toBe("");
+    expect(entry.output_cached).toBe(false);
+    expect(resultsCalls).toBe(0);
+
+    const detail = await cloud.getCloudRun("cloud_inv-cloud-only");
+    expect(detail?.source).toBe("cloud");
+    expect(detail?.output).toBe("Ubuntu 24.04 LTS\n");
+    expect(detail?.output_cached).toBe(true);
+    expect(detail?.command).toBe("cat /etc/os-release");
+    expect(resultsCalls).toBe(1);
+
+    // 再次打开走本地缓存，不再请求阿里云。
+    const again = await cloud.getCloudRun("cloud_inv-cloud-only");
+    expect(again?.output).toBe("Ubuntu 24.04 LTS\n");
+    expect(resultsCalls).toBe(1);
+
+    // 换一个客户端模拟服务重启：缓存仍在，输出照常可见。
+    const restarted = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: {
+        async runCommand() {
+          throw new Error("not used");
+        },
+        async describeInvocationResults() {
+          throw new Error("offline");
+        },
+      },
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    const fromCache = await restarted.getCloudRun("cloud_inv-cloud-only");
+    expect(fromCache?.output).toBe("Ubuntu 24.04 LTS\n");
+    expect(resultsCalls).toBe(1);
+  });
+});
+
 describe("HTTP 运维接口", () => {
   it("agent 调用预设、自由命令与审计查询都返回 403", async () => {
     const cloud = new CloudAssistService({
@@ -1074,5 +1354,126 @@ describe("HTTP 运维接口", () => {
       body: JSON.stringify({ command: "id", timeout: 1 }),
     });
     expect(extra.status).toBe(400);
+  });
+
+  it("云端历史未授权时列表返回 200 并附降级提示，而不是 500", async () => {
+    store!.createOpsRun({
+      run_id: "ops_http_denied",
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: "status",
+      command: "systemctl status",
+      status: "success",
+      invoke_id: null,
+      exit_code: 0,
+      output: "ok\n",
+      error: null,
+      started_at: "2026-12-05T08:00:00.000Z",
+      finished_at: "2026-12-05T08:00:01.000Z",
+    });
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: {
+        async runCommand() {
+          throw new Error("not used");
+        },
+        async describeInvocationResults() {
+          throw new Error("not used");
+        },
+        async describeInvocations() {
+          throw new BusError(
+            "INTERNAL",
+            "Aliyun DescribeInvocations failed: NoPermission",
+            502,
+            { status: 403, code: "NoPermission" },
+          );
+        },
+      },
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    await startServer(cloud);
+
+    const response = await fetch(`${baseUrl}/api/ops/runs?limit=10`);
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as {
+      runs: Array<{ run_id: string; source: string }>;
+      notice: string | null;
+    };
+    expect(payload.notice).toContain("未授权读取云端历史记录");
+    expect(payload.runs.map((run) => run.run_id)).toContain("ops_http_denied");
+    expect(payload.runs.every((run) => run.source === "local")).toBe(true);
+  });
+
+  it("云端独有记录可从详情接口按需取输出，第二次直接读缓存", async () => {
+    let resultsCalls = 0;
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: {
+        async runCommand() {
+          throw new Error("not used");
+        },
+        async describeInvocations() {
+          return {
+            invocations: [
+              {
+                invokeId: "inv-http-cloud",
+                command: "uname -a",
+                status: "Finished",
+                exitCode: 0,
+                startedAt: "2026-12-05T05:00:00.000Z",
+                finishedAt: "2026-12-05T05:00:02.000Z",
+                errorCode: null,
+                errorInfo: null,
+              },
+            ],
+            nextToken: null,
+          };
+        },
+        async describeInvocationResults() {
+          resultsCalls += 1;
+          return {
+            status: "Finished",
+            exitCode: 0,
+            output: "Linux host 6.8.0\n",
+            finishedAt: "2026-12-05T05:00:02.000Z",
+          };
+        },
+      },
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+    await startServer(cloud);
+
+    const list = await fetch(`${baseUrl}/api/ops/runs?limit=10`);
+    expect(list.status).toBe(200);
+    const listPayload = (await list.json()) as {
+      runs: Array<{ run_id: string; source: string; output: string }>;
+    };
+    const entry = listPayload.runs.find((run) => run.source === "cloud")!;
+    expect(entry.run_id).toBe("cloud_inv-http-cloud");
+    expect(entry.output).toBe("");
+
+    const first = await fetch(
+      `${baseUrl}/api/ops/runs/${encodeURIComponent(entry.run_id)}`,
+    );
+    expect(first.status).toBe(200);
+    const firstPayload = (await first.json()) as {
+      run: { output: string; output_cached: boolean; source: string };
+    };
+    expect(firstPayload.run.source).toBe("cloud");
+    expect(firstPayload.run.output).toBe("Linux host 6.8.0\n");
+    expect(firstPayload.run.output_cached).toBe(true);
+    expect(resultsCalls).toBe(1);
+
+    const second = await fetch(
+      `${baseUrl}/api/ops/runs/${encodeURIComponent(entry.run_id)}`,
+    );
+    expect(second.status).toBe(200);
+    const secondPayload = (await second.json()) as { run: { output: string } };
+    expect(secondPayload.run.output).toBe("Linux host 6.8.0\n");
+    expect(resultsCalls).toBe(1);
   });
 });

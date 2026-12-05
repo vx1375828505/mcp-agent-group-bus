@@ -263,12 +263,47 @@ export type OpsRunPatch = Partial<
   >
 >;
 
+/** 记录来源：本面板发起，或云控制台/外部直接下发。 */
+export type OpsRunSource = "local" | "cloud";
+
 export type OpsRunView = OpsRunRecord & {
   elapsed_ms: number;
   /** 该命令允许的执行时长（秒），前端据此设置轮询上限。 */
   timeout_seconds: number;
   /** 服务端等待执行结果的最后期限；超过后前端应停止等待并提示结果未知。 */
   deadline_at: string | null;
+  /** 本地面板发起为 local；云控制台/外部直发为 cloud（没有发送人）。 */
+  source: OpsRunSource;
+  /** 云端记录是否已缓存完整输出；本地记录始终有输出。 */
+  output_cached?: boolean;
+};
+
+/** 云端执行历史的本地缓存。命令与状态来自 DescribeInvocations，输出按需补齐。 */
+export type OpsCloudInvocationRecord = {
+  invoke_id: string;
+  command: string;
+  /** 云助手原始状态（Running / Finished / Failed 等）。 */
+  status: string;
+  exit_code: number | null;
+  output: string;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  output_cached: boolean;
+  cached_at: string;
+};
+
+export type OpsCloudInvocationInput = {
+  invoke_id: string;
+  command: string;
+  status: string;
+  exit_code: number | null;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  /** 传入时写入并覆盖输出；不传只更新元数据，保留已有输出。 */
+  output?: string;
+  output_cached?: boolean;
 };
 
 export interface OpsAuditStore {
@@ -279,6 +314,10 @@ export interface OpsAuditStore {
   listRunningOpsRuns(): OpsRunRecord[];
   /** 审计回看：按时间倒序取最近的执行记录。 */
   listOpsRuns(limit: number): OpsRunRecord[];
+  /** 合并视图去重：按 invoke_id 找本地记录（本地优先）。 */
+  findOpsRunByInvokeId(invokeId: string): OpsRunRecord | undefined;
+  getCloudInvocation(invokeId: string): OpsCloudInvocationRecord | undefined;
+  upsertCloudInvocation(record: OpsCloudInvocationInput): void;
 }
 
 export type BoardPostKind = "note" | "task";
