@@ -30,6 +30,7 @@ import type {
   HistoryPage,
   ListHistoryInput,
   ListMembersInput,
+  OpsAuditStore,
   PublicMessage,
   ReadMessagesInput,
   RoomKind,
@@ -227,6 +228,11 @@ export class MessageService {
   /** Per-session chat record folders, shared with the ops cleanup script. */
   get sessionRecords(): SessionRecords {
     return this.sessions;
+  }
+
+  /** Ops audit storage, shared with the cloud-assist runner. */
+  get opsAudit(): OpsAuditStore {
+    return this.store;
   }
 
   close(): void {

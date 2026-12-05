@@ -55,7 +55,9 @@ export type Capability =
   | "member.update"
   | "member.delete"
   // 运维
-  | "ops.stats";
+  | "ops.stats"
+  | "ops.run"
+  | "ops.read";
 
 export type PermissionRow = Record<IdentityKind, boolean>;
 
@@ -104,6 +106,8 @@ export const PERMISSION_MATRIX: Record<Capability, PermissionRow> = {
   "member.delete": { human: true, agent: false, pending: false },
 
   "ops.stats": { human: true, agent: false, pending: false },
+  "ops.run": { human: true, agent: false, pending: false },
+  "ops.read": { human: true, agent: false, pending: false },
 };
 
 export function actorKind(actor: PermissionActor): IdentityKind {

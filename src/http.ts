@@ -6,6 +6,7 @@ import type { Server } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { AttachmentService } from "./attachments.js";
 import { authenticateHttp } from "./auth.js";
+import { CloudAssistService } from "./cloudassist.js";
 import { EnrollmentService } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
 import type { FileBridge } from "./files.js";
@@ -25,9 +26,12 @@ export function createBusHttpServer(
   attachments?: AttachmentService,
   enrollment?: EnrollmentService,
   files?: FileBridge,
+  cloudAssist?: CloudAssistService,
 ): Server {
   const sessionSecret = randomBytes(32);
   const enroll = enrollment ?? new EnrollmentService(config);
+  const ops =
+    cloudAssist ?? new CloudAssistService({ audit: service.opsAudit });
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const requestId = randomUUID();
     const startedAt = Date.now();
@@ -69,6 +73,7 @@ export function createBusHttpServer(
           Boolean(tls),
           url,
           files,
+          ops,
         )
       ) {
         return;

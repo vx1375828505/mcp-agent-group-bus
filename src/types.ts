@@ -231,6 +231,46 @@ export type AgentPushStats = {
   http_callback: HttpCallbackStats;
 };
 
+/** 运维面板每次执行预设命令的审计记录。 */
+export type OpsRunStatus =
+  | "running"
+  | "success"
+  | "failed"
+  | "timeout"
+  | "error";
+
+export type OpsRunRecord = {
+  run_id: string;
+  actor_id: string;
+  actor_kind: string;
+  command_id: string;
+  command: string;
+  status: OpsRunStatus;
+  invoke_id: string | null;
+  exit_code: number | null;
+  output: string;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+};
+
+export type OpsRunInsert = OpsRunRecord;
+
+export type OpsRunPatch = Partial<
+  Pick<
+    OpsRunRecord,
+    "status" | "invoke_id" | "exit_code" | "output" | "error" | "finished_at"
+  >
+>;
+
+export type OpsRunView = OpsRunRecord & { elapsed_ms: number };
+
+export interface OpsAuditStore {
+  createOpsRun(run: OpsRunInsert): void;
+  updateOpsRun(runId: string, patch: OpsRunPatch): void;
+  getOpsRun(runId: string): OpsRunRecord | undefined;
+}
+
 export type BoardPostKind = "note" | "task";
 
 export type BoardPostStatus = "open" | "claimed" | "done" | "closed";

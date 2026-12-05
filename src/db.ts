@@ -3,7 +3,14 @@ import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import { BusError, isBusError } from "./errors.js";
 import { HUMAN_ID } from "./types.js";
-import type { AttachmentRef, PublicMessage, SenderKind } from "./types.js";
+import type {
+  AttachmentRef,
+  OpsRunInsert,
+  OpsRunPatch,
+  OpsRunRecord,
+  PublicMessage,
+  SenderKind,
+} from "./types.js";
 
 export type MessageRow = {
   seq: number;
@@ -343,6 +350,25 @@ CREATE INDEX IF NOT EXISTS idx_board_posts_board_status
 CREATE INDEX IF NOT EXISTS idx_board_posts_claimed_by
   ON board_posts (claimed_by);
 
+-- 运维面板审计：每次通过云助手执行预设命令写一条记录。
+CREATE TABLE IF NOT EXISTS ops_runs (
+  run_id      TEXT PRIMARY KEY,
+  actor_id    TEXT NOT NULL,
+  actor_kind  TEXT NOT NULL,
+  command_id  TEXT NOT NULL,
+  command     TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  invoke_id   TEXT,
+  exit_code   INTEGER,
+  output      TEXT NOT NULL DEFAULT '',
+  error       TEXT,
+  started_at  TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ops_runs_started
+  ON ops_runs (started_at DESC);
+
 -- 迁移/种子版本标记，保证自动建板与预置板块只发生一次，human 删除后不会被重新塞回。
 CREATE TABLE IF NOT EXISTS bus_meta (
   key   TEXT PRIMARY KEY,
@@ -449,6 +475,46 @@ export class MessageStore {
 
   close(): void {
     this.db.close();
+  }
+
+  createOpsRun(run: OpsRunInsert): void {
+    this.db
+      .prepare(
+        `INSERT INTO ops_runs (
+           run_id, actor_id, actor_kind, command_id, command, status,
+           invoke_id, exit_code, output, error, started_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        run.run_id,
+        run.actor_id,
+        run.actor_kind,
+        run.command_id,
+        run.command,
+        run.status,
+        run.invoke_id,
+        run.exit_code,
+        run.output,
+        run.error,
+        run.started_at,
+        run.finished_at,
+      );
+  }
+
+  updateOpsRun(runId: string, patch: OpsRunPatch): void {
+    const entries = Object.entries(patch).filter(([, value]) => value !== undefined);
+    if (entries.length === 0) return;
+    const assignments = entries.map(([key]) => `${key} = ?`).join(", ");
+    const values = entries.map(([, value]) => value);
+    this.db
+      .prepare(`UPDATE ops_runs SET ${assignments} WHERE run_id = ?`)
+      .run(...values, runId);
+  }
+
+  getOpsRun(runId: string): OpsRunRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM ops_runs WHERE run_id = ?")
+      .get(runId) as OpsRunRecord | undefined;
   }
 
   findByClientMsgId(senderId: string, clientMsgId: string): MessageRow | undefined {

@@ -108,7 +108,17 @@
     navProjects: $("#navProjects"),
     navInvites: $("#navInvites"),
     navOps: $("#navOps"),
+    navOpsPanel: $("#navOpsPanel"),
     navFiles: $("#navFiles"),
+    opsView: $("#opsView"),
+    opsActions: $("#opsActions"),
+    opsRefresh: $("#opsRefresh"),
+    opsRun: $("#opsRun"),
+    opsStatus: $("#opsStatus"),
+    opsMeta: $("#opsMeta"),
+    opsCommand: $("#opsCommand"),
+    opsOutput: $("#opsOutput"),
+    opsEmpty: $("#opsEmpty"),
     fileView: $("#fileView"),
     fileDesc: $("#fileDesc"),
     fileList: $("#fileList"),
@@ -245,6 +255,11 @@
       active: false,
       branches: [],
       loading: false,
+    },
+    ops: {
+      active: false,
+      run: null,
+      timer: null,
     },
     invitesActive: false,
     inviteStatus: "",
@@ -1309,6 +1324,8 @@
     state.invitesActive = true;
     state.board.active = false;
     state.files.active = false;
+    state.ops.active = false;
+    stopOpsPolling();
     updateNavActive("invites");
     closeSidebar();
     closeStream();
@@ -1316,6 +1333,7 @@
     els.invitesView.hidden = false;
     els.boardView.hidden = true;
     els.fileView.hidden = true;
+    els.opsView.hidden = true;
     els.messages.hidden = true;
     els.composer.hidden = true;
     els.pending.hidden = true;
@@ -1929,6 +1947,7 @@
       [els.navProjects, "project"],
       [els.navInvites, "invites"],
       [els.navOps, "ops"],
+      [els.navOpsPanel, "ops-panel"],
       [els.navFiles, "files"],
     ];
     for (const [element, key] of items) {
@@ -1939,14 +1958,17 @@
   }
 
   function showChatView() {
-    if (!state.board.active && !state.files.active && !state.invitesActive) return;
+    if (!state.board.active && !state.files.active && !state.invitesActive && !state.ops.active) return;
     state.board.active = false;
     state.files.active = false;
     state.invitesActive = false;
+    state.ops.active = false;
+    stopOpsPolling();
     updateNavActive("ops");
     els.boardView.hidden = true;
     els.fileView.hidden = true;
     els.invitesView.hidden = true;
+    els.opsView.hidden = true;
     els.messages.hidden = false;
     els.composer.hidden = false;
     els.pending.hidden = state.pending.length === 0;
@@ -1959,6 +1981,8 @@
     state.board.active = true;
     state.files.active = false;
     state.invitesActive = false;
+    state.ops.active = false;
+    stopOpsPolling();
     updateNavActive("project");
     closeSidebar();
     closeStream();
@@ -1966,6 +1990,7 @@
     els.boardView.hidden = false;
     els.fileView.hidden = true;
     els.invitesView.hidden = true;
+    els.opsView.hidden = true;
     els.fileDiffWrap.hidden = true;
     els.messages.hidden = true;
     els.composer.hidden = true;
@@ -2037,6 +2062,8 @@
     state.files.active = true;
     state.board.active = false;
     state.invitesActive = false;
+    state.ops.active = false;
+    stopOpsPolling();
     updateNavActive("files");
     closeSidebar();
     closeStream();
@@ -2044,6 +2071,7 @@
     els.fileView.hidden = false;
     els.boardView.hidden = true;
     els.invitesView.hidden = true;
+    els.opsView.hidden = true;
     els.messages.hidden = true;
     els.composer.hidden = true;
     els.pending.hidden = true;
@@ -2179,6 +2207,156 @@
     } catch (error) {
       if (error.status !== 401) toast(error.message || "丢弃失败");
     }
+  }
+
+  const OPS_STATUS_LABELS = {
+    running: "执行中",
+    success: "成功",
+    failed: "失败",
+    timeout: "超时",
+    error: "出错",
+  };
+  const OPS_COMMAND_LABELS = {
+    deploy: "部署",
+    restart: "重启总线",
+    status: "查看状态",
+    logs: "最近日志",
+    "purge-pending": "清理待删除",
+  };
+  const OPS_TERMINAL = new Set(["success", "failed", "timeout", "error"]);
+
+  function stopOpsPolling() {
+    if (state.ops.timer) {
+      clearTimeout(state.ops.timer);
+      state.ops.timer = null;
+    }
+  }
+
+  function setOpsBusy(busy) {
+    for (const button of els.opsActions.querySelectorAll("button[data-ops-command]")) {
+      button.disabled = busy;
+    }
+  }
+
+  function renderOpsRun(run) {
+    if (!run) {
+      els.opsRun.hidden = true;
+      els.opsEmpty.hidden = false;
+      setOpsBusy(false);
+      return;
+    }
+    els.opsRun.hidden = false;
+    els.opsEmpty.hidden = true;
+    els.opsStatus.dataset.state = run.status;
+    els.opsStatus.textContent = OPS_STATUS_LABELS[run.status] || run.status;
+    const exitCode =
+      run.exit_code === null || run.exit_code === undefined
+        ? "—"
+        : String(run.exit_code);
+    const elapsed = run.elapsed_ms >= 1000
+      ? `${(run.elapsed_ms / 1000).toFixed(1)} 秒`
+      : `${run.elapsed_ms || 0} 毫秒`;
+    els.opsMeta.textContent =
+      `${OPS_COMMAND_LABELS[run.command_id] || run.command_id} · ` +
+      `退出码 ${exitCode} · 耗时 ${elapsed}`;
+    els.opsCommand.textContent = run.command || "";
+    const output = run.error
+      ? `${run.error}${run.output ? `\n\n${run.output}` : ""}`
+      : run.output || "（暂无输出）";
+    els.opsOutput.textContent = output;
+    setOpsBusy(run.status === "running");
+  }
+
+  function pollOpsRun(runId) {
+    stopOpsPolling();
+    const tick = async () => {
+      try {
+        const payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`);
+        if (!state.ops.active) return;
+        state.ops.run = payload.run;
+        renderOpsRun(payload.run);
+        if (OPS_TERMINAL.has(payload.run.status)) {
+          state.ops.timer = null;
+          return;
+        }
+        state.ops.timer = setTimeout(tick, 1000);
+      } catch (error) {
+        state.ops.timer = null;
+        setOpsBusy(false);
+        if (error.status !== 401) {
+          els.opsMeta.textContent = `查询失败：${error.message || "未知错误"}`;
+        }
+      }
+    };
+    state.ops.timer = setTimeout(tick, 700);
+  }
+
+  async function refreshOpsRun(runId) {
+    try {
+      const payload = await api(`/api/ops/runs/${encodeURIComponent(runId)}`);
+      state.ops.run = payload.run;
+      renderOpsRun(payload.run);
+      if (payload.run.status === "running") pollOpsRun(runId);
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "刷新运维状态失败");
+    }
+  }
+
+  async function runOpsCommand(commandId) {
+    if (!commandId) return;
+    stopOpsPolling();
+    els.opsEmpty.hidden = true;
+    els.opsRun.hidden = false;
+    els.opsStatus.dataset.state = "running";
+    els.opsStatus.textContent = "提交中";
+    els.opsMeta.textContent = "正在提交运维命令…";
+    els.opsCommand.textContent = "";
+    els.opsOutput.textContent = "";
+    setOpsBusy(true);
+    try {
+      const payload = await api("/api/ops/run", {
+        method: "POST",
+        body: { id: commandId },
+      });
+      state.ops.run = payload.run;
+      renderOpsRun(payload.run);
+      pollOpsRun(payload.run.run_id);
+    } catch (error) {
+      setOpsBusy(false);
+      if (error.status !== 401) {
+        els.opsStatus.dataset.state = "error";
+        els.opsStatus.textContent = "出错";
+        els.opsMeta.textContent = "执行失败";
+        els.opsOutput.textContent = error.message || "未知错误";
+      }
+    }
+  }
+
+  async function showOpsView() {
+    state.ops.active = true;
+    state.board.active = false;
+    state.files.active = false;
+    state.invitesActive = false;
+    updateNavActive("ops-panel");
+    closeSidebar();
+    closeStream();
+    state.reconnectTimer = null;
+    els.opsView.hidden = false;
+    els.boardView.hidden = true;
+    els.fileView.hidden = true;
+    els.invitesView.hidden = true;
+    els.messages.hidden = true;
+    els.composer.hidden = true;
+    els.pending.hidden = true;
+    els.newPill.hidden = true;
+    els.pausedBanner.hidden = true;
+    els.loadMore.hidden = true;
+    els.roomMembersBtn.hidden = true;
+    els.roomTitle.textContent = "运维";
+    els.roomMeta.textContent = "阿里云云助手 · 预设命令";
+    setConnection("idle", "运维");
+    renderOpsRun(state.ops.run);
+    if (state.ops.run?.status === "running") pollOpsRun(state.ops.run.run_id);
   }
 
   async function refreshBoardPosts() {
@@ -2974,8 +3152,20 @@
   els.navOps.addEventListener("click", () => {
     void openOpsChat();
   });
+  els.navOpsPanel.addEventListener("click", () => {
+    void showOpsView();
+  });
   els.navFiles.addEventListener("click", () => {
     void showFilesView();
+  });
+  els.opsActions.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-ops-command]");
+    if (!button || button.disabled) return;
+    void runOpsCommand(button.dataset.opsCommand);
+  });
+  els.opsRefresh.addEventListener("click", () => {
+    if (state.ops.run) void refreshOpsRun(state.ops.run.run_id);
+    else renderOpsRun(null);
   });
   els.inviteRefresh.addEventListener("click", () => {
     void Promise.all([refreshContacts(), refreshInvites()]).then(() => {

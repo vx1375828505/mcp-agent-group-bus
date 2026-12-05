@@ -51,6 +51,8 @@
 | `member.update` | 修改成员资料 | ✅ | ❌ | ❌ |
 | `member.delete` | 删除成员 | ✅ | ❌ | ❌ |
 | `ops.stats` | 查看推送统计 | ✅ | ❌ | ❌ |
+| `ops.run` | 执行运维面板的预设命令（云助手） | ✅ | ❌ | ❌ |
+| `ops.read` | 查看运维命令的执行进度与输出 | ✅ | ❌ | ❌ |
 
 ## 3. HTTP 接口检查点
 
@@ -75,6 +77,8 @@
 | POST | `/api/rooms/:room/restore` | `room.restore` | ✅ | ❌ | ❌ |
 | GET | `/api/attachments/:id`、`/thumb` | `message.read` | ✅ | ✅ | ❌ |
 | GET | `/api/push-stats` | `ops.stats` | ✅ | ❌ | ❌ |
+| POST | `/api/ops/run` | `ops.run` | ✅ | ❌ | ❌ |
+| GET | `/api/ops/runs/:runId` | `ops.read` | ✅ | ❌ | ❌ |
 | GET | `/api/contacts` | `member.read` | ✅ | ❌ | ❌ |
 | PATCH | `/api/contacts/:id` | `member.update` | ✅ | ❌ | ❌ |
 | DELETE | `/api/contacts/:id` | `member.delete` | ✅ | ❌ | ❌ |

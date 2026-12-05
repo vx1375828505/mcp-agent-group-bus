@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { isAuthorizedWeb, safeEqual, sessionToken } from "./auth.js";
 import type { AttachmentService } from "./attachments.js";
+import type { CloudAssistService } from "./cloudassist.js";
 import { validateSlug } from "./config.js";
 import { EnrollmentService, inviteTtlFromHours } from "./enroll.js";
 import type { PublicInvite } from "./enroll.js";
@@ -447,6 +448,7 @@ async function handleApi(
   secureCookies: boolean,
   url: URL,
   files?: FileBridge,
+  cloudAssist?: CloudAssistService,
 ): Promise<boolean> {
   const { pathname, searchParams } = url;
   const origin = requestOrigin(req, config, secureCookies);
@@ -563,6 +565,53 @@ async function handleApi(
       return true;
     }
     writeJson(res, 200, { agents: service.pushStats() });
+    return true;
+  }
+
+  // ------------------------------------------------------------ 运维（仅 human）
+
+  if (pathname === "/api/ops/run") {
+    requirePermission(identity, "ops.run");
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    if (!cloudAssist) {
+      throw new BusError("INTERNAL", "ops runner is not configured", 503);
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    // 只接受 { "id": "..." }；命令内容永远来自后端预设，不能由前端注入。
+    const keys = Object.keys(body);
+    if (keys.length !== 1 || keys[0] !== "id") {
+      throw new BusError("INVALID_ARGUMENT", "body must contain only id");
+    }
+    const run = cloudAssist.start(identity, body.id);
+    writeJson(res, 202, { run });
+    return true;
+  }
+
+  const opsRunMatch = /^\/api\/ops\/runs\/([^/]+)$/.exec(pathname);
+  if (opsRunMatch) {
+    requirePermission(identity, "ops.read");
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    if (!cloudAssist) {
+      throw new BusError("INTERNAL", "ops runner is not configured", 503);
+    }
+    const run = cloudAssist.get(decodeURIComponent(opsRunMatch[1]));
+    if (!run) {
+      throw new BusError("NOT_FOUND", "ops run not found", 404);
+    }
+    writeJson(res, 200, { run });
     return true;
   }
 
@@ -1354,6 +1403,7 @@ export async function handleWebRequest(
   secureCookies: boolean,
   url: URL,
   files?: FileBridge,
+  cloudAssist?: CloudAssistService,
 ): Promise<boolean> {
   applySecurityHeaders(res);
 
@@ -1407,6 +1457,7 @@ export async function handleWebRequest(
       secureCookies,
       url,
       files,
+      cloudAssist,
     );
   } catch (error) {
     if (res.headersSent) {

@@ -1,0 +1,517 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { BusError } from "./errors.js";
+import { actorKind } from "./permissions.js";
+import type { PermissionActor } from "./permissions.js";
+import type { OpsAuditStore, OpsRunRecord, OpsRunView } from "./types.js";
+
+/**
+ * 运维面板只允许执行后端写死的预设命令：
+ * 前端只传命令 id，命令内容永远不会由请求体决定。
+ */
+export type OpsCommandId = "deploy" | "restart" | "status" | "logs" | "purge-pending";
+
+export type OpsCommandSpec = {
+  id: OpsCommandId;
+  label: string;
+  description: string;
+  command: string;
+  /** RunCommand 的 Timeout（秒），同时用于推算本地轮询上限。 */
+  timeoutSeconds: number;
+};
+
+const PURGE_PENDING_COMMAND = [
+  "set -e",
+  "cd /opt/mcp-agent-group-bus",
+  "set -a",
+  ". ./.env",
+  "set +a",
+  'echo "== 清理待删除会话 =="',
+  "python3 scripts/ops/purge-rooms --older-than 0d --apply",
+  'echo "== 清理待删除项目 =="',
+  "python3 - <<'PY'",
+  "import os",
+  "import sqlite3",
+  "",
+  'path = os.environ.get("BUS_DB_PATH", "/opt/mcp-agent-group-bus/data/bus.db")',
+  "conn = sqlite3.connect(path)",
+  'conn.execute("PRAGMA foreign_keys = ON")',
+  'rows = conn.execute("SELECT board_id FROM board_deletions").fetchall()',
+  "deleted = 0",
+  "with conn:",
+  "    for (board_id,) in rows:",
+  '        conn.execute("DELETE FROM board_posts WHERE board_id = ?", (board_id,))',
+  '        conn.execute("DELETE FROM boards WHERE id = ?", (board_id,))',
+  '        conn.execute("DELETE FROM board_deletions WHERE board_id = ?", (board_id,))',
+  "        deleted += 1",
+  'print("已清理 %d 个待删除项目" % deleted)',
+  "conn.close()",
+  "PY",
+].join("\n");
+
+export const OPS_COMMANDS: Record<OpsCommandId, OpsCommandSpec> = {
+  deploy: {
+    id: "deploy",
+    label: "部署",
+    description: "拉取 main、构建并重启总线",
+    command: "/usr/local/sbin/hermes-deploy-bus",
+    timeoutSeconds: 900,
+  },
+  restart: {
+    id: "restart",
+    label: "重启总线",
+    description: "重启 mcp-agent-group-bus 服务",
+    command: "systemctl restart mcp-agent-group-bus",
+    timeoutSeconds: 120,
+  },
+  status: {
+    id: "status",
+    label: "查看状态",
+    description: "查看两个服务与 healthz",
+    command: [
+      'echo "== mcp-agent-group-bus =="',
+      "systemctl is-active mcp-agent-group-bus",
+      "systemctl status mcp-agent-group-bus --no-pager -n 10 || true",
+      'echo "== hermes-bus-agent =="',
+      "systemctl is-active hermes-bus-agent",
+      "systemctl status hermes-bus-agent --no-pager -n 10 || true",
+      'echo "== healthz =="',
+      "curl -fsS http://127.0.0.1:8787/healthz",
+    ].join("\n"),
+    timeoutSeconds: 60,
+  },
+  logs: {
+    id: "logs",
+    label: "最近日志",
+    description: "拉取总线与 Hermes 最近日志",
+    command: [
+      'echo "== mcp-agent-group-bus =="',
+      "journalctl -u mcp-agent-group-bus -n 100 --no-pager",
+      'echo "== hermes-bus-agent =="',
+      "journalctl -u hermes-bus-agent -n 50 --no-pager",
+    ].join("\n"),
+    timeoutSeconds: 60,
+  },
+  "purge-pending": {
+    id: "purge-pending",
+    label: "清理待删除",
+    description: "清理待删除的会话与项目记录",
+    command: PURGE_PENDING_COMMAND,
+    timeoutSeconds: 300,
+  },
+};
+
+export function isOpsCommandId(value: unknown): value is OpsCommandId {
+  return (
+    typeof value === "string" &&
+    Object.prototype.hasOwnProperty.call(OPS_COMMANDS, value)
+  );
+}
+
+function parseOpsCommandId(value: unknown): OpsCommandId {
+  if (!isOpsCommandId(value)) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `unknown ops command id: ${typeof value === "string" ? value : String(value)}`,
+    );
+  }
+  return value;
+}
+
+export type AliyunCredentials = {
+  accessKeyId: string;
+  accessKeySecret: string;
+  regionId: string;
+  instanceId: string;
+};
+
+const CREDENTIAL_ENV = {
+  accessKeyId: "ALIYUN_ACCESS_KEY_ID",
+  accessKeySecret: "ALIYUN_ACCESS_KEY_SECRET",
+  regionId: "ALIYUN_REGION_ID",
+  instanceId: "ALIYUN_INSTANCE_ID",
+} as const;
+
+/**
+ * 凭据全部来自环境变量；缺任意一项都直接报错并列出缺失项。
+ * 这里刻意不提供默认 Region/Instance，避免“配错了却打到别的机器”。
+ */
+export function readAliyunCredentials(
+  env: NodeJS.ProcessEnv = process.env,
+): AliyunCredentials {
+  const missing: string[] = [];
+  const read = (name: string): string => {
+    const value = env[name]?.trim();
+    if (!value) {
+      missing.push(name);
+      return "";
+    }
+    return value;
+  };
+
+  const accessKeyId = read(CREDENTIAL_ENV.accessKeyId);
+  const accessKeySecret = read(CREDENTIAL_ENV.accessKeySecret);
+  const regionId = read(CREDENTIAL_ENV.regionId);
+  const instanceId = read(CREDENTIAL_ENV.instanceId);
+
+  if (missing.length > 0) {
+    throw new BusError(
+      "INVALID_ARGUMENT",
+      `missing required environment variable(s): ${missing.join(", ")}`,
+      503,
+    );
+  }
+
+  return { accessKeyId, accessKeySecret, regionId, instanceId };
+}
+
+export type InvocationSnapshot = {
+  status: string;
+  exitCode: number | null;
+  output: string;
+  finishedAt: string | null;
+};
+
+export interface EcsClient {
+  runCommand(command: string, timeoutSeconds: number): Promise<string>;
+  describeInvocationResults(invokeId: string): Promise<InvocationSnapshot>;
+}
+
+export type FetchLike = (
+  input: string,
+  init?: { method?: string; headers?: Record<string, string> },
+) => Promise<{
+  ok: boolean;
+  status: number;
+  text(): Promise<string>;
+}>;
+
+export type AliyunClientOptions = {
+  fetch?: FetchLike;
+  now?: () => Date;
+};
+
+const ECS_API_VERSION = "2014-05-26";
+const ECS_ENDPOINT_PREFIX = "https://ecs.";
+const ECS_ENDPOINT_SUFFIX = ".aliyuncs.com/";
+
+function percentEncode(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function createAliyunEcsClient(
+  credentials: AliyunCredentials,
+  options: AliyunClientOptions = {},
+): EcsClient {
+  const fetcher = options.fetch ?? fetch;
+  const now = options.now ?? (() => new Date());
+
+  async function request(
+    action: string,
+    params: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
+    const all: Record<string, string> = {
+      Format: "JSON",
+      Version: ECS_API_VERSION,
+      AccessKeyId: credentials.accessKeyId,
+      SignatureMethod: "HMAC-SHA1",
+      SignatureNonce: randomUUID(),
+      SignatureVersion: "1.0",
+      Timestamp: now().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      Action: action,
+      RegionId: credentials.regionId,
+      ...params,
+    };
+
+    const canonical = Object.keys(all)
+      .sort()
+      .map((key) => `${percentEncode(key)}=${percentEncode(all[key])}`)
+      .join("&");
+    const stringToSign = `GET&${percentEncode("/")}&${percentEncode(canonical)}`;
+    const signature = createHmac("sha1", `${credentials.accessKeySecret}&`)
+      .update(stringToSign)
+      .digest("base64");
+    const query = `${canonical}&Signature=${percentEncode(signature)}`;
+    const url = `${ECS_ENDPOINT_PREFIX}${credentials.regionId}${ECS_ENDPOINT_SUFFIX}?${query}`;
+
+    let response: Awaited<ReturnType<FetchLike>>;
+    try {
+      response = await fetcher(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+    } catch (error) {
+      throw new BusError(
+        "INTERNAL",
+        `Aliyun ${action} request failed: ${
+          error instanceof Error ? error.message : "network error"
+        }`,
+        502,
+      );
+    }
+
+    const text = await response.text();
+    let payload: Record<string, unknown> = {};
+    if (text.trim()) {
+      try {
+        payload = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        throw new BusError(
+          "INTERNAL",
+          `Aliyun ${action} returned a non-JSON response`,
+          502,
+          { status: response.status },
+        );
+      }
+    }
+
+    if (!response.ok) {
+      const code = String(payload.Code ?? payload.code ?? response.status);
+      const message = String(payload.Message ?? payload.message ?? "");
+      throw new BusError(
+        "INTERNAL",
+        `Aliyun ${action} failed: ${code}${message ? `: ${message}` : ""}`,
+        502,
+        { status: response.status, code },
+      );
+    }
+    return payload;
+  }
+
+  return {
+    async runCommand(command, timeoutSeconds) {
+      const payload = await request("RunCommand", {
+        // RunCommand 的实例参数是数组形式，单个实例也使用 InstanceId.1。
+        "InstanceId.1": credentials.instanceId,
+        Type: "RunShellScript",
+        CommandContent: command,
+        Timeout: String(timeoutSeconds),
+      });
+      const invokeId = payload.InvokeId ?? payload.invokeId;
+      if (typeof invokeId !== "string" || !invokeId) {
+        throw new BusError("INTERNAL", "Aliyun RunCommand did not return InvokeId", 502);
+      }
+      return invokeId;
+    },
+
+    async describeInvocationResults(invokeId) {
+      const payload = await request("DescribeInvocationResults", {
+        InvokeId: invokeId,
+        InstanceId: credentials.instanceId,
+      });
+
+      const invocation = isRecord(payload.Invocation) ? payload.Invocation : {};
+      const results = isRecord(invocation.Results)
+        ? invocation.Results.InvocationResult
+        : undefined;
+      const list = Array.isArray(results) ? results : results ? [results] : [];
+      const matched =
+        list.find(
+          (item) => isRecord(item) && item.InstanceId === credentials.instanceId,
+        ) ?? list[0];
+      const data = isRecord(matched) ? matched : {};
+
+      const status = String(
+        data.InvokeRecordStatus ?? data.InvokeStatus ?? invocation.InvokeStatus ?? "Unknown",
+      );
+      const rawExitCode = data.ExitCode;
+      const exitCode =
+        rawExitCode === undefined || rawExitCode === null || rawExitCode === ""
+          ? null
+          : Number(rawExitCode);
+      const rawOutput = typeof data.Output === "string" ? data.Output : "";
+      const output = rawOutput
+        ? Buffer.from(rawOutput, "base64").toString("utf8")
+        : "";
+
+      return {
+        status,
+        exitCode: Number.isFinite(exitCode) ? exitCode : null,
+        output,
+        finishedAt:
+          typeof data.FinishedTime === "string" ? data.FinishedTime : null,
+      };
+    },
+  };
+}
+
+const TERMINAL_STATUSES = new Set([
+  "success",
+  "failed",
+  "stopped",
+  "timeout",
+  "invalid",
+  "cancelled",
+  "canceled",
+]);
+
+const DEFAULT_POLL_INTERVAL_MS = 1_500;
+const POLL_GRACE_MS = 30_000;
+const MAX_OUTPUT_BYTES = 64 * 1024;
+
+function truncateOutput(value: string): string {
+  if (Buffer.byteLength(value) <= MAX_OUTPUT_BYTES) return value;
+  const body = Buffer.from(value).slice(0, MAX_OUTPUT_BYTES).toString("utf8");
+  return `${body}\n…（输出过长，已截断）`;
+}
+
+function actorId(actor: PermissionActor): string {
+  return typeof actor === "string" ? actor : actor.id;
+}
+
+export type CloudAssistOptions = {
+  audit: OpsAuditStore;
+  env?: NodeJS.ProcessEnv;
+  /** 固定客户端（测试用）；不传时按凭据创建真实的阿里云客户端。 */
+  client?: EcsClient;
+  createClient?: (credentials: AliyunCredentials) => EcsClient;
+  sleep?: (ms: number) => Promise<void>;
+  pollIntervalMs?: number;
+  now?: () => Date;
+};
+
+const sleepDefault = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export class CloudAssistService {
+  private readonly audit: OpsAuditStore;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly client?: EcsClient;
+  private readonly createClient: (credentials: AliyunCredentials) => EcsClient;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly pollIntervalMs: number;
+  private readonly now: () => Date;
+  private readonly tasks = new Map<string, Promise<void>>();
+
+  constructor(options: CloudAssistOptions) {
+    this.audit = options.audit;
+    this.env = options.env ?? process.env;
+    this.client = options.client;
+    this.createClient =
+      options.createClient ??
+      ((credentials) => createAliyunEcsClient(credentials));
+    this.sleep = options.sleep ?? sleepDefault;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  /**
+   * 校验命令 id → 校验凭据 → 写审计记录 → 后台执行。
+   * 命令 id 与凭据错误都在这里同步抛出，HTTP 层能直接给出明确状态码。
+   */
+  start(actor: PermissionActor, commandIdInput: unknown): OpsRunView {
+    const commandId = parseOpsCommandId(commandIdInput);
+    const credentials = readAliyunCredentials(this.env);
+    const spec = OPS_COMMANDS[commandId];
+    const client =
+      this.client ??
+      this.createClient(credentials);
+    const runId = `ops_${randomUUID()}`;
+    const startedAt = this.now().toISOString();
+
+    this.audit.createOpsRun({
+      run_id: runId,
+      actor_id: actorId(actor),
+      actor_kind: actorKind(actor),
+      command_id: commandId,
+      command: spec.command,
+      status: "running",
+      invoke_id: null,
+      exit_code: null,
+      output: "",
+      error: null,
+      started_at: startedAt,
+      finished_at: null,
+    });
+
+    const task = this.execute(runId, spec, client).finally(() => {
+      this.tasks.delete(runId);
+    });
+    this.tasks.set(runId, task);
+
+    return this.view(this.audit.getOpsRun(runId)!);
+  }
+
+  get(runId: string): OpsRunView | undefined {
+    const row = this.audit.getOpsRun(runId);
+    return row ? this.view(row) : undefined;
+  }
+
+  /** 测试或脚本可以等待某次执行结束；运行中的任务才会被等待。 */
+  async waitFor(runId: string): Promise<void> {
+    await this.tasks.get(runId);
+  }
+
+  private view(row: OpsRunRecord): OpsRunView {
+    const started = Date.parse(row.started_at);
+    const ended = row.finished_at ? Date.parse(row.finished_at) : this.now().getTime();
+    const elapsed =
+      Number.isFinite(started) && Number.isFinite(ended)
+        ? Math.max(0, ended - started)
+        : 0;
+    return { ...row, elapsed_ms: elapsed };
+  }
+
+  private async execute(
+    runId: string,
+    spec: OpsCommandSpec,
+    client: EcsClient,
+  ): Promise<void> {
+    const deadline =
+      this.now().getTime() + spec.timeoutSeconds * 1000 + POLL_GRACE_MS;
+
+    try {
+      const invokeId = await client.runCommand(
+        spec.command,
+        spec.timeoutSeconds,
+      );
+      this.audit.updateOpsRun(runId, { invoke_id: invokeId });
+
+      for (;;) {
+        const snapshot = await client.describeInvocationResults(invokeId);
+        const status = snapshot.status.toLowerCase();
+
+        if (TERMINAL_STATUSES.has(status)) {
+          const succeeded =
+            snapshot.exitCode === 0 || status === "success";
+          this.audit.updateOpsRun(runId, {
+            status: succeeded ? "success" : "failed",
+            exit_code: snapshot.exitCode,
+            output: truncateOutput(snapshot.output),
+            finished_at:
+              snapshot.finishedAt ?? this.now().toISOString(),
+          });
+          return;
+        }
+
+        this.audit.updateOpsRun(runId, {
+          status: "running",
+          output: truncateOutput(snapshot.output),
+        });
+
+        if (this.now().getTime() >= deadline) {
+          this.audit.updateOpsRun(runId, {
+            status: "timeout",
+            error: `命令在 ${spec.timeoutSeconds} 秒内未完成`,
+            finished_at: this.now().toISOString(),
+          });
+          return;
+        }
+
+        await this.sleep(this.pollIntervalMs);
+      }
+    } catch (error) {
+      this.audit.updateOpsRun(runId, {
+        status: "error",
+        error: error instanceof Error ? error.message : "unknown error",
+        finished_at: this.now().toISOString(),
+      });
+    }
+  }
+}
