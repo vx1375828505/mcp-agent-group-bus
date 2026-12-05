@@ -212,7 +212,7 @@ afterEach(async () => {
 });
 
 describe("web page", () => {
-  it("serves the page and its native assets under 220 KB uncompressed", async () => {
+  it("serves the page and its native assets under 240 KB uncompressed", async () => {
     const page = await api("/");
     expect(page.status).toBe(200);
     expect(page.headers.get("content-type")).toContain("text/html");
@@ -227,7 +227,7 @@ describe("web page", () => {
     const total = Buffer.byteLength(pageText) +
       Buffer.byteLength(await css.text()) +
       Buffer.byteLength(await js.text());
-    expect(total).toBeLessThan(220 * 1024);
+    expect(total).toBeLessThan(240 * 1024);
   });
 
   it("ships the free-form ops command, copy and audit history entry points", async () => {

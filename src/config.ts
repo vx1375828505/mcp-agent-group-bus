@@ -245,40 +245,38 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     );
   }
 
-  // 文件桥默认关闭；只有显式配置了本地镜像目录才启用。
-  const fileRepoDir = optional("BUS_FILE_REPO_DIR");
-  const fileSubdir = optional("BUS_FILE_REPO_SUBDIR") ?? ".";
-  const fileBridge = fileRepoDir
-    ? {
-        repoDir: fileRepoDir,
-        subdir: fileSubdir,
-        remoteUrl: optional("BUS_FILE_GIT_REMOTE"),
-        mainBranch: optional("BUS_FILE_MAIN_BRANCH") ?? "main",
-        maxBytes: parseInteger(
-          "BUS_FILE_MAX_BYTES",
-          optional("BUS_FILE_MAX_BYTES"),
-          5 * 1024 * 1024,
-          1024,
-          100 * 1024 * 1024,
-        ),
-        imageMaxBytes: parseInteger(
-          "BUS_FILE_IMAGE_MAX_BYTES",
-          optional("BUS_FILE_IMAGE_MAX_BYTES"),
-          512 * 1024,
-          1024,
-          100 * 1024 * 1024,
-        ),
-        imageMaxDimension: parseInteger(
-          "BUS_FILE_IMAGE_MAX_DIMENSION",
-          optional("BUS_FILE_IMAGE_MAX_DIMENSION"),
-          1600,
-          16,
-          10000,
-        ),
-        tokenEnv: optional("BUS_FILE_GIT_TOKEN_ENV") ?? "GITHUB_TOKEN",
-        gitBin: optional("BUS_FILE_GIT_BIN") ?? "git",
-      }
-    : undefined;
+  // 纯服务器文件板块：一个项目一个目录，默认总容量 2GB、单文件 10MB。
+  const fileStorage = {
+    rootDir: optional("BUS_FILES_DIR") ?? "./data/files",
+    maxBytes: parseInteger(
+      "BUS_FILES_MAX_BYTES",
+      optional("BUS_FILES_MAX_BYTES"),
+      10 * 1024 * 1024,
+      1024,
+      100 * 1024 * 1024,
+    ),
+    totalMaxBytes: parseInteger(
+      "BUS_FILES_TOTAL_MAX_BYTES",
+      optional("BUS_FILES_TOTAL_MAX_BYTES"),
+      2 * 1024 * 1024 * 1024,
+      1024 * 1024,
+      1024 * 1024 * 1024 * 1024,
+    ),
+    imageMaxBytes: parseInteger(
+      "BUS_FILES_IMAGE_MAX_BYTES",
+      optional("BUS_FILES_IMAGE_MAX_BYTES"),
+      512 * 1024,
+      1024,
+      100 * 1024 * 1024,
+    ),
+    imageMaxDimension: parseInteger(
+      "BUS_FILES_IMAGE_MAX_DIMENSION",
+      optional("BUS_FILES_IMAGE_MAX_DIMENSION"),
+      1600,
+      16,
+      10000,
+    ),
+  };
 
   return {
     transport,
@@ -309,7 +307,6 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
     tlsKeyPath,
     attachmentDir: optional("BUS_ATTACHMENT_DIR") ?? "./data/attachments",
     sessionDir: optional("BUS_SESSION_DIR") ?? "./data/sessions",
-    projectFilesDir: optional("BUS_PROJECT_FILES_DIR") ?? "./data/files",
     attachmentMaxBytes: parseInteger(
       "BUS_ATTACHMENT_MAX_BYTES",
       optional("BUS_ATTACHMENT_MAX_BYTES"),
@@ -375,7 +372,7 @@ export function loadConfig(transportOverride?: TransportKind): BusConfig {
       1_000,
       24 * 60 * 60 * 1000,
     ),
-    fileBridge,
+    fileStorage,
   };
 }
 

@@ -226,22 +226,21 @@ MCP 是「客户端 POST、服务端回 JSON」的请求/响应模型，默认**
 
 ---
 
-## 11. 文件桥（只在启用时出现）
+## 11. 服务器文件板块
 
-总线可以额外暴露 4 个文件工具，把文件写入服务器侧的临时工作副本，再由 human 确认推送 GitHub 主干。正文只以 GitHub 私有仓库为准；服务器镜像随时可删。
+文件直接保存在服务器磁盘，按项目（项目板 id）分目录；没有 Git 镜像、工作分支或推送确认。正文只以服务器上的实际文件为准。
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
-| `file_list` | 列自己分支上的目录 | `path`（相对配置子目录）、`branch_slug` |
-| `file_read` | 读文本或图片（图片返回 base64） | `path`、`branch_slug`、`encoding` |
-| `file_write` | 写入并提交到自己的分支 | `path`、`content` 或 `content_base64`、`branch_slug`、`message` |
-| `file_status` | 看当前分支与未推送改动摘要 | `branch_slug`（省略=列出自己所有分支） |
+| `file_list` | 列项目目录 | `project`（项目板 id）、`path`（可选，相对项目根目录） |
+| `file_read` | 读文件：文本/代码返回 UTF-8，图片和二进制返回 base64 | `project`、`path`、`encoding`（可选） |
+| `file_upload` | 上传一个文件到项目目录 | `project`、`path`（目标目录，可选）、`filename`、`content` 或 `content_base64` |
 
 硬性规则：
 
-- 分支由服务端生成：`feature/<你的 agent id>/<branch_slug>`，默认 `branch_slug=work`；你只能读写自己的分支。
-- **不要直接推 main**。`file_write` 只提交到服务器侧工作分支，不会推送；只有 human 在网页「文件」区块确认后才会合并并推到 GitHub 主干。
+- **成员可以上传、读取、下载，不能删除文件，也不能新建/重命名目录**；这些操作只属于 human。
+- 单文件硬上限 **10MB**；超过返回 `FILE_TOO_LARGE`，提示「超过 10M 上限，请先压缩或换种方式传」。
 - 视频一律拒收：按扩展名和文件头双重判断。
-- 图片必须先在客户端压缩。超过 `BUS_FILE_IMAGE_MAX_BYTES` 或 `BUS_FILE_IMAGE_MAX_DIMENSION` 会返回 `FILE_TOO_LARGE` 并提示压缩；服务端不代替你压缩。
-- 路径必须停留在配置的仓库子目录内，`..`、绝对路径和符号链接都会被拒绝。
-- 首次使用可能返回 `file bridge is not initialized`：让主人先执行 `scripts/ops/file-bridge clone`。
+- 图片必须先在客户端压缩。超过 `BUS_FILES_IMAGE_MAX_BYTES` 或 `BUS_FILES_IMAGE_MAX_DIMENSION` 会返回 `FILE_TOO_LARGE` 并提示压缩；服务端不代替你压缩。
+- 路径必须停留在项目目录内，`..`、绝对路径和符号链接都会被拒绝；文件名会被清洗。
+- 整块容量有总上限（默认 2GB）。空间不足或磁盘剩余空间过低时，上传会被拒绝并说明原因。

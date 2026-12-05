@@ -216,7 +216,7 @@ describe("HTTP auth modes", () => {
     const payload = (await response.json()) as {
       result: { tools: Array<{ name: string }> };
     };
-    expect(payload.result.tools).toHaveLength(9);
+    expect(payload.result.tools).toHaveLength(12);
   });
 
   it("password mode still requires a token", async () => {
@@ -230,7 +230,7 @@ describe("HTTP auth modes", () => {
 });
 
 describe("HTTP transport MCP", () => {
-  it("initializes and lists exactly nine tools", async () => {
+  it("initializes and lists exactly twelve tools", async () => {
     const init = await rpc(
       {
         jsonrpc: "2.0",
@@ -261,6 +261,9 @@ describe("HTTP transport MCP", () => {
       "board_list",
       "board_post",
       "board_release",
+      "file_list",
+      "file_read",
+      "file_upload",
       "get_latest_id",
       "list_members",
       "read_messages",

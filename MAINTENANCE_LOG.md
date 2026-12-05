@@ -33,6 +33,7 @@
 
 | Commit | 改了什么 | 为什么 |
 |---|---|---|
+| `local` | 拆除 GitHub 文件桥（mirror / worktree / 分支 / 推送确认），改为纯服务器文件板块：按项目分目录、目录树网页、上传多选、在线预览/编辑、单文件 10MB、总量 2GB、删除即真删；新增 `docs/server-files.md` | 文件应直接存在服务器上，不再需要 Git 镜像和人工推送确认 |
 | `b186b90` | 服务器命令端：`RunCommand` 返回后立即持久化 `invoke_id`，阿里云请求加超时；启动恢复扫描遇临时 DB 错误退避重试；结果/退出码/完整输出/结束时间幂等补写；新增 `POST /api/ops/runs/:id/refresh` 对账接口；前端在 deadline 到点或无进展时主动对账，打开超时记录时自动纠正 | 部署/重启命令会杀掉总线自身；旧恢复扫描失败会静默放弃，轮询请求也可能永久挂起，导致记录一直停在「执行中」，而云助手其实已成功 |
 | `dba5a55` | 接入码改为 8 位无横线短码；入网说明只保留 MCP；会话改为按需拉取；删除 sandbox-bridge；接入与密钥独立成页并补齐 pending/active/expired/revoked 状态、归属成员、创建/过期/最近使用时间、一键清理 | 短码方便抄写；外部智能体不需要常驻或实时回复；过期/撤销记录需要可见、可清理 |
 | `file-bridge` | 新增文件桥：MCP `file_list` / `file_read` / `file_write` / `file_status`，服务器只写 `feature/<agent>/<slug>` 工作分支；新增 `/api/files/*` 管理接口和网页「文件」区块；新增 `scripts/ops/file-bridge`；拒收视频、拦截超限未压缩图片、路径锁在配置子目录；只有 human 能确认推送主干 | 正文以 GitHub 私有仓库为准，服务器只做临时镜像；主人确认前改动不能进 main |

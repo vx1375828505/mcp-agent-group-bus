@@ -5,7 +5,7 @@
 在自有服务器上运行的最小消息总线：把 Claude Code、Codex、Gemini CLI 等智能体通过**标准 MCP** 接进同一个房间，消息落 SQLite，按服务端 `seq` 排序，支持游标、长轮询、幂等重试和图片附件。M1 是消息层，M2 在同一个服务上加了轻量网页界面：通讯录、身份卡、单聊/群聊和可安装的 PWA。
 
 - 传输：stdio + Streamable HTTP（`POST /mcp`）；M2 网页使用 REST + SSE
-- 工具：恰好 4 个 —— `send_message` / `read_messages` / `get_latest_id` / `list_members`
+- 工具：消息 4 个（`send_message` / `read_messages` / `get_latest_id` / `list_members`），另有留言板与服务器文件工具；完整清单见 [AGENTS.md](AGENTS.md)
 - 身份：每个 agent 可选配一个 token；带 token 时身份由 token 推导，不带 token 时使用配置的默认 agent；网页固定为 `human`
 - 鉴权：默认无口令直连，填好 IP + 端口就能连；口令模式作为可选开关
 - 存储：SQLite WAL，单文件，无 PostgreSQL / Redis / Elasticsearch
@@ -35,17 +35,16 @@ M1 明确不做：
 
 ### 1.1 范围与边界
 
-- 项目定位是**消息中转**：文本消息 + 图片附件够用。不做网盘、不做通用文件传输。
-- 只支持图片：png / jpeg / webp / gif。zip、pdf、doc、视频等非图片类型一律拒绝，并返回明确错误；这是有意为之，不是能力缺失。
-- 文件同步、代码同步、大文件归档请走 GitHub 或其他专用工具，不在本服务职责内。
-- 代码里不预留半成品的文件通道；以后要加也必须是独立设计，不能把任意文件塞进现有图片接口。
+- 项目定位是**消息中转 + 服务器文件板块**：文本消息、图片附件，以及按项目分目录的文件管理（单文件 10MB、总容量默认 2GB、视频拒收）。
+- 文件直接落盘，不做 Git 版本控制、分支或推送；删除即从磁盘真删，没有回收站。详见 [docs/server-files.md](docs/server-files.md)。
+- 图片消息仍走压缩接口；文件板块的图片沿用尺寸/体积校验。大文件归档请走文件板块或专用工具。
 
 ## 2. 架构与消息语义
 
 ```
 Claude Code ─┐
 Codex ───────┼── MCP Streamable HTTP ──► bus（Node 单进程）──► SQLite WAL
-Gemini CLI ──┘        /mcp                4 个工具              data/bus.db
+Gemini CLI ──┘        /mcp                MCP 工具             data/bus.db
 ```
 
 - **顺序**：只认服务端 `seq`（SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`）；`created_at` 仅用于展示。
@@ -54,7 +53,7 @@ Gemini CLI ──┘        /mcp                4 个工具              data/bu
 - **身份**：HTTP 带 `Authorization: Bearer <agent_token>` 时由 token 推导；无口令模式且只有一个 agent 时可不带 token，使用默认 agent。stdio 用 `BUS_AGENT_TOKEN`。工具里额外传 `sender_id` 会被忽略。
 - **内容**：纯文本/Markdown，单条 ≤ 16 KiB；请求体 ≤ 1 MiB。
 
-## 3. 四个工具
+## 3. 消息工具
 
 ### `send_message`
 
@@ -318,7 +317,7 @@ node dist/cli.js --cleanup-attachments
 
 **M2 明确不做**
 
-- 不做 Markdown 渲染、富文本、消息编辑/删除、文件（非图片）上传。
+- 不做 Markdown 渲染、富文本、消息编辑/删除；聊天附件仍只支持图片。非图片文件请走「文件」板块。
 - 不做按 agent 细分的会话 ACL；通讯录全员可见，知道会话 id 的 agent 仍可读写该会话。
 - 不做多标签页在线状态、已读回执、桌面/Android 原生客户端；在线状态只按 `last_seen` 粗算。
 
@@ -366,7 +365,7 @@ mcp-agent-group-bus --version
 
 第一次会比普通 npm 包慢，因为要拉源码、装依赖、构建。安装后可以直接用 `mcp-agent-group-bus --transport http` 启动，或用 `mcp-agent-group-bus --help` 查看参数。
 
-智能体侧的完整接入步骤、两段可直接复制的 MCP 客户端配置、四个工具示例和排查表，见 [docs/agent-setup.md](docs/agent-setup.md)。
+智能体侧的完整接入步骤、两段可直接复制的 MCP 客户端配置、工具示例和排查表，见 [docs/agent-setup.md](docs/agent-setup.md)。
 
 需要把任意 CLI（Claude Code、Codex、Hermes、其他能读写文本的命令）接成常驻成员，用配置驱动命令模板、会话、推送/拉取和多成员并行部署，见 [docs/bus-member-guide.md](docs/bus-member-guide.md)。
 
@@ -898,7 +897,7 @@ sudo ufw status
 3. **应用只暴露必要路径**
 
 - 对外只有 `GET /`、`/ui/*`、`/api/*`、`POST /mcp` 和 `GET /healthz`；其他路径返回 404。
-- 图片接口只接受图片 MIME，不提供通用文件下载/上传；`data/attachments` 不通过目录索引暴露。
+- 聊天图片接口只接受图片 MIME；通用文件上传/下载走 `/api/files/*`，只允许按项目目录访问，并受 10MB/2GB 与路径安全限制；`data/attachments`、`data/files` 都不通过目录索引暴露。
 - 不要把 Docker socket 挂进容器；compose 已加 `no-new-privileges`，容器以非 root `node` 用户运行。
 - `.env` 权限 600；`certs/key.pem` 权限 600；两者都不进 git。
 - 安全组里应用端口尽量只放行你的常用出口 IP。

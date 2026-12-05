@@ -1,13 +1,12 @@
 import { spawn } from "node:child_process";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MessageStore, openDatabase } from "../src/db.js";
 import { BusError } from "../src/errors.js";
-import { FileBridge } from "../src/files.js";
+import { FileService } from "../src/files.js";
 import { createBusHttpServer } from "../src/http.js";
 import { HUMAN_AGENT, MessageService } from "../src/service.js";
 import type { AgentConfig, BusConfig } from "../src/types.js";
@@ -38,6 +37,13 @@ const baseConfig: BusConfig = {
   attachmentMaxBytes: 10 * 1024 * 1024,
   attachmentRetentionDays: 30,
   attachmentKeepOriginal: false,
+  fileStorage: {
+    rootDir: "./data/files",
+    maxBytes: 10 * 1024 * 1024,
+    totalMaxBytes: 2 * 1024 * 1024 * 1024,
+    imageMaxBytes: 512 * 1024,
+    imageMaxDimension: 1600,
+  },
 };
 
 function captureError(fn: () => unknown): BusError {
@@ -47,42 +53,6 @@ function captureError(fn: () => unknown): BusError {
     return error as BusError;
   }
   throw new Error("expected the call to fail");
-}
-
-function git(cwd: string, args: string[]) {
-  return spawnSync("git", args, { cwd, encoding: "utf8" });
-}
-
-function gitOut(cwd: string, args: string[]): string {
-  const result = git(cwd, args);
-  if (result.status !== 0) {
-    throw new Error(result.stderr || result.stdout || `git ${args.join(" ")} failed`);
-  }
-  return result.stdout;
-}
-
-function seedOrigin(root: string): string {
-  const origin = join(root, "origin.git");
-  const seed = join(root, "seed");
-  expect(git(root, ["init", "--bare", "--initial-branch=main", "origin.git"]).status).toBe(0);
-  expect(git(root, ["init", "--initial-branch=main", "seed"]).status).toBe(0);
-  mkdirSync(join(seed, "notes"), { recursive: true });
-  writeFileSync(join(seed, "notes", "existing.md"), "baseline\n");
-  expect(git(seed, ["add", "."]).status).toBe(0);
-  expect(
-    git(seed, [
-      "-c",
-      "user.name=seed",
-      "-c",
-      "user.email=seed@test.local",
-      "commit",
-      "-m",
-      "seed",
-    ]).status,
-  ).toBe(0);
-  expect(git(seed, ["remote", "add", "origin", origin]).status).toBe(0);
-  expect(git(seed, ["push", "-u", "origin", "main"]).status).toBe(0);
-  return origin;
 }
 
 describe("session records and soft delete", () => {
@@ -243,82 +213,77 @@ describe("project soft delete and restore", () => {
   });
 });
 
-describe("file module project classification", () => {
+describe("file module project folders", () => {
   let dir: string;
   let config: BusConfig;
-  let bridge: FileBridge;
+  let files: FileService;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "bus-files-lifecycle-"));
-    const origin = seedOrigin(dir);
     config = {
       ...baseConfig,
       dbPath: join(dir, "bus.db"),
-      fileBridge: {
-        repoDir: join(dir, "bridge"),
-        subdir: "notes",
-        remoteUrl: origin,
-        mainBranch: "main",
-        maxBytes: 4096,
+      fileStorage: {
+        rootDir: join(dir, "files"),
+        maxBytes: 10 * 1024 * 1024,
+        totalMaxBytes: 2 * 1024 * 1024 * 1024,
         imageMaxBytes: 2048,
         imageMaxDimension: 64,
-        tokenEnv: "GITHUB_TOKEN",
-        gitBin: "git",
       },
     };
-    bridge = new FileBridge(config.fileBridge!);
+    files = new FileService(config.fileStorage);
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("stores AI uploads under files/<project>/ and never in session or board folders", async () => {
-    const written = await bridge.write(agentA, {
+  it("keeps every project in its own folder and rejects escaping paths", async () => {
+    const written = await files.upload(agentA, {
       project: "brd_default",
-      path: "report.md",
-      content: "hello\n",
+      path: "",
+      filename: "report.md",
+      data: Buffer.from("hello\n"),
     });
-    expect(written.path).toBe("files/brd_default/report.md");
+    expect(written.path).toBe("report.md");
+    expect(existsSync(join(dir, "files", "brd_default", "report.md"))).toBe(true);
     expect(existsSync(join(dir, "sessions"))).toBe(false);
 
-    const read = bridge.read(agentA, { project: "brd_default", path: "report.md" });
+    const read = files.read("brd_default", { path: "report.md" });
     expect(read.content).toBe("hello\n");
 
-    const listed = bridge.list(agentA, { project: "brd_default" });
+    const listed = files.list("brd_default");
     expect(listed.entries.some((entry) => entry.name === "report.md")).toBe(true);
 
-    for (const path of ["sessions/secret.md", "boards/secret.md"]) {
-      const denied = await bridge
-        .write(agentA, { path, content: "x" })
-        .catch((error: BusError) => error);
-      expect(denied).toBeInstanceOf(BusError);
-      expect((denied as BusError).code).toBe("FORBIDDEN");
-    }
-
-    const otherProject = await bridge
-      .write(agentA, { project: "brd_default", path: "files/other/x.md", content: "x" })
+    const escape = await files
+      .upload(agentA, {
+        project: "brd_default",
+        path: "../escape",
+        filename: "x.md",
+        data: Buffer.from("x"),
+      })
       .catch((error: BusError) => error);
-    expect((otherProject as BusError).code).toBe("FORBIDDEN");
+    expect(escape).toBeInstanceOf(BusError);
+    expect((escape as BusError).code).toBe("INVALID_ARGUMENT");
   });
 
-  it("marks and restores all project files as pending delete", async () => {
-    await bridge.write(agentA, { project: "brd_default", path: "a.md", content: "a\n" });
-    await bridge.write(agentA, { project: "brd_default", path: "b.md", content: "b\n" });
+  it("marks and restores a project's files without deleting them", async () => {
+    for (const name of ["a.md", "b.md"]) {
+      await files.upload(agentA, {
+        project: "brd_default",
+        path: "",
+        filename: name,
+        data: Buffer.from(name),
+      });
+    }
 
-    const marked = bridge.markProjectPendingDelete("brd_default", "human");
+    const marked = files.markProjectPendingDelete("brd_default", "human");
     expect(marked.pending_delete).toBe(true);
-    expect(Object.keys(marked.files)).toEqual([
-      "files/brd_default/a.md",
-      "files/brd_default/b.md",
-    ]);
-    expect(existsSync(join(dir, "bridge", "projects", "brd_default.json"))).toBe(true);
+    expect(Object.keys(marked.files).sort()).toEqual(["a.md", "b.md"]);
 
-    const restored = bridge.restoreProject("brd_default");
+    const restored = files.restoreProject("brd_default");
     expect(restored.pending_delete).toBe(false);
-    expect(Object.keys(restored.files)).toHaveLength(2);
-    // 文件本身没有被物理删除。
-    expect(bridge.read(agentA, { project: "brd_default", path: "a.md" }).content).toBe("a\n");
+    expect(files.read("brd_default", { path: "a.md" }).content).toBe("a.md");
   });
 });
 
@@ -326,7 +291,7 @@ describe("human-only deletion endpoints", () => {
   let dir: string;
   let store: MessageStore;
   let service: MessageService;
-  let bridge: FileBridge;
+  let files: FileService;
   let server: Server;
   let baseUrl: string;
 
@@ -344,27 +309,22 @@ describe("human-only deletion endpoints", () => {
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "bus-lifecycle-http-"));
-    const origin = seedOrigin(dir);
     const config: BusConfig = {
       ...baseConfig,
       dbPath: join(dir, "bus.db"),
       sessionDir: join(dir, "sessions"),
-      fileBridge: {
-        repoDir: join(dir, "bridge"),
-        subdir: "notes",
-        remoteUrl: origin,
-        mainBranch: "main",
-        maxBytes: 4096,
+      fileStorage: {
+        rootDir: join(dir, "files"),
+        maxBytes: 10 * 1024 * 1024,
+        totalMaxBytes: 2 * 1024 * 1024 * 1024,
         imageMaxBytes: 2048,
         imageMaxDimension: 64,
-        tokenEnv: "GITHUB_TOKEN",
-        gitBin: "git",
       },
     };
     store = new MessageStore(openDatabase(config.dbPath));
     service = new MessageService(store, config);
-    bridge = new FileBridge(config.fileBridge!);
-    server = createBusHttpServer(config, service, undefined, undefined, undefined, bridge);
+    files = new FileService(config.fileStorage);
+    server = createBusHttpServer(config, service, undefined, undefined, undefined, files);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("failed to bind");
@@ -433,10 +393,11 @@ describe("human-only deletion endpoints", () => {
     expect(created.status).toBe(201);
     const board = ((await created.json()) as { board: { id: string } }).board;
 
-    await bridge.write(agentA, {
+    await files.upload(agentA, {
       project: board.id,
-      path: "report.md",
-      content: "project file\n",
+      path: "",
+      filename: "report.md",
+      data: Buffer.from("project file\n"),
     });
 
     const noConfirm = await postJson(`/api/boards/${board.id}/delete`, {});
@@ -453,7 +414,7 @@ describe("human-only deletion endpoints", () => {
     const deleted = await postJson(`/api/boards/${board.id}/delete`, { confirm: true });
     expect(deleted.status).toBe(200);
     expect(service.listDeletedBoards().some((item) => item.id === board.id)).toBe(true);
-    expect(bridge.projectStatus(board.id)).toMatchObject({
+    expect(files.projectStatus(board.id)).toMatchObject({
       pending_delete: true,
       deleted_by: "human",
     });
@@ -465,7 +426,7 @@ describe("human-only deletion endpoints", () => {
 
     const restored = await postJson(`/api/boards/${board.id}/restore`, {});
     expect(restored.status).toBe(200);
-    expect(bridge.projectStatus(board.id).pending_delete).toBe(false);
+    expect(files.projectStatus(board.id).pending_delete).toBe(false);
     expect(service.listBoards().some((item) => item.id === board.id)).toBe(true);
   });
 });

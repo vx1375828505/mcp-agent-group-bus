@@ -131,12 +131,23 @@
     opsHistoryNotice: $("#opsHistoryNotice"),
     fileView: $("#fileView"),
     fileDesc: $("#fileDesc"),
-    fileList: $("#fileList"),
+    fileTree: $("#fileTree"),
     fileRefresh: $("#fileRefresh"),
-    fileDiffWrap: $("#fileDiffWrap"),
-    fileDiffTitle: $("#fileDiffTitle"),
-    fileDiff: $("#fileDiff"),
-    fileDiffClose: $("#fileDiffClose"),
+    fileUploadBtn: $("#fileUploadBtn"),
+    fileUploadInput: $("#fileUploadInput"),
+    fileUsageText: $("#fileUsageText"),
+    fileUsageBar: $("#fileUsageBar"),
+    fileNewDir: $("#fileNewDir"),
+    fileRename: $("#fileRename"),
+    fileDelete: $("#fileDelete"),
+    filePreviewEmpty: $("#filePreviewEmpty"),
+    filePreviewBody: $("#filePreviewBody"),
+    filePreviewName: $("#filePreviewName"),
+    filePreviewMeta: $("#filePreviewMeta"),
+    filePreviewContent: $("#filePreviewContent"),
+    filePreviewDownload: $("#filePreviewDownload"),
+    filePreviewEdit: $("#filePreviewEdit"),
+    filePreviewSave: $("#filePreviewSave"),
     boardView: $("#boardView"),
     boardSelect: $("#boardSelect"),
     boardNewBtn: $("#boardNewBtn"),
@@ -263,8 +274,14 @@
     },
     files: {
       active: false,
-      branches: [],
+      projects: [],
+      tree: {},
+      expanded: new Set(),
+      selected: null,
+      preview: null,
+      editing: false,
       loading: false,
+      usage: null,
     },
     ops: {
       active: false,
@@ -477,7 +494,8 @@
     if (!Number.isFinite(value) || value <= 0) return "0 B";
     if (value < 1024) return `${value} B`;
     if (value < 1024 * 1024) return `${(value / 1024).toFixed(0)} KB`;
-    return `${(value / 1024 / 1024).toFixed(1)} MB`;
+    if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
+    return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
   }
 
   function uuid() {
@@ -2161,7 +2179,6 @@
     els.fileView.hidden = true;
     els.invitesView.hidden = true;
     els.opsView.hidden = true;
-    els.fileDiffWrap.hidden = true;
     els.messages.hidden = true;
     els.composer.hidden = true;
     els.pending.hidden = true;
@@ -2250,132 +2267,494 @@
     els.loadMore.hidden = true;
     els.roomMembersBtn.hidden = true;
     els.roomTitle.textContent = "文件";
-    els.roomMeta.textContent = "服务器侧工作分支 · 确认后推送 GitHub 主干";
+    els.roomMeta.textContent = "服务器磁盘 · 按项目分目录";
     setConnection("idle", "文件");
-    els.fileDiffWrap.hidden = true;
     await refreshFiles();
+  }
+
+  function fileKey(project, path) {
+    return `${project}:${path || ""}`;
+  }
+
+  function dirOf(path) {
+    const slash = path.lastIndexOf("/");
+    return slash === -1 ? "" : path.slice(0, slash);
+  }
+
+  function selectedFolder() {
+    const selected = state.files.selected;
+    if (!selected) return null;
+    if (selected.type === "dir") return { project: selected.project, path: selected.path || "" };
+    return { project: selected.project, path: dirOf(selected.path) };
   }
 
   async function refreshFiles() {
     state.files.loading = true;
     renderFiles();
     try {
-      const payload = await api("/api/files/pending");
-      state.files.branches = payload.branches || [];
-      els.fileDesc.textContent =
-        `主干 ${payload.main || "main"} · 子目录 ${payload.subdir || "."}。` +
-        "智能体的改动只停在服务器侧工作分支；确认后才合并并推送到 GitHub 主干。";
+      const [boardsPayload, usagePayload] = await Promise.all([
+        api("/api/boards"),
+        api("/api/files/usage"),
+      ]);
+      state.files.projects = boardsPayload.boards || [];
+      state.files.usage = usagePayload.usage || null;
+      if (state.files.selected) {
+        const exists = state.files.projects.some(
+          (board) => board.id === state.files.selected.project,
+        );
+        if (!exists) {
+          state.files.selected = null;
+          state.files.preview = null;
+        }
+      }
+      for (const key of [...state.files.expanded]) {
+        const split = key.indexOf(":");
+        const project = key.slice(0, split);
+        const path = key.slice(split + 1);
+        if (!state.files.projects.some((board) => board.id === project)) {
+          state.files.expanded.delete(key);
+          continue;
+        }
+        await loadTree(project, path).catch(() => undefined);
+      }
+      renderUsage();
+      updateFileDesc();
     } catch (error) {
-      state.files.branches = [];
-      if (error.status !== 401) toast(error.message || "加载待推送变更失败");
+      if (error.status !== 401) toast(error.message || "加载文件失败");
     } finally {
       state.files.loading = false;
       renderFiles();
     }
   }
 
+  async function loadTree(project, path) {
+    const payload = await api(
+      `/api/files?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path || "")}`,
+    );
+    state.files.tree[fileKey(project, path)] = payload.entries || [];
+    if (payload.usage) {
+      state.files.usage = payload.usage;
+      renderUsage();
+    }
+    return payload.entries || [];
+  }
+
+  function renderUsage() {
+    const usage = state.files.usage;
+    if (!usage) {
+      els.fileUsageText.textContent = "已用 0B / 2G";
+      els.fileUsageBar.style.width = "0%";
+      return;
+    }
+    const percent = usage.limit_bytes
+      ? Math.min(100, (usage.used_bytes / usage.limit_bytes) * 100)
+      : 0;
+    els.fileUsageText.textContent =
+      `已用 ${formatBytes(usage.used_bytes)} / ${formatBytes(usage.limit_bytes)}` +
+      (usage.free_bytes !== null && usage.free_bytes !== undefined
+        ? ` · 磁盘剩余 ${formatBytes(usage.free_bytes)}`
+        : "");
+    els.fileUsageBar.style.width = `${percent}%`;
+  }
+
   function renderFiles() {
-    els.fileList.replaceChildren();
-    if (state.files.loading) {
+    els.fileTree.replaceChildren();
+    if (state.files.loading && state.files.projects.length === 0) {
       const loading = document.createElement("div");
       loading.className = "board-empty";
       loading.textContent = "加载中…";
-      els.fileList.append(loading);
+      els.fileTree.append(loading);
       return;
     }
-    if (state.files.branches.length === 0) {
+    if (state.files.projects.length === 0) {
       const empty = document.createElement("div");
       empty.className = "board-empty";
-      empty.textContent = "没有待推送的变更。";
-      els.fileList.append(empty);
+      empty.textContent = "还没有项目板。先在「项目」里新建一个。";
+      els.fileTree.append(empty);
       return;
     }
-    for (const branch of state.files.branches) {
-      const card = document.createElement("div");
-      card.className = "file-branch";
-      card.dataset.branch = branch.branch;
+    for (const board of state.files.projects) {
+      appendTreeNode(els.fileTree, board.id, {
+        name: board.name,
+        path: "",
+        type: "dir",
+        root: true,
+      });
+    }
+  }
 
-      const head = document.createElement("div");
-      head.className = "file-branch-head";
-      const name = document.createElement("strong");
-      name.textContent = branch.branch;
-      const meta = document.createElement("span");
-      meta.textContent = `${branch.agent_name || branch.agent_id} · ${branch.commits} 个提交`;
-      head.append(name, meta);
-      card.append(head);
+  function appendTreeNode(container, project, entry) {
+    const key = fileKey(project, entry.path || "");
+    const expanded = state.files.expanded.has(key);
+    const node = document.createElement("div");
+    node.className = "file-node";
+    const selected = state.files.selected;
+    if (selected && selected.project === project && (selected.path || "") === (entry.path || "")) {
+      node.classList.add("is-selected");
+    }
+    node.setAttribute("role", "treeitem");
+    if (entry.type === "dir") node.setAttribute("aria-expanded", String(expanded));
 
-      if (branch.files && branch.files.length > 0) {
-        const list = document.createElement("ul");
-        list.className = "file-change-list";
-        for (const file of branch.files) {
-          const item = document.createElement("li");
-          const code = document.createElement("code");
-          code.textContent = `${file.status} ${file.path}`;
-          item.append(code);
-          if (file.additions !== null || file.deletions !== null) {
-            item.append(` (+${file.additions ?? 0}/-${file.deletions ?? 0})`);
-          }
-          list.append(item);
+    const main = document.createElement("button");
+    main.type = "button";
+    main.className = "file-node-main";
+    const caret = document.createElement("span");
+    caret.className = "file-node-caret";
+    caret.textContent = entry.type === "dir" ? (expanded ? "▾" : "▸") : "";
+    const label = document.createElement("span");
+    label.className = "file-node-label";
+    const name = document.createElement("span");
+    name.className = "file-node-name";
+    name.textContent = entry.name;
+    label.append(name);
+    const sub = document.createElement("span");
+    sub.className = "file-node-sub";
+    if (entry.root) {
+      sub.textContent = "项目文件夹";
+    } else if (entry.type === "dir") {
+      sub.textContent = "文件夹";
+    } else {
+      sub.textContent =
+        `${formatBytes(entry.size || 0)} · ${entry.uploader || "-"}` +
+        ` · 上传 ${formatTime(entry.uploaded_at)} · 修改 ${formatTime(entry.modified_at)}`;
+    }
+    label.append(sub);
+    main.append(caret, label);
+    main.addEventListener("click", () => {
+      void onFileNodeClick(project, entry);
+    });
+    node.append(main);
+    container.append(node);
+
+    if (entry.type === "dir" && expanded) {
+      const children = document.createElement("div");
+      children.className = "file-children";
+      const entries = state.files.tree[key];
+      if (!entries) {
+        const loading = document.createElement("div");
+        loading.className = "file-loading";
+        loading.textContent = "加载中…";
+        children.append(loading);
+      } else if (entries.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "file-loading";
+        empty.textContent = "空目录";
+        children.append(empty);
+      } else {
+        for (const child of entries) {
+          appendTreeNode(children, project, child);
         }
-        card.append(list);
       }
-
-      const actions = document.createElement("div");
-      actions.className = "file-branch-actions";
-      const diffBtn = document.createElement("button");
-      diffBtn.type = "button";
-      diffBtn.className = "btn ghost";
-      diffBtn.dataset.action = "diff";
-      diffBtn.textContent = "查看 diff";
-      const pushBtn = document.createElement("button");
-      pushBtn.type = "button";
-      pushBtn.className = "btn primary";
-      pushBtn.dataset.action = "push";
-      pushBtn.textContent = "确认推送";
-      const discardBtn = document.createElement("button");
-      discardBtn.type = "button";
-      discardBtn.className = "btn danger";
-      discardBtn.dataset.action = "discard";
-      discardBtn.textContent = "丢弃";
-      actions.append(diffBtn, pushBtn, discardBtn);
-      card.append(actions);
-      els.fileList.append(card);
+      container.append(children);
     }
   }
 
-  async function openFileDiff(branch) {
+  async function onFileNodeClick(project, entry) {
+    const path = entry.path || "";
+    if (entry.type === "dir") {
+      state.files.selected = { project, path, type: "dir", name: entry.name };
+      const key = fileKey(project, path);
+      if (state.files.expanded.has(key)) {
+        state.files.expanded.delete(key);
+      } else {
+        state.files.expanded.add(key);
+        try {
+          await loadTree(project, path);
+        } catch (error) {
+          if (error.status !== 401) toast(error.message || "加载目录失败");
+        }
+      }
+      state.files.preview = null;
+      state.files.editing = false;
+      renderFiles();
+      renderPreview();
+      updateFileDesc();
+      return;
+    }
+    state.files.selected = { project, path, type: "file", name: entry.name };
+    renderFiles();
+    await openFilePreview(project, entry);
+  }
+
+  function updateFileDesc() {
+    const folder = selectedFolder();
+    els.fileDesc.textContent = folder
+      ? `上传到：${folder.project}${folder.path ? ` / ${folder.path}` : " / 根目录"}`
+      : "一个项目一个顶层文件夹。点文件夹展开，点文件在右侧预览；文本可在线编辑保存。";
+  }
+
+  async function openFilePreview(project, entry) {
     try {
-      const payload = await api(`/api/files/diff?branch=${encodeURIComponent(branch)}`);
-      els.fileDiffTitle.textContent = `diff · ${branch}`;
-      els.fileDiff.textContent = payload.diff || "（没有差异）";
-      els.fileDiffWrap.hidden = false;
-      els.fileDiffWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (entry.kind === "text") {
+        const payload = await api(
+          `/api/files/preview?project=${encodeURIComponent(project)}&path=${encodeURIComponent(entry.path)}`,
+        );
+        state.files.preview = {
+          kind: "text",
+          project,
+          entry: payload.file,
+          content: payload.content,
+        };
+      } else if (entry.kind === "image" || entry.kind === "pdf") {
+        state.files.preview = {
+          kind: entry.kind,
+          project,
+          entry,
+          url:
+            `/api/files/preview?project=${encodeURIComponent(project)}` +
+            `&path=${encodeURIComponent(entry.path)}`,
+        };
+      } else {
+        state.files.preview = { kind: entry.kind || "binary", project, entry };
+      }
+      state.files.editing = false;
+      renderPreview();
     } catch (error) {
-      if (error.status !== 401) toast(error.message || "加载 diff 失败");
+      state.files.preview = null;
+      renderPreview();
+      if (error.status !== 401) toast(error.message || "无法预览该文件");
     }
   }
 
-  async function pushFileBranch(branch) {
-    if (!window.confirm(`确认把 ${branch} 合并并推送到主干？此操作会直接更新 GitHub。`)) return;
+  function renderPreview() {
+    const preview = state.files.preview;
+    els.filePreviewContent.replaceChildren();
+    if (!preview) {
+      els.filePreviewEmpty.hidden = false;
+      els.filePreviewBody.hidden = true;
+      return;
+    }
+    els.filePreviewEmpty.hidden = true;
+    els.filePreviewBody.hidden = false;
+    const entry = preview.entry;
+    els.filePreviewName.textContent = entry.name;
+    els.filePreviewMeta.textContent =
+      `${formatBytes(entry.size || 0)} · ${entry.uploader || "-"}` +
+      ` · 修改 ${formatTime(entry.modified_at)}`;
+    els.filePreviewDownload.hidden = false;
+    els.filePreviewEdit.hidden = preview.kind !== "text";
+    els.filePreviewSave.hidden = !state.files.editing;
+
+    if (preview.kind === "text") {
+      if (state.files.editing) {
+        const editor = document.createElement("textarea");
+        editor.className = "file-editor";
+        editor.id = "fileEditor";
+        editor.value = preview.content || "";
+        els.filePreviewContent.append(editor);
+      } else {
+        const pre = document.createElement("pre");
+        pre.className = "file-text";
+        pre.textContent = preview.content || "";
+        els.filePreviewContent.append(pre);
+      }
+      return;
+    }
+    if (preview.kind === "image") {
+      const img = document.createElement("img");
+      img.className = "file-image";
+      img.alt = entry.name;
+      img.src = preview.url;
+      els.filePreviewContent.append(img);
+      return;
+    }
+    if (preview.kind === "pdf") {
+      const frame = document.createElement("iframe");
+      frame.className = "file-pdf";
+      frame.title = entry.name;
+      frame.src = preview.url;
+      els.filePreviewContent.append(frame);
+      return;
+    }
+    const hint = document.createElement("div");
+    hint.className = "board-empty";
+    hint.textContent =
+      preview.kind === "office"
+        ? "Word / PPT / Excel 只提供下载：下载修改后再上传。"
+        : "该文件只提供下载，不能在线预览。";
+    els.filePreviewContent.append(hint);
+  }
+
+  async function saveFilePreview() {
+    const preview = state.files.preview;
+    if (!preview || preview.kind !== "text") return;
+    const editor = document.getElementById("fileEditor");
+    if (!editor) return;
     try {
-      await api("/api/files/push", { method: "POST", body: { branch } });
-      toast("已推送到主干");
-      els.fileDiffWrap.hidden = true;
-      await refreshFiles();
+      const payload = await api("/api/files/content", {
+        method: "PUT",
+        body: {
+          project: preview.project,
+          path: preview.entry.path,
+          content: editor.value,
+        },
+      });
+      preview.entry = payload.file;
+      preview.content = editor.value;
+      state.files.editing = false;
+      if (payload.usage) {
+        state.files.usage = payload.usage;
+        renderUsage();
+      }
+      const entries = state.files.tree[fileKey(preview.project, dirOf(preview.entry.path))];
+      if (entries) {
+        const target = entries.find((item) => item.path === preview.entry.path);
+        if (target) Object.assign(target, payload.file);
+      }
+      renderPreview();
+      renderFiles();
+      toast("已保存");
     } catch (error) {
-      if (error.status !== 401) toast(error.message || "推送失败");
+      if (error.status !== 401) toast(error.message || "保存失败");
     }
   }
 
-  async function discardFileBranch(branch) {
-    if (!window.confirm(`丢弃 ${branch}？服务器侧工作分支会被删除。`)) return;
+  function downloadPreview() {
+    const preview = state.files.preview;
+    if (!preview) return;
+    const url =
+      `/api/files/download?project=${encodeURIComponent(preview.project)}` +
+      `&path=${encodeURIComponent(preview.entry.path)}`;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = preview.entry.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+
+  async function uploadSelectedFiles(files) {
+    const folder = selectedFolder();
+    if (!folder) {
+      toast("请先在左侧选择一个项目文件夹");
+      return;
+    }
+    const maxBytes = state.meta?.files?.max_bytes || 10 * 1024 * 1024;
+    const limit = Math.round(maxBytes / (1024 * 1024));
+    let ok = 0;
+    let failed = 0;
+    for (const file of files) {
+      if (file.size > maxBytes) {
+        toast(`超过 ${limit}M 上限，请先压缩或换种方式传`);
+        failed += 1;
+        continue;
+      }
+      try {
+        const response = await fetch("/api/files/upload", {
+          method: "POST",
+          headers: {
+            ...authHeaders(),
+            "Content-Type": file.type || "application/octet-stream",
+            "X-Project": encodeURIComponent(folder.project),
+            "X-Path": encodeURIComponent(folder.path || ""),
+            "X-Filename": encodeURIComponent(file.name),
+          },
+          body: file,
+        });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(payload?.error?.message || `上传失败（HTTP ${response.status}）`);
+        }
+        ok += 1;
+        if (payload?.usage) {
+          state.files.usage = payload.usage;
+          renderUsage();
+        }
+      } catch (error) {
+        failed += 1;
+        toast(error instanceof Error ? error.message : "上传失败");
+      }
+    }
+    const key = fileKey(folder.project, folder.path);
+    state.files.expanded.add(key);
+    await loadTree(folder.project, folder.path).catch(() => undefined);
+    state.files.selected = {
+      project: folder.project,
+      path: folder.path,
+      type: "dir",
+      name: folder.path ? folder.path.split("/").pop() : folder.project,
+    };
+    renderFiles();
+    updateFileDesc();
+    if (ok > 0) toast(`已上传 ${ok} 个文件${failed ? `，${failed} 个失败` : ""}`);
+  }
+
+  async function createDirectory() {
+    const folder = selectedFolder() || { project: state.files.projects[0]?.id, path: "" };
+    if (!folder.project) {
+      toast("还没有项目板");
+      return;
+    }
+    const name = window.prompt("新目录名称");
+    if (!name) return;
     try {
-      await api("/api/files/discard", { method: "POST", body: { branch } });
-      toast("已丢弃工作分支");
-      els.fileDiffWrap.hidden = true;
-      await refreshFiles();
+      await api("/api/files/dirs", {
+        method: "POST",
+        body: { project: folder.project, path: folder.path, name },
+      });
+      const key = fileKey(folder.project, folder.path);
+      state.files.expanded.add(key);
+      await loadTree(folder.project, folder.path);
+      renderFiles();
+      toast("已新建目录");
     } catch (error) {
-      if (error.status !== 401) toast(error.message || "丢弃失败");
+      if (error.status !== 401) toast(error.message || "新建目录失败");
+    }
+  }
+
+  async function renameSelectedNode() {
+    const selected = state.files.selected;
+    if (!selected || selected.type !== "dir" || !selected.path) {
+      toast("请选择一个子目录（项目根目录不能重命名）");
+      return;
+    }
+    const name = window.prompt("新的目录名称", selected.name);
+    if (!name || name === selected.name) return;
+    try {
+      await api("/api/files/rename", {
+        method: "POST",
+        body: { project: selected.project, path: selected.path, name },
+      });
+      state.files.selected = null;
+      await loadTree(selected.project, dirOf(selected.path));
+      renderFiles();
+      renderPreview();
+      toast("已重命名");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "重命名失败");
+    }
+  }
+
+  async function deleteSelectedNode() {
+    const selected = state.files.selected;
+    if (!selected) {
+      toast("请先选择文件或目录");
+      return;
+    }
+    if (!selected.path) {
+      toast("不能删除项目根目录");
+      return;
+    }
+    const label = selected.type === "dir" ? "目录（连同里面所有文件）" : "文件";
+    if (!window.confirm(`确定删除${label}「${selected.name}」？删除后无法恢复。`)) return;
+    try {
+      const payload = await api("/api/files/delete", {
+        method: "POST",
+        body: { project: selected.project, path: selected.path },
+      });
+      if (payload.usage) {
+        state.files.usage = payload.usage;
+        renderUsage();
+      }
+      const parent = dirOf(selected.path);
+      state.files.selected = null;
+      state.files.preview = null;
+      await loadTree(selected.project, parent);
+      renderFiles();
+      renderPreview();
+      toast("已删除");
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "删除失败");
     }
   }
 
@@ -3760,19 +4139,21 @@
   els.cleanupInvitesCancel.addEventListener("click", closeCleanupInvites);
   els.cleanupInvitesConfirm.addEventListener("click", () => void confirmCleanupInvites());
   els.fileRefresh.addEventListener("click", () => void refreshFiles());
-  els.fileDiffClose.addEventListener("click", () => {
-    els.fileDiffWrap.hidden = true;
+  els.fileUploadBtn.addEventListener("click", () => els.fileUploadInput.click());
+  els.fileUploadInput.addEventListener("change", () => {
+    const files = [...els.fileUploadInput.files];
+    els.fileUploadInput.value = "";
+    if (files.length) void uploadSelectedFiles(files);
   });
-  els.fileList.addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-action]");
-    if (!button) return;
-    const card = button.closest(".file-branch");
-    const branch = card?.dataset.branch;
-    if (!branch) return;
-    if (button.dataset.action === "diff") void openFileDiff(branch);
-    if (button.dataset.action === "push") void pushFileBranch(branch);
-    if (button.dataset.action === "discard") void discardFileBranch(branch);
+  els.fileNewDir.addEventListener("click", () => void createDirectory());
+  els.fileRename.addEventListener("click", () => void renameSelectedNode());
+  els.fileDelete.addEventListener("click", () => void deleteSelectedNode());
+  els.filePreviewDownload.addEventListener("click", downloadPreview);
+  els.filePreviewEdit.addEventListener("click", () => {
+    state.files.editing = true;
+    renderPreview();
   });
+  els.filePreviewSave.addEventListener("click", () => void saveFilePreview());
   els.boardSelect.addEventListener("change", () => {
     state.board.boardId = els.boardSelect.value;
     state.board.category = "";

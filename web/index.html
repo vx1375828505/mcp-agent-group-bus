@@ -49,7 +49,7 @@
           <span class="nav-icon" aria-hidden="true">
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h10l6 6v10H4V4zM14 4v6h6M8 14h8M8 17h5"/></svg>
           </span>
-          <span class="nav-text"><strong>文件</strong><span>工作分支 · 推送确认</span></span>
+          <span class="nav-text"><strong>文件</strong><span>项目目录 · 预览与编辑</span></span>
         </button>
       </nav>
       <div class="side-section-head">
@@ -137,22 +137,47 @@
         <div class="board-list" id="boardList"></div>
       </section>
 
-      <section class="board" id="fileView" aria-label="文件" hidden>
-        <div class="board-head">
-          <strong class="board-title">待推送的工作分支</strong>
-          <button class="btn ghost" id="fileRefresh" type="button">刷新</button>
+      <section class="board files-board" id="fileView" aria-label="文件" hidden>
+        <div class="board-head files-head">
+          <strong class="board-title">文件</strong>
+          <div class="files-actions">
+            <button class="btn" id="fileUploadBtn" type="button">上传</button>
+            <button class="btn ghost" id="fileRefresh" type="button">刷新</button>
+          </div>
+        </div>
+        <div class="files-usage">
+          <span id="fileUsageText">已用 0B / 2G</span>
+          <div class="files-usage-bar"><span id="fileUsageBar"></span></div>
         </div>
         <p class="board-desc" id="fileDesc">
-          智能体的改动只停在服务器侧工作分支；确认后才合并并推送到 GitHub 主干。
+          一个项目一个顶层文件夹。点文件夹展开，点文件在右侧预览；文本可在线编辑保存。
         </p>
-        <div class="file-list" id="fileList"></div>
-        <div class="file-diff" id="fileDiffWrap" hidden>
-          <div class="board-head">
-            <strong class="board-title" id="fileDiffTitle">diff</strong>
-            <button class="btn ghost" id="fileDiffClose" type="button">关闭</button>
+        <div class="files-layout">
+          <div class="file-tree-wrap">
+            <div class="file-tree-tools">
+              <button class="btn ghost" id="fileNewDir" type="button">新建目录</button>
+              <button class="btn ghost" id="fileRename" type="button">重命名</button>
+              <button class="btn danger" id="fileDelete" type="button">删除</button>
+            </div>
+            <div class="file-tree" id="fileTree" role="tree" aria-label="项目文件目录树"></div>
           </div>
-          <pre class="file-diff-body" id="fileDiff"></pre>
+          <div class="file-preview" id="filePreview">
+            <div class="board-empty" id="filePreviewEmpty">选择左侧文件预览。</div>
+            <div class="file-preview-body" id="filePreviewBody" hidden>
+              <div class="file-preview-head">
+                <strong id="filePreviewName"></strong>
+                <span id="filePreviewMeta"></span>
+              </div>
+              <div class="file-preview-actions">
+                <button class="btn ghost" id="filePreviewDownload" type="button">下载</button>
+                <button class="btn ghost" id="filePreviewEdit" type="button" hidden>编辑</button>
+                <button class="btn primary" id="filePreviewSave" type="button" hidden>保存</button>
+              </div>
+              <div class="file-preview-content" id="filePreviewContent"></div>
+            </div>
+          </div>
         </div>
+        <input class="file-input" id="fileUploadInput" type="file" multiple tabindex="-1">
       </section>
 
       <section class="board" id="invitesView" aria-label="成员" hidden>

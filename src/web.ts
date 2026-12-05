@@ -10,7 +10,8 @@ import { validateSlug } from "./config.js";
 import { EnrollmentService, inviteTtlFromHours } from "./enroll.js";
 import type { PublicInvite } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
-import type { FileBridge } from "./files.js";
+import type { FileService } from "./files.js";
+import { resolveFileStorage } from "./files.js";
 import { applySecurityHeaders, readBody, readRawBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
 import { requirePermission } from "./permissions.js";
@@ -251,13 +252,6 @@ async function deleteMemberForInvite(
   return true;
 }
 
-function requireFileBridge(files: FileBridge | undefined): FileBridge {
-  if (!files) {
-    throw new BusError("INVALID_ARGUMENT", "file bridge is not configured", 503);
-  }
-  return files;
-}
-
 function sendStatic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
   const asset = STATIC_ASSETS[pathname];
   if (!asset) return false;
@@ -321,6 +315,17 @@ function asOptionalString(value: unknown, field: string): string | undefined {
     throw new BusError("INVALID_ARGUMENT", `${field} must be a string`);
   }
   return value;
+}
+
+function decodeHeader(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
+  }
 }
 
 function decodeRoomId(raw: string): string {
@@ -447,11 +452,12 @@ async function handleApi(
   secret: Buffer,
   secureCookies: boolean,
   url: URL,
-  files?: FileBridge,
+  files: FileService,
   cloudAssist?: CloudAssistService,
 ): Promise<boolean> {
   const { pathname, searchParams } = url;
   const origin = requestOrigin(req, config, secureCookies);
+  const fileStorage = resolveFileStorage(config);
 
   // 自助开户是公开接口：外部智能体没有口令/会话，只凭接入码。
   // 未使用的接入码不落库，重启总线即失效；已接入的 agent 会写进 agents.json。
@@ -520,9 +526,10 @@ async function handleApi(
       },
       enrollment: { enabled: enrollment.enabled() },
       files: {
-        enabled: Boolean(files),
-        main_branch: config.fileBridge?.mainBranch ?? "main",
-        subdir: config.fileBridge?.subdir ?? ".",
+        enabled: true,
+        root_configured: Boolean(fileStorage.rootDir),
+        max_bytes: fileStorage.maxBytes,
+        total_max_bytes: fileStorage.totalMaxBytes,
       },
     });
     return true;
@@ -686,51 +693,146 @@ async function handleApi(
     return true;
   }
 
-  // ------------------------------------------------------------ 文件桥（仅 human）
+  // ------------------------------------------------------------ 服务器文件板块
 
-  if (pathname === "/api/files/pending") {
-    requirePermission(identity, "file.push");
-    const bridge = requireFileBridge(files);
+  if (pathname === "/api/files" || pathname === "/api/files/list") {
+    requirePermission(identity, "file.read");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
       return true;
     }
-    const names = new Map(config.agents.map((agent) => [agent.id, agent.name]));
+    const project = searchParams.get("project") ?? "";
+    if (!project) {
+      throw new BusError("INVALID_ARGUMENT", "project is required");
+    }
     writeJson(res, 200, {
-      main: config.fileBridge?.mainBranch ?? "main",
-      subdir: config.fileBridge?.subdir ?? ".",
-      branches: bridge.pending().map((branch) => ({
-        ...branch,
-        agent_name: names.get(branch.agent_id) ?? null,
-      })),
+      ...files.list(project, searchParams.get("path") ?? undefined),
+      usage: files.usage(),
     });
     return true;
   }
 
-  if (pathname === "/api/files/diff") {
-    requirePermission(identity, "file.push");
-    const bridge = requireFileBridge(files);
+  if (pathname === "/api/files/usage") {
+    requirePermission(identity, "file.read");
     if (req.method !== "GET") {
       res.writeHead(405, { allow: "GET" });
       res.end();
       return true;
     }
-    const branch = searchParams.get("branch") ?? "";
-    if (!branch) {
-      throw new BusError("INVALID_ARGUMENT", "branch is required");
-    }
-    const path = searchParams.get("path") || undefined;
-    writeJson(res, 200, {
-      branch,
-      diff: bridge.diff(branch, path),
-    });
+    writeJson(res, 200, { usage: files.usage() });
     return true;
   }
 
-  if (pathname === "/api/files/push" || pathname === "/api/files/discard") {
-    requirePermission(identity, "file.push");
-    const bridge = requireFileBridge(files);
+  if (pathname === "/api/files/upload") {
+    requirePermission(identity, "file.upload");
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    const project = decodeHeader(req.headers["x-project"]) ?? "";
+    const path = decodeHeader(req.headers["x-path"]) || undefined;
+    const filename = decodeHeader(req.headers["x-filename"]) ?? "";
+    if (!project || !filename) {
+      throw new BusError("INVALID_ARGUMENT", "x-project and x-filename headers are required");
+    }
+    let data: Buffer;
+    try {
+      data = await readRawBody(req, fileStorage.maxBytes);
+    } catch (error) {
+      if (isBusError(error) && error.code === "ATTACHMENT_TOO_LARGE") {
+        const limit = Math.round(fileStorage.maxBytes / (1024 * 1024));
+        throw new BusError(
+          "FILE_TOO_LARGE",
+          `超过 ${limit}M 上限，请先压缩或换种方式传`,
+          413,
+          { max_bytes: fileStorage.maxBytes },
+        );
+      }
+      throw error;
+    }
+    const entry = await files.upload(identity, { project, path, filename, data });
+    writeJson(res, 201, { file: entry, usage: files.usage() });
+    return true;
+  }
+
+  if (pathname === "/api/files/download" || pathname === "/api/files/preview") {
+    requirePermission(identity, "file.read");
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    const project = searchParams.get("project") ?? "";
+    const path = searchParams.get("path") ?? "";
+    if (!project || !path) {
+      throw new BusError("INVALID_ARGUMENT", "project and path are required");
+    }
+    const file = files.readFile(project, path);
+    if (pathname === "/api/files/download") {
+      res.writeHead(200, {
+        "content-type": file.mime,
+        "content-length": file.data.length,
+        "cache-control": "no-store",
+        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      });
+      res.end(file.data);
+      return true;
+    }
+    if (file.kind === "text") {
+      writeJson(res, 200, {
+        file: {
+          name: file.name,
+          path: file.path,
+          size: file.size,
+          mime: file.mime,
+          kind: file.kind,
+          modified_at: file.modified_at,
+          uploader: file.uploader,
+        },
+        content: file.data.toString("utf8"),
+      });
+      return true;
+    }
+    if (file.kind === "image" || file.kind === "pdf") {
+      res.writeHead(200, {
+        "content-type": file.mime,
+        "content-length": file.data.length,
+        "cache-control": "no-store",
+        "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      });
+      res.end(file.data);
+      return true;
+    }
+    throw new BusError("UNSUPPORTED_MEDIA_TYPE", "该文件只支持下载，不能在线预览", 415);
+  }
+
+  if (pathname === "/api/files/content") {
+    requirePermission(identity, "file.upload");
+    if (req.method !== "PUT" && req.method !== "POST") {
+      res.writeHead(405, { allow: "PUT, POST" });
+      res.end();
+      return true;
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    const entry = files.saveText(
+      identity,
+      String(body.project ?? ""),
+      String(body.path ?? ""),
+      typeof body.content === "string" ? body.content : "",
+    );
+    writeJson(res, 200, { file: entry, usage: files.usage() });
+    return true;
+  }
+
+  if (pathname === "/api/files/dirs" || pathname === "/api/files/mkdir") {
+    requirePermission(identity, "file.manage");
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
@@ -742,15 +844,63 @@ async function handleApi(
     if (!body || typeof body !== "object") {
       throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
     }
-    const branch = asOptionalString(body.branch, "branch") ?? "";
-    if (!branch) {
-      throw new BusError("INVALID_ARGUMENT", "branch is required");
+    const entry = files.mkdir(
+      identity,
+      String(body.project ?? ""),
+      String(body.path ?? ""),
+      String(body.name ?? ""),
+    );
+    writeJson(res, 201, { entry });
+    return true;
+  }
+
+  if (pathname === "/api/files/rename") {
+    requirePermission(identity, "file.manage");
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
     }
-    if (pathname === "/api/files/push") {
-      writeJson(res, 200, { pushed: true, ...bridge.push(branch) });
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    const entry = files.renameDir(
+      identity,
+      String(body.project ?? ""),
+      String(body.path ?? ""),
+      String(body.name ?? ""),
+    );
+    writeJson(res, 200, { entry });
+    return true;
+  }
+
+  if (pathname === "/api/files/delete") {
+    requirePermission(identity, "file.manage");
+    if (req.method !== "POST" && req.method !== "DELETE") {
+      res.writeHead(405, { allow: "POST, DELETE" });
+      res.end();
+      return true;
+    }
+    let project = "";
+    let path = "";
+    if (req.method === "DELETE") {
+      project = searchParams.get("project") ?? "";
+      path = searchParams.get("path") ?? "";
     } else {
-      writeJson(res, 200, bridge.discard(branch));
+      const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+        | Record<string, unknown>
+        | null;
+      if (!body || typeof body !== "object") {
+        throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+      }
+      project = String(body.project ?? "");
+      path = String(body.path ?? "");
     }
+    const result = files.remove(identity, project, path);
+    writeJson(res, 200, { ...result, usage: files.usage() });
     return true;
   }
 
@@ -922,12 +1072,13 @@ async function handleApi(
       if (!body || typeof body !== "object") {
         throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
       }
-      writeJson(res, 201, {
-        board: service.createBoard(identity, {
-          name: asOptionalString(body.name, "name") ?? "",
-          description: asOptionalString(body.description, "description"),
-        }),
+      const board = service.createBoard(identity, {
+        name: asOptionalString(body.name, "name") ?? "",
+        description: asOptionalString(body.description, "description"),
       });
+      // 一个项目一个文件根目录：建项目时就把目录准备好。
+      if (config.fileStorage) files.ensureProject(board.id);
+      writeJson(res, 201, { board });
       return true;
     }
     res.writeHead(405, { allow: "GET, POST" });
@@ -996,12 +1147,12 @@ async function handleApi(
           );
         }
         const board = service.deleteBoard(identity, boardId);
-        files?.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
+        if (config.fileStorage) files.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
         writeJson(res, 200, { board });
         return true;
       }
       const board = service.restoreBoard(identity, boardId);
-      files?.restoreProject(board.id);
+      if (config.fileStorage) files.restoreProject(board.id);
       writeJson(res, 200, { board });
       return true;
     }
@@ -1018,7 +1169,7 @@ async function handleApi(
         );
       }
       const board = service.deleteBoard(identity, boardId);
-      files?.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
+      files.markProjectPendingDelete(board.id, HUMAN_ID, board.deleted_at);
       writeJson(res, 200, { board });
       return true;
     }
@@ -1473,7 +1624,7 @@ export async function handleWebRequest(
   secret: Buffer,
   secureCookies: boolean,
   url: URL,
-  files?: FileBridge,
+  files: FileService,
   cloudAssist?: CloudAssistService,
 ): Promise<boolean> {
   applySecurityHeaders(res);

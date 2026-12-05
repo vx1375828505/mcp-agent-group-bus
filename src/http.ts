@@ -9,7 +9,7 @@ import { authenticateHttp } from "./auth.js";
 import { CloudAssistService } from "./cloudassist.js";
 import { EnrollmentService } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
-import type { FileBridge } from "./files.js";
+import { FileService, resolveFileStorage } from "./files.js";
 import { applySecurityHeaders, readBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
 import { createMcpServer } from "./mcp.js";
@@ -25,11 +25,12 @@ export function createBusHttpServer(
   tls?: TlsOptions,
   attachments?: AttachmentService,
   enrollment?: EnrollmentService,
-  files?: FileBridge,
+  files?: FileService,
   cloudAssist?: CloudAssistService,
 ): Server {
   const sessionSecret = randomBytes(32);
   const enroll = enrollment ?? new EnrollmentService(config);
+  const fileService = files ?? new FileService(resolveFileStorage(config));
   const ops =
     cloudAssist ?? new CloudAssistService({ audit: service.opsAudit });
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -72,7 +73,7 @@ export function createBusHttpServer(
           sessionSecret,
           Boolean(tls),
           url,
-          files,
+          fileService,
           ops,
         )
       ) {
@@ -206,7 +207,7 @@ export function createBusHttpServer(
       return;
     }
 
-    const mcpServer = createMcpServer(service, agent, files);
+    const mcpServer = createMcpServer(service, agent, fileService);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

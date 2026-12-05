@@ -28,10 +28,10 @@ export type Capability =
   | "room.delete"
   | "room.restore"
   | "room.deleted.list"
-  // 文件桥
+  // 服务器文件板块
   | "file.read"
-  | "file.write"
-  | "file.push"
+  | "file.upload"
+  | "file.manage"
   // 留言板 / 项目
   | "board.read"
   | "board.post"
@@ -78,10 +78,10 @@ export const PERMISSION_MATRIX: Record<Capability, PermissionRow> = {
   "room.restore": { human: true, agent: false, pending: false },
   "room.deleted.list": { human: true, agent: false, pending: false },
 
-  // file.read/file.write 也包含 MCP 文件工具；HTTP 的差异查看与推主干属于 file.push。
+  // 成员可上传、读取、下载；新建/重命名/删除目录与文件只属于 human。
   "file.read": { human: true, agent: true, pending: false },
-  "file.write": { human: true, agent: true, pending: false },
-  "file.push": { human: true, agent: false, pending: false },
+  "file.upload": { human: true, agent: true, pending: false },
+  "file.manage": { human: true, agent: false, pending: false },
 
   "board.read": { human: true, agent: true, pending: false },
   "board.post": { human: true, agent: true, pending: false },

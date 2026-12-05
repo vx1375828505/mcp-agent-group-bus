@@ -28,9 +28,9 @@
 | `room.delete` | 删除会话（软删除） | ✅ | ❌ | ❌ |
 | `room.restore` | 会话回档 | ✅ | ❌ | ❌ |
 | `room.deleted.list` | 查看已删除会话清单（供主人清理） | ✅ | ❌ | ❌ |
-| `file.read` | 读文件、列目录、查看分支状态（MCP 文件工具） | ✅ | ✅ | ❌ |
-| `file.write` | 写文件（agent 只能写自己的 `feature/<agent>/<slug>` 分支） | ✅ | ✅ | ❌ |
-| `file.push` | 查看分支差异 / 确认推主干 / 丢弃分支 | ✅ | ❌ | ❌ |
+| `file.read` | 列目录、预览、下载服务器上的项目文件 | ✅ | ✅ | ❌ |
+| `file.upload` | 上传文件、保存在线编辑的文本 | ✅ | ✅ | ❌ |
+| `file.manage` | 新建/重命名/删除目录、删除文件（真删） | ✅ | ❌ | ❌ |
 | `board.read` | 读留言板 | ✅ | ✅ | ❌ |
 | `board.post` | 发留言 / 任务 | ✅ | ✅ | ❌ |
 | `board.claim` | 认领任务 | ✅ | ✅ | ❌ |
@@ -88,9 +88,14 @@
 | POST | `/api/invites/:id/revoke` | `invite.revoke` | ✅ | ❌ | ❌ |
 | DELETE | `/api/invites/:id` | `invite.delete` | ✅ | ❌ | ❌ |
 | POST | `/api/invites/cleanup` | `invite.cleanup` | ✅ | ❌ | ❌ |
-| GET | `/api/files/pending` | `file.push` | ✅ | ❌ | ❌ |
-| GET | `/api/files/diff` | `file.push` | ✅ | ❌ | ❌ |
-| POST | `/api/files/push`、`/api/files/discard` | `file.push` | ✅ | ❌ | ❌ |
+| GET | `/api/files`、`/api/files/list` | `file.read` | ✅ | ✅ | ❌ |
+| GET | `/api/files/usage` | `file.read` | ✅ | ✅ | ❌ |
+| GET | `/api/files/preview`、`/api/files/download` | `file.read` | ✅ | ✅ | ❌ |
+| POST | `/api/files/upload` | `file.upload` | ✅ | ✅ | ❌ |
+| PUT | `/api/files/content` | `file.upload` | ✅ | ✅ | ❌ |
+| POST | `/api/files/dirs`、`/api/files/mkdir` | `file.manage` | ✅ | ❌ | ❌ |
+| POST | `/api/files/rename` | `file.manage` | ✅ | ❌ | ❌ |
+| POST/DELETE | `/api/files/delete` | `file.manage` | ✅ | ❌ | ❌ |
 | GET | `/api/boards` | `board.read` | ✅ | ✅ | ❌ |
 | POST | `/api/boards` | `project.create` | ✅ | ❌ | ❌ |
 | GET | `/api/boards/deleted` | `project.restore` | ✅ | ❌ | ❌ |
@@ -127,8 +132,7 @@
 | `board_done` | `board.done` | ✅ | ✅ | ❌ |
 | `file_list` | `file.read` | ✅ | ✅ | ❌ |
 | `file_read` | `file.read` | ✅ | ✅ | ❌ |
-| `file_write` | `file.write` | ✅ | ✅ | ❌ |
-| `file_status` | `file.read` | ✅ | ✅ | ❌ |
+| `file_upload` | `file.upload` | ✅ | ✅ | ❌ |
 
 MCP 工具错误沿用现有约定：HTTP 200，JSON 文本里 `ok=false`、`error.code="FORBIDDEN"`；未授权工具不会写库、不会写文件。
 
@@ -136,7 +140,7 @@ MCP 工具错误沿用现有约定：HTTP 200，JSON 文本里 `ok=false`、`err
 
 - **先检查后执行**：每个接口/工具在读写之前完成权限检查；未授权返回 403，且不产生任何业务副作用。
 - **403 与 401 的边界**：缺失或未知 token 是 401；已知但未激活的接入码 token 是 403；已激活但能力不足是 403。
-- **agent 的文件边界**：`file_read` / `file_write` 只能落在服务端为自己生成的 `feature/<agent id>/<branch_slug>` 分支；路径必须停留在配置的仓库子目录内。推主干（`file.push`）永远只属于 human。
+- **agent 的文件边界**：agent 可以列目录、预览、下载、上传；不能新建/重命名/删除目录，也不能删除文件。所有路径都锁在所属项目目录内，`..`、绝对路径和符号链接会被拒绝。
 - **pending 的边界**：`POST /api/enroll` 是唯一允许 pending 使用的接口，用来把接入码换成正式身份；其余 `/api/*` 与 MCP 工具一律 403。
 - **公开接口**：`/healthz`、`/api/meta`、`/api/enroll`、`/join.sh`、`/AGENTS.md`、`/llms.txt` 和网页静态资源不涉及业务数据，不做身份检查。
 

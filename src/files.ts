@@ -1,23 +1,27 @@
-import { spawnSync } from "node:child_process";
-import type { SpawnSyncReturns } from "node:child_process";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
+  statfsSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, extname, join, resolve, sep } from "node:path";
 import sharp from "sharp";
 import { sniffImageMime } from "./attachments.js";
-import { validateSlug } from "./config.js";
+import { validateSlug as validateProject } from "./config.js";
 import { BusError } from "./errors.js";
-import type { AgentConfig, FileBridgeConfig } from "./types.js";
+import { requirePermission } from "./permissions.js";
+import type { AgentConfig, FileStorageConfig } from "./types.js";
 
+const MANIFEST_NAME = ".bus-files.json";
 const MAX_PATH_LENGTH = 512;
-const BRANCH_RE = /^feature\/([A-Za-z0-9][A-Za-z0-9_-]*)\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/;
+const MAX_NAME_LENGTH = 180;
+const MIN_FREE_DISK_BYTES = 16 * 1024 * 1024;
 
 const VIDEO_EXTENSIONS = new Set([
   ".mp4",
@@ -44,187 +48,223 @@ const VIDEO_EXTENSIONS = new Set([
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 
+const TEXT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json",
+  ".jsonl",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".css",
+  ".scss",
+  ".less",
+  ".html",
+  ".htm",
+  ".xml",
+  ".svg",
+  ".yml",
+  ".yaml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".csv",
+  ".tsv",
+  ".log",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".fish",
+  ".py",
+  ".rb",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".c",
+  ".h",
+  ".cc",
+  ".cpp",
+  ".hpp",
+  ".cs",
+  ".php",
+  ".sql",
+  ".env",
+  ".lock",
+  ".gitignore",
+  ".dockerignore",
+]);
+
+const OFFICE_EXTENSIONS = new Set([
+  ".doc",
+  ".docx",
+  ".ppt",
+  ".pptx",
+  ".xls",
+  ".xlsx",
+  ".odt",
+  ".ods",
+  ".odp",
+]);
+
 const MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".gif": "image/gif",
+  ".pdf": "application/pdf",
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".jsonl": "application/x-ndjson; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
   ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".jsx": "text/plain; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
-  ".csv": "text/csv; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".xml": "text/xml; charset=utf-8",
+  ".svg": "image/svg+xml",
   ".yml": "text/yaml; charset=utf-8",
   ".yaml": "text/yaml; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
+
+export type FileKind = "image" | "text" | "pdf" | "office" | "binary";
 
 export type FileEntry = {
   name: string;
   path: string;
   type: "file" | "dir";
   size: number | null;
+  kind: FileKind | null;
+  mime: string | null;
+  uploader: string | null;
+  uploader_id: string | null;
+  uploaded_at: string | null;
+  modified_at: string | null;
 };
 
-export type FileChange = {
-  path: string;
-  status: string;
-  additions: number | null;
-  deletions: number | null;
-};
-
-export type FileBranchSummary = {
-  branch: string;
-  agent_id: string;
-  slug: string;
-  commits: number;
-  files: FileChange[];
-  updated_at: string | null;
-  unpushed: boolean;
-};
-
-export type FileStatusResult = {
-  main: string;
-  current: string | null;
-  branches: FileBranchSummary[];
+export type FileUsage = {
+  used_bytes: number;
+  limit_bytes: number;
+  free_bytes: number | null;
+  file_count: number;
+  project_count: number;
 };
 
 export type FileReadResult = {
-  branch: string;
+  name: string;
   path: string;
   size: number;
   mime: string;
+  kind: FileKind;
+  modified_at: string;
+  uploader: string | null;
   encoding: "utf8" | "base64";
   content?: string;
   content_base64?: string;
 };
 
-export type FileWriteInput = {
-  path: string;
-  content?: string;
-  content_base64?: string;
-  branch_slug?: string;
-  /** Alias for branch_slug. */
-  slug?: string;
-  /** Project (board id/name); writes are classified under files/<project>/. */
-  project?: string;
-  message?: string;
+export type FileUploadInput = {
+  project: string;
+  path?: string;
+  filename: string;
+  data: Buffer;
 };
 
-export type ProjectFileMark = {
+export type FileMetaEntry = {
+  size: number;
+  uploader: string;
+  uploader_id: string;
+  uploaded_at: string;
+  modified_at: string;
+};
+
+export type ProjectFileStatus = {
   project: string;
-  files: Record<string, { bytes: number; commit: string | null; updated_at: string }>;
+  files: Record<string, FileMetaEntry>;
   pending_delete: boolean;
   updated_at: string;
   deleted_at?: string;
   deleted_by?: string;
 };
 
-export type FileWriteResult = {
-  branch: string;
-  agent_id: string;
-  slug: string;
-  path: string;
-  bytes: number;
-  changed: boolean;
-  commit: string | null;
-  pushed: false;
+export const DEFAULT_FILE_STORAGE: FileStorageConfig = {
+  rootDir: "./data/files",
+  maxBytes: 10 * 1024 * 1024,
+  totalMaxBytes: 2 * 1024 * 1024 * 1024,
+  imageMaxBytes: 512 * 1024,
+  imageMaxDimension: 1600,
 };
 
-type GitOptions = {
-  cwd?: string;
-  allowFailure?: boolean;
-  env?: NodeJS.ProcessEnv;
-  input?: string | Buffer;
-};
-
-type GitResult = {
-  status: number;
-  stdout: string;
-  stderr: string;
-};
-
-function normalizeSubdir(raw: string | undefined): string {
-  const value = (raw ?? "").trim().replaceAll("\\", "/");
-  if (!value || value === "." || value === "./") return "";
-  if (value.startsWith("/") || value.includes("\0")) {
-    throw new BusError("INVALID_ARGUMENT", "repository subdir must be a relative path");
-  }
-  const parts = value.split("/");
-  if (parts.some((part) => part === "" || part === "." || part === "..")) {
-    throw new BusError("INVALID_ARGUMENT", "repository subdir must not contain . or ..");
-  }
-  return parts.join("/");
+export function resolveFileStorage(config: { fileStorage?: FileStorageConfig }): FileStorageConfig {
+  return config.fileStorage ?? DEFAULT_FILE_STORAGE;
 }
 
-function normalizeRelativePath(raw: string): string {
+function normalizeDir(raw: string | undefined): string {
   const value = String(raw ?? "").trim().replaceAll("\\", "/");
-  if (!value) {
-    throw new BusError("INVALID_ARGUMENT", "path is required");
-  }
+  if (!value || value === ".") return "";
   if (value.length > MAX_PATH_LENGTH) {
     throw new BusError("INVALID_ARGUMENT", `path must be at most ${MAX_PATH_LENGTH} characters`);
   }
   if (value.startsWith("/") || /^[A-Za-z]:/.test(value) || value.includes("\0")) {
-    throw new BusError("INVALID_ARGUMENT", "path must stay inside the configured repository subdir");
+    throw new BusError("INVALID_ARGUMENT", "path must stay inside the project directory");
   }
   const parts = value.split("/");
   if (parts.some((part) => part === "" || part === "." || part === "..")) {
-    throw new BusError("INVALID_ARGUMENT", "path must stay inside the configured repository subdir");
+    throw new BusError("INVALID_ARGUMENT", "path must stay inside the project directory");
+  }
+  if (parts.includes(MANIFEST_NAME)) {
+    throw new BusError("INVALID_ARGUMENT", "path is reserved");
   }
   return parts.join("/");
 }
 
-function assertBranchName(branch: string): { agentId: string; slug: string } {
-  const match = BRANCH_RE.exec(branch);
-  if (!match) {
-    throw new BusError("INVALID_ARGUMENT", "invalid branch name");
+function relativePath(raw: string | undefined): string {
+  const value = normalizeDir(raw);
+  if (!value) {
+    throw new BusError("INVALID_ARGUMENT", "path is required");
   }
-  return { agentId: match[1], slug: match[2] };
+  return value;
 }
 
-const RESERVED_FILE_ROOTS = new Set(["sessions", "boards"]);
-
-/**
- * AI 上传的文件只能进文件模块：会话目录（sessions/）和留言板目录（boards/）
- * 由服务端自己管理，拒绝智能体写入。
- */
-function assertFileModulePath(rel: string): void {
-  const root = rel.split("/")[0];
-  if (RESERVED_FILE_ROOTS.has(root)) {
-    throw new BusError(
-      "FORBIDDEN",
-      "sessions/ and boards/ are managed by the server; upload into the file module instead",
-      403,
-    );
+function sanitizeName(raw: string, field: string): string {
+  const leaf = String(raw ?? "").replaceAll("\\", "/").split("/").pop() ?? "";
+  let cleaned = leaf
+    .replace(/[\u0000-\u001f<>:"/\\|?*]+/g, "_")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    throw new BusError("INVALID_ARGUMENT", `${field} is invalid`);
   }
-}
-
-function normalizeProject(raw: string | undefined): string | undefined {
-  if (raw === undefined || raw === null || `${raw}`.trim() === "") return undefined;
-  return validateSlug(`${raw}`.trim(), "project");
-}
-
-/** Prefix a path with files/<project>/ unless it already points at that project. */
-function withProjectPath(rel: string, project: string | undefined): string {
-  if (!project) return rel;
-  const prefix = `files/${project}/`;
-  if (rel.startsWith(prefix)) return rel;
-  if (rel.startsWith("files/")) {
-    throw new BusError(
-      "FORBIDDEN",
-      `path belongs to another project; use files/${project}/...`,
-      403,
-    );
+  if (cleaned === MANIFEST_NAME) {
+    throw new BusError("INVALID_ARGUMENT", `${field} is reserved`);
   }
-  return `${prefix}${rel}`;
+  if (cleaned.length > MAX_NAME_LENGTH) {
+    const ext = extname(cleaned).slice(0, 16);
+    cleaned = `${cleaned.slice(0, MAX_NAME_LENGTH - ext.length)}${ext}`;
+  }
+  return cleaned;
 }
 
-/** Video sniffing is deliberately conservative: reject when either the
- * extension or the first bytes look like a video container. */
 function sniffVideo(buffer: Buffer): string | null {
   if (buffer.length >= 12) {
     const brand = buffer.subarray(4, 8).toString("ascii");
@@ -276,739 +316,543 @@ function isUtf8Text(buffer: Buffer): boolean {
   return Buffer.from(text, "utf8").equals(buffer);
 }
 
-function decodeBase64(value: string): Buffer {
-  const cleaned = value.replace(/\s+/g, "");
-  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
-    throw new BusError("INVALID_ARGUMENT", "content_base64 is not valid base64");
+function mimeFor(name: string): string {
+  return MIME_BY_EXT[extname(name).toLowerCase()] ?? "application/octet-stream";
+}
+
+function kindFor(name: string): FileKind {
+  const ext = extname(name).toLowerCase();
+  if (IMAGE_EXTENSIONS.has(ext)) return "image";
+  if (ext === ".pdf") return "pdf";
+  if (OFFICE_EXTENSIONS.has(ext)) return "office";
+  if (TEXT_EXTENSIONS.has(ext)) return "text";
+  return "binary";
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) {
+    const value = bytes / (1024 * 1024 * 1024);
+    return `${Number.isInteger(value) ? value : value.toFixed(1)}G`;
   }
-  return Buffer.from(cleaned, "base64");
+  if (bytes >= 1024 * 1024) {
+    const value = bytes / (1024 * 1024);
+    return `${Number.isInteger(value) ? value : value.toFixed(1)}M`;
+  }
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)}K`;
+  return `${bytes}B`;
 }
 
 /**
- * Server-side file bridge.
+ * Server-side file store.
  *
- * A bare mirror lives at `<repoDir>/mirror.git`; writes happen in disposable
- * worktrees. Only confirmed pushes update the main branch on origin, and the
- * mirror itself is never the source of truth (it can be deleted at any time).
+ * Every project (board) owns one folder under `rootDir`; no git mirror,
+ * worktree or branch is involved. Files live directly on the server disk and
+ * a delete really removes them.
  */
-export class FileBridge {
-  private readonly repoDir: string;
-  private readonly mirror: string;
-  private readonly worktreeRoot: string;
-  private readonly subdir: string;
-  private readonly mainBranch: string;
-  private readonly remoteUrl?: string;
+export class FileService {
+  private readonly root: string;
   private readonly maxBytes: number;
+  private readonly totalMaxBytes: number;
   private readonly imageMaxBytes: number;
   private readonly imageMaxDimension: number;
-  private readonly tokenEnv: string;
-  private readonly gitBin: string;
 
-  constructor(config: FileBridgeConfig) {
-    this.repoDir = resolve(config.repoDir);
-    this.mirror = join(this.repoDir, "mirror.git");
-    this.worktreeRoot = join(this.repoDir, "worktrees");
-    this.subdir = normalizeSubdir(config.subdir);
-    this.mainBranch = config.mainBranch || "main";
-    this.remoteUrl = config.remoteUrl;
+  constructor(config: FileStorageConfig) {
+    this.root = resolve(config.rootDir);
     this.maxBytes = config.maxBytes;
+    this.totalMaxBytes = config.totalMaxBytes;
     this.imageMaxBytes = config.imageMaxBytes;
     this.imageMaxDimension = config.imageMaxDimension;
-    this.tokenEnv = config.tokenEnv || "GITHUB_TOKEN";
-    this.gitBin = config.gitBin || "git";
   }
 
-  /** Clone the mirror from origin when it does not exist yet. */
-  ensureRepo(): void {
-    if (existsSync(join(this.mirror, "HEAD"))) return;
-    if (!this.remoteUrl) {
-      throw new BusError(
-        "INTERNAL",
-        "file bridge is not initialized; run scripts/ops/file-bridge clone",
-        503,
-      );
+  /** Create (or reuse) the project root folder. */
+  ensureProject(projectRef: string): string {
+    const project = validateProject(projectRef, "project");
+    mkdirSync(this.root, { recursive: true });
+    const dir = join(this.root, project);
+    if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
+      throw new BusError("FORBIDDEN", "refusing to use a symlinked project directory", 403);
     }
-    mkdirSync(this.repoDir, { recursive: true });
-    const result = this.git(
-      ["clone", "--mirror", this.remoteUrl, "mirror.git"],
-      { cwd: this.repoDir, allowFailure: true, env: this.authEnv() },
-    );
-    if (result.status !== 0) {
-      throw new BusError("INTERNAL", this.gitMessage(result), 502);
-    }
+    mkdirSync(dir, { recursive: true });
+    return dir;
   }
 
-  /** Refresh refs from origin. */
-  fetch(): void {
-    this.ensureRepo();
-    // Do not --prune: a mirror maps refs/* directly, so pruning would delete
-    // local-only feature/<agent>/<slug> work branches.
-    const result = this.git(["-C", this.mirror, "fetch", "origin"], {
-      allowFailure: true,
-      env: this.authEnv(),
-    });
-    if (result.status !== 0) {
-      throw new BusError("INTERNAL", this.gitMessage(result), 502);
+  list(projectRef: string, rawDir?: string): { project: string; path: string; entries: FileEntry[] } {
+    const project = validateProject(projectRef, "project");
+    const dir = normalizeDir(rawDir);
+    const projectRoot = this.ensureProject(project);
+    const target = this.assertPath(projectRoot, dir, true);
+    const stat = lstatSync(target);
+    if (stat.isSymbolicLink()) {
+      throw new BusError("FORBIDDEN", "refusing to follow a symlink", 403);
     }
-  }
-
-  /** List one directory on the agent's own branch (or main before any write). */
-  list(
-    agent: AgentConfig,
-    input: { path?: string; branch_slug?: string; slug?: string; project?: string },
-  ): {
-    branch: string;
-    path: string;
-    entries: FileEntry[];
-  } {
-    this.ensureRepo();
-    const base = input.path ? normalizeRelativePath(input.path) : "";
-    if (base) assertFileModulePath(base);
-    const project = normalizeProject(input.project);
-    const rel = project
-      ? (base ? withProjectPath(base, project) : `files/${project}`)
-      : base;
-    const { branch, ref } = this.resolveRef(agent, input.branch_slug ?? input.slug);
-    const repoPath = this.toRepoPath(rel);
-    const spec = repoPath ? `${ref}:${repoPath}` : ref;
-    const type = this.git(["-C", this.mirror, "cat-file", "-t", spec], {
-      allowFailure: true,
-    });
-    if (type.status !== 0) {
-      throw new BusError("NOT_FOUND", "path not found", 404);
+    if (!stat.isDirectory()) {
+      throw new BusError("INVALID_ARGUMENT", "path is not a directory");
     }
-    const kind = type.stdout.trim();
-    if (kind === "blob") {
-      const name = basename(rel);
-      const size = this.blobSize(spec);
-      return {
-        branch,
-        path: rel,
-        entries: [{ name, path: rel, type: "file", size }],
-      };
-    }
-    if (kind !== "tree") {
-      throw new BusError("NOT_FOUND", "path not found", 404);
-    }
-    const listed = this.git(["-C", this.mirror, "ls-tree", "-z", "--long", spec]);
+    const manifest = this.readManifest(project);
     const entries: FileEntry[] = [];
-    for (const raw of listed.stdout.split("\0")) {
-      if (!raw) continue;
-      const tab = raw.indexOf("\t");
-      if (tab === -1) continue;
-      const meta = raw.slice(0, tab).split(/\s+/);
-      const name = raw.slice(tab + 1);
-      if (!name) continue;
-      const objectType = meta[1] === "tree" ? "dir" : "file";
-      const size = meta[3] && meta[3] !== "-" ? Number(meta[3]) : null;
+    for (const dirent of readdirSync(target, { withFileTypes: true })) {
+      if (dirent.name === MANIFEST_NAME) continue;
+      if (dirent.isSymbolicLink()) continue;
+      const childRel = dir ? `${dir}/${dirent.name}` : dirent.name;
+      const childAbs = join(target, dirent.name);
+      const childStat = lstatSync(childAbs);
+      if (childStat.isSymbolicLink()) continue;
+      if (childStat.isDirectory()) {
+        entries.push({
+          name: dirent.name,
+          path: childRel,
+          type: "dir",
+          size: null,
+          kind: null,
+          mime: null,
+          uploader: null,
+          uploader_id: null,
+          uploaded_at: null,
+          modified_at: childStat.mtime.toISOString(),
+        });
+        continue;
+      }
+      if (!childStat.isFile()) continue;
+      const meta = manifest.files[childRel];
       entries.push({
-        name,
-        path: rel ? `${rel}/${name}` : name,
-        type: objectType,
-        size,
+        name: dirent.name,
+        path: childRel,
+        type: "file",
+        size: childStat.size,
+        kind: kindFor(dirent.name),
+        mime: mimeFor(dirent.name),
+        uploader: meta?.uploader ?? null,
+        uploader_id: meta?.uploader_id ?? null,
+        uploaded_at: meta?.uploaded_at ?? childStat.mtime.toISOString(),
+        modified_at: meta?.modified_at ?? childStat.mtime.toISOString(),
       });
     }
     entries.sort((left, right) => {
       if (left.type !== right.type) return left.type === "dir" ? -1 : 1;
-      return left.name.localeCompare(right.name);
+      if (left.type === "dir") return left.name.localeCompare(right.name);
+      return String(right.uploaded_at ?? "").localeCompare(String(left.uploaded_at ?? ""));
     });
-    return { branch, path: rel, entries };
+    return { project, path: dir, entries };
   }
 
-  /** Read a file from the agent's own branch (or main before any write). */
-  read(
-    agent: AgentConfig,
-    input: {
-      path: string;
-      branch_slug?: string;
-      slug?: string;
-      project?: string;
-      encoding?: "utf8" | "base64";
-    },
-  ): FileReadResult {
-    this.ensureRepo();
-    const base = normalizeRelativePath(input.path);
-    assertFileModulePath(base);
-    const project = normalizeProject(input.project);
-    const rel = withProjectPath(base, project);
-    const { branch, ref } = this.resolveRef(agent, input.branch_slug ?? input.slug);
-    const spec = `${ref}:${this.toRepoPath(rel)}`;
-    const type = this.git(["-C", this.mirror, "cat-file", "-t", spec], {
-      allowFailure: true,
-    });
-    if (type.status !== 0 || type.stdout.trim() !== "blob") {
-      throw new BusError("NOT_FOUND", "file not found", 404);
-    }
-    const size = this.blobSize(spec);
-    if (size > this.maxBytes) {
-      throw new BusError(
-        "FILE_TOO_LARGE",
-        `file exceeds the ${this.maxBytes} byte limit`,
-        413,
-      );
-    }
-    const data = this.gitBuffer(["-C", this.mirror, "cat-file", "blob", spec]);
-    const ext = extname(rel).toLowerCase();
-    const mime = MIME_BY_EXT[ext] ?? "application/octet-stream";
-    const forceBase64 = input.encoding === "base64" || IMAGE_EXTENSIONS.has(ext);
-    if (!forceBase64 && isUtf8Text(data)) {
-      return {
-        branch,
-        path: rel,
-        size,
-        mime,
-        encoding: "utf8",
-        content: data.toString("utf8"),
-      };
-    }
-    return {
-      branch,
-      path: rel,
-      size,
-      mime,
-      encoding: "base64",
-      content_base64: data.toString("base64"),
-    };
-  }
-
-  /** Write a file into the agent's server-side work branch and commit it. */
-  async write(agent: AgentConfig, input: FileWriteInput): Promise<FileWriteResult> {
-    const slug = input.branch_slug ?? input.slug ?? "work";
-    validateSlug(slug, "branch_slug");
-    const base = normalizeRelativePath(input.path);
-    assertFileModulePath(base);
-    const project = normalizeProject(input.project);
-    const rel = withProjectPath(base, project);
-    const branch = this.branchFor(agent, slug);
-
-    const hasText = input.content !== undefined;
-    const hasBase64 = input.content_base64 !== undefined;
-    if (hasText === hasBase64) {
-      throw new BusError(
-        "INVALID_ARGUMENT",
-        "provide exactly one of content or content_base64",
-      );
-    }
-    const data = hasBase64
-      ? decodeBase64(input.content_base64 ?? "")
-      : Buffer.from(input.content ?? "", "utf8");
-    await this.validatePayload(rel, data);
-
-    this.ensureRepo();
-    this.assertMainExists();
-    const worktree = this.ensureWorktree(branch);
-    const repoPath = this.toRepoPath(rel);
-    const target = join(worktree, repoPath);
-    this.safeMkdir(worktree, dirname(repoPath));
-    this.assertNoSymlink(target);
-    writeFileSync(target, data);
-
-    this.git(["-C", worktree, "add", "--", repoPath]);
-    const status = this.git(["-C", worktree, "status", "--porcelain"]);
-    if (!status.stdout.trim()) {
-      return {
-        branch,
-        agent_id: agent.id,
-        slug,
-        path: rel,
-        bytes: data.length,
-        changed: false,
-        commit: null,
-        pushed: false,
-      };
-    }
-
-    const author = this.authorFor(agent);
-    const message =
-      input.message?.replace(/[\r\n]+/g, " ").trim().slice(0, 500) ||
-      `write ${rel}`;
-    this.git(
-      [
-        "-c",
-        `user.name=${author.name}`,
-        "-c",
-        `user.email=${author.email}`,
-        "-C",
-        worktree,
-        "commit",
-        "-m",
-        message,
-      ],
-      { allowFailure: true },
+  usage(): FileUsage {
+    mkdirSync(this.root, { recursive: true });
+    let used = 0;
+    let files = 0;
+    const projects = readdirSync(this.root, { withFileTypes: true }).filter((entry) =>
+      entry.isDirectory(),
     );
-    const commit = this.git(["-C", worktree, "rev-parse", "HEAD"], {
-      allowFailure: true,
-    });
-    if (commit.status !== 0) {
-      throw new BusError("INTERNAL", this.gitMessage(commit), 500);
+    for (const project of projects) {
+      const projectRoot = join(this.root, project.name);
+      const stack = [projectRoot];
+      while (stack.length > 0) {
+        const current = stack.pop()!;
+        for (const dirent of readdirSync(current, { withFileTypes: true })) {
+          if (dirent.name === MANIFEST_NAME) continue;
+          const abs = join(current, dirent.name);
+          const stat = lstatSync(abs);
+          if (stat.isSymbolicLink()) continue;
+          if (stat.isDirectory()) {
+            stack.push(abs);
+          } else if (stat.isFile()) {
+            used += stat.size;
+            files += 1;
+          }
+        }
+      }
     }
-    const commitId = commit.stdout.trim();
-    if (project) {
-      this.recordProjectFile(project, rel, data.length, commitId);
-    }
-    return {
-      branch,
-      agent_id: agent.id,
-      slug,
-      path: rel,
-      bytes: data.length,
-      changed: true,
-      commit: commitId,
-      pushed: false,
-    };
-  }
-
-  private projectManifestPath(project: string): string {
-    return join(this.repoDir, "projects", `${project}.json`);
-  }
-
-  private readProjectManifest(project: string): ProjectFileMark {
-    const file = this.projectManifestPath(project);
+    let free: number | null = null;
     try {
-      return JSON.parse(readFileSync(file, "utf8")) as ProjectFileMark;
+      const info = statfsSync(this.root);
+      free = Number(info.bavail) * Number(info.bsize);
     } catch {
-      return {
-        project,
-        files: {},
-        pending_delete: false,
-        updated_at: new Date().toISOString(),
-      };
+      free = null;
     }
-  }
-
-  private writeProjectManifest(manifest: ProjectFileMark): void {
-    const dir = join(this.repoDir, "projects");
-    mkdirSync(dir, { recursive: true });
-    const file = this.projectManifestPath(manifest.project);
-    const tmp = `${file}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`);
-    renameSync(tmp, file);
-  }
-
-  private recordProjectFile(
-    project: string,
-    rel: string,
-    bytes: number,
-    commit: string | null,
-  ): void {
-    const manifest = this.readProjectManifest(project);
-    manifest.files[rel] = {
-      bytes,
-      commit,
-      updated_at: new Date().toISOString(),
-    };
-    manifest.updated_at = new Date().toISOString();
-    this.writeProjectManifest(manifest);
-  }
-
-  /** Mark every file recorded under a project as pending delete (soft delete). */
-  markProjectPendingDelete(
-    projectRef: string,
-    deletedBy: string,
-    deletedAt = new Date().toISOString(),
-  ): ProjectFileMark {
-    const project = validateSlug(projectRef, "project");
-    const manifest = this.readProjectManifest(project);
-    manifest.pending_delete = true;
-    manifest.deleted_at = deletedAt;
-    manifest.deleted_by = deletedBy;
-    manifest.updated_at = new Date().toISOString();
-    this.writeProjectManifest(manifest);
-    return manifest;
-  }
-
-  /** Restore a project and clear its pending-delete mark; files were never removed. */
-  restoreProject(projectRef: string): ProjectFileMark {
-    const project = validateSlug(projectRef, "project");
-    const manifest = this.readProjectManifest(project);
-    manifest.pending_delete = false;
-    delete manifest.deleted_at;
-    delete manifest.deleted_by;
-    manifest.updated_at = new Date().toISOString();
-    this.writeProjectManifest(manifest);
-    return manifest;
-  }
-
-  projectStatus(projectRef: string): ProjectFileMark {
-    return this.readProjectManifest(validateSlug(projectRef, "project"));
-  }
-
-  /** Summarize the agent's branches and their un-pushed changes. */
-  status(agent: AgentConfig, branchSlug?: string, slug?: string): FileStatusResult {
-    this.ensureRepo();
-    const wanted = branchSlug ?? slug;
-    const branches = wanted
-      ? [this.branchFor(agent, validateSlug(wanted, "branch_slug"))]
-      : this.listFeatureBranches(`feature/${agent.id}/`);
-    const summaries: FileBranchSummary[] = [];
-    for (const branch of branches) {
-      if (!this.branchExists(branch)) continue;
-      summaries.push(this.summarize(branch));
-    }
-    summaries.sort((left, right) =>
-      String(right.updated_at ?? "").localeCompare(String(left.updated_at ?? "")),
-    );
     return {
-      main: this.mainBranch,
-      current: summaries[0]?.branch ?? null,
-      branches: summaries,
+      used_bytes: used,
+      limit_bytes: this.totalMaxBytes,
+      free_bytes: free,
+      file_count: files,
+      project_count: projects.length,
     };
   }
 
-  /** All pending feature branches, newest first (human/admin view). */
-  pending(): FileBranchSummary[] {
-    this.ensureRepo();
-    const summaries = this.listFeatureBranches()
-      .map((branch) => this.summarize(branch))
-      .filter((summary) => summary.commits > 0);
-    summaries.sort((left, right) =>
-      String(right.updated_at ?? "").localeCompare(String(left.updated_at ?? "")),
-    );
-    return summaries;
-  }
-
-  /** Unified diff of one branch relative to main, scoped to the subdir. */
-  diff(branch: string, path?: string): string {
-    assertBranchName(branch);
-    this.ensureRepo();
-    if (!this.branchExists(branch)) {
-      throw new BusError("NOT_FOUND", "branch not found", 404);
-    }
-    const scope = path
-      ? this.toRepoPath(normalizeRelativePath(path))
-      : this.subdir;
-    const args = [
-      "-C",
-      this.mirror,
-      "diff",
-      `${this.mainBranch}...${branch}`,
-      "--",
-    ];
-    if (scope) args.push(scope);
-    return this.git(args).stdout;
-  }
-
-  /**
-   * Merge a branch into main and push it to origin. Only the human-facing API
-   * calls this; agents never reach it. Git errors are returned verbatim.
-   */
-  push(branch: string): { branch: string; commit: string; output: string } {
-    assertBranchName(branch);
-    this.ensureRepo();
-    if (!this.branchExists(branch)) {
-      throw new BusError("NOT_FOUND", "branch not found", 404);
-    }
-    this.fetch();
-    if (!this.branchExists(branch)) {
-      throw new BusError("NOT_FOUND", "branch not found", 404);
-    }
-    this.assertBranchWithinSubdir(branch);
-
-    const commits = this.commitsAhead(branch);
-    if (commits === 0) {
-      this.removeWorktree(branch);
-      this.deleteBranch(branch);
-      const head = this.git(["-C", this.mirror, "rev-parse", this.mainBranch]).stdout.trim();
-      return { branch, commit: head, output: "already up to date" };
-    }
-
-    const mergePath = join(
-      this.worktreeRoot,
-      `merge-${process.pid}-${Date.now()}`,
-    );
-    mkdirSync(this.worktreeRoot, { recursive: true });
-    this.git(["-C", this.mirror, "worktree", "prune"], { allowFailure: true });
-    try {
-      this.git(["-C", this.mirror, "worktree", "add", mergePath, this.mainBranch]);
-      const author = { name: "file-bridge", email: "file-bridge@bus.local" };
-      const merge = this.git(
-        [
-          "-c",
-          `user.name=${author.name}`,
-          "-c",
-          `user.email=${author.email}`,
-          "-C",
-          mergePath,
-          "merge",
-          "--no-ff",
-          branch,
-          "-m",
-          `Merge ${branch}`,
-        ],
-        { allowFailure: true },
-      );
-      if (merge.status !== 0) {
-        throw new BusError("CONFLICT", this.gitMessage(merge), 409);
-      }
-      const pushed = this.git(
-        [
-          // A mirror clone sets remote.origin.mirror=true, which forbids an
-          // explicit refspec; disable it for this one push.
-          "-c",
-          "remote.origin.mirror=false",
-          "-C",
-          this.mirror,
-          "push",
-          "origin",
-          `${this.mainBranch}:${this.mainBranch}`,
-        ],
-        { allowFailure: true, env: this.authEnv() },
-      );
-      if (pushed.status !== 0) {
-        throw new BusError("INTERNAL", this.gitMessage(pushed), 502);
-      }
-      const head = this.git(["-C", this.mirror, "rev-parse", this.mainBranch]).stdout.trim();
-      this.removeWorktree(branch);
-      this.deleteBranch(branch);
-      return { branch, commit: head, output: this.gitMessage(pushed) };
-    } finally {
-      this.git(["-C", this.mirror, "worktree", "remove", "--force", mergePath], {
-        allowFailure: true,
-      });
-      rmSync(mergePath, { recursive: true, force: true });
-      this.git(["-C", this.mirror, "worktree", "prune"], { allowFailure: true });
-    }
-  }
-
-  /** Discard a work branch and its worktree. */
-  discard(branch: string): { branch: string; discarded: true } {
-    assertBranchName(branch);
-    this.ensureRepo();
-    if (!this.branchExists(branch)) {
-      throw new BusError("NOT_FOUND", "branch not found", 404);
-    }
-    this.removeWorktree(branch);
-    this.deleteBranch(branch);
-    return { branch, discarded: true };
-  }
-
-  private branchFor(agent: AgentConfig, slug: string): string {
-    return `feature/${agent.id}/${slug}`;
-  }
-
-  private resolveRef(
-    agent: AgentConfig,
-    branchSlug: string | undefined,
-  ): { branch: string; ref: string } {
-    let branch: string;
-    if (branchSlug) {
-      branch = this.branchFor(agent, validateSlug(branchSlug, "branch_slug"));
-    } else {
-      const branches = this.listFeatureBranches(`feature/${agent.id}/`);
-      branch = branches[0] ?? this.branchFor(agent, "work");
-    }
-    const ref = this.branchExists(branch) ? branch : this.mainBranch;
-    return { branch, ref };
-  }
-
-  private listFeatureBranches(prefix = "feature/"): string[] {
-    const result = this.git(
-      [
-        "-C",
-        this.mirror,
-        "for-each-ref",
-        "--sort=-committerdate",
-        "--format=%(refname:short)",
-        `refs/heads/${prefix}`,
-      ],
-      { allowFailure: true },
-    );
-    if (result.status !== 0) return [];
-    return result.stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => BRANCH_RE.test(line));
-  }
-
-  private summarize(branch: string): FileBranchSummary {
-    const parsed = assertBranchName(branch);
-    const commits = this.commitsAhead(branch);
-    const files = this.changedFiles(branch);
-    const updated = this.git(
-      ["-C", this.mirror, "log", "-1", "--format=%cI", branch],
-      { allowFailure: true },
-    );
-    return {
-      branch,
-      agent_id: parsed.agentId,
-      slug: parsed.slug,
-      commits,
-      files,
-      updated_at: updated.status === 0 ? updated.stdout.trim() || null : null,
-      unpushed: commits > 0,
-    };
-  }
-
-  private commitsAhead(branch: string): number {
-    const result = this.git(
-      ["-C", this.mirror, "rev-list", "--count", `${this.mainBranch}..${branch}`],
-      { allowFailure: true },
-    );
-    if (result.status !== 0) return 0;
-    const value = Number(result.stdout.trim());
-    return Number.isFinite(value) ? value : 0;
-  }
-
-  private changedFiles(branch: string): FileChange[] {
-    const range = `${this.mainBranch}...${branch}`;
-    const scope = this.subdir ? ["--", this.subdir] : [];
-    const numbers = new Map<string, { additions: number | null; deletions: number | null }>();
-    const numstat = this.git(
-      ["-C", this.mirror, "diff", "--numstat", range, ...scope],
-      { allowFailure: true },
-    );
-    for (const line of numstat.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const [added, removed, ...rest] = line.split("\t");
-      if (rest.length === 0) continue;
-      numbers.set(rest.join("\t"), {
-        additions: added === "-" ? null : Number(added),
-        deletions: removed === "-" ? null : Number(removed),
-      });
-    }
-    const nameStatus = this.git(
-      ["-C", this.mirror, "diff", "--name-status", range, ...scope],
-      { allowFailure: true },
-    );
-    const changes: FileChange[] = [];
-    for (const line of nameStatus.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const parts = line.split("\t");
-      if (parts.length < 2) continue;
-      const status = parts[0];
-      const path = parts[parts.length - 1];
-      const stat = numbers.get(path);
-      changes.push({
-        path,
-        status,
-        additions: stat?.additions ?? null,
-        deletions: stat?.deletions ?? null,
-      });
-    }
-    return changes;
-  }
-
-  private assertBranchWithinSubdir(branch: string): void {
-    if (!this.subdir) return;
-    const result = this.git(
-      [
-        "-C",
-        this.mirror,
-        "diff",
-        "--name-only",
-        `${this.mainBranch}...${branch}`,
-      ],
-      { allowFailure: true },
-    );
-    for (const path of result.stdout.split("\n")) {
-      const value = path.trim();
-      if (!value) continue;
-      if (value !== this.subdir && !value.startsWith(`${this.subdir}/`)) {
-        throw new BusError(
-          "FORBIDDEN",
-          `branch touches a path outside ${this.subdir}: ${value}`,
-          403,
-        );
-      }
-    }
-  }
-
-  private assertMainExists(): void {
-    if (this.branchExists(this.mainBranch)) return;
-    throw new BusError(
-      "INTERNAL",
-      `file bridge main branch "${this.mainBranch}" does not exist`,
-      503,
-    );
-  }
-
-  private branchExists(branch: string): boolean {
-    return (
-      this.git(["-C", this.mirror, "rev-parse", "--verify", `refs/heads/${branch}`], {
-        allowFailure: true,
-      }).status === 0
-    );
-  }
-
-  private ensureWorktree(branch: string): string {
-    const path = this.worktreePath(branch);
-    if (existsSync(join(path, ".git"))) return path;
-    rmSync(path, { recursive: true, force: true });
-    mkdirSync(this.worktreeRoot, { recursive: true });
-    this.git(["-C", this.mirror, "worktree", "prune"], { allowFailure: true });
-    const result = this.branchExists(branch)
-      ? this.git(["-C", this.mirror, "worktree", "add", path, branch], {
-          allowFailure: true,
-        })
-      : this.git(
-          ["-C", this.mirror, "worktree", "add", "-b", branch, path, this.mainBranch],
-          { allowFailure: true },
-        );
-    if (result.status !== 0) {
-      throw new BusError("INTERNAL", this.gitMessage(result), 500);
-    }
-    return path;
-  }
-
-  private worktreePath(branch: string): string {
-    return join(this.worktreeRoot, branch.replaceAll("/", "__"));
-  }
-
-  private removeWorktree(branch: string): void {
-    const path = this.worktreePath(branch);
-    this.git(["-C", this.mirror, "worktree", "remove", "--force", path], {
-      allowFailure: true,
-    });
-    rmSync(path, { recursive: true, force: true });
-    this.git(["-C", this.mirror, "worktree", "prune"], { allowFailure: true });
-  }
-
-  private deleteBranch(branch: string): void {
-    this.git(["-C", this.mirror, "branch", "-D", branch], { allowFailure: true });
-  }
-
-  private toRepoPath(rel: string): string {
-    return this.subdir ? `${this.subdir}/${rel}` : rel;
-  }
-
-  private safeMkdir(worktree: string, dirRel: string): void {
-    let current = worktree;
-    for (const part of dirRel.split("/")) {
-      if (!part || part === ".") continue;
-      current = join(current, part);
-      if (existsSync(current)) {
-        const stat = lstatSync(current);
-        if (stat.isSymbolicLink()) {
-          throw new BusError("FORBIDDEN", "refusing to write through a symlink", 403);
-        }
-        if (!stat.isDirectory()) {
-          throw new BusError("INVALID_ARGUMENT", `${part} is not a directory`);
-        }
-      } else {
-        mkdirSync(current);
-      }
-    }
-  }
-
-  private assertNoSymlink(target: string): void {
-    if (!existsSync(target)) return;
-    if (lstatSync(target).isSymbolicLink()) {
-      throw new BusError("FORBIDDEN", "refusing to write through a symlink", 403);
-    }
-  }
-
-  private async validatePayload(rel: string, data: Buffer): Promise<void> {
+  async upload(actor: AgentConfig, input: FileUploadInput): Promise<FileEntry> {
+    requirePermission(actor, "file.upload");
+    const project = validateProject(input.project, "project");
+    const dir = normalizeDir(input.path);
+    const name = sanitizeName(input.filename, "filename");
+    const data = input.data;
     if (data.length === 0) {
       throw new BusError("INVALID_ARGUMENT", "empty file");
     }
     if (data.length > this.maxBytes) {
       throw new BusError(
         "FILE_TOO_LARGE",
-        `file exceeds the ${this.maxBytes} byte limit`,
+        `超过 ${formatBytes(this.maxBytes)} 上限，请先压缩或换种方式传`,
+        413,
+        { max_bytes: this.maxBytes },
+      );
+    }
+    await this.validatePayload(name, data);
+
+    const projectRoot = this.ensureProject(project);
+    this.ensureDir(projectRoot, dir);
+    const rel = dir ? `${dir}/${name}` : name;
+    const target = this.assertPath(projectRoot, rel, false);
+    if (existsSync(target)) {
+      const stat = lstatSync(target);
+      if (stat.isSymbolicLink()) {
+        throw new BusError("FORBIDDEN", "refusing to write through a symlink", 403);
+      }
+      if (!stat.isFile()) {
+        throw new BusError("INVALID_ARGUMENT", `${name} is not a file`);
+      }
+    }
+    const existing = existsSync(target) ? statSync(target).size : 0;
+    this.assertCapacity(data.length, existing);
+    const now = new Date().toISOString();
+    this.writeAtomic(target, data);
+    const manifest = this.readManifest(project);
+    manifest.files[rel] = {
+      size: data.length,
+      uploader: actor.name,
+      uploader_id: actor.id,
+      uploaded_at: now,
+      modified_at: now,
+    };
+    manifest.updated_at = now;
+    this.writeManifest(project, manifest);
+    return {
+      name,
+      path: rel,
+      type: "file",
+      size: data.length,
+      kind: kindFor(name),
+      mime: mimeFor(name),
+      uploader: actor.name,
+      uploader_id: actor.id,
+      uploaded_at: manifest.files[rel].uploaded_at,
+      modified_at: now,
+    };
+  }
+
+  readFile(projectRef: string, rawPath: string): {
+    name: string;
+    path: string;
+    size: number;
+    mime: string;
+    kind: FileKind;
+    modified_at: string;
+    uploader: string | null;
+    data: Buffer;
+  } {
+    const project = validateProject(projectRef, "project");
+    const rel = relativePath(rawPath);
+    const projectRoot = this.ensureProject(project);
+    const target = this.assertPath(projectRoot, rel, true);
+    const stat = lstatSync(target);
+    if (stat.isSymbolicLink()) {
+      throw new BusError("FORBIDDEN", "refusing to follow a symlink", 403);
+    }
+    if (!stat.isFile()) {
+      throw new BusError("INVALID_ARGUMENT", "path is not a file");
+    }
+    if (stat.size > this.maxBytes) {
+      throw new BusError(
+        "FILE_TOO_LARGE",
+        `file exceeds the ${formatBytes(this.maxBytes)} limit`,
         413,
       );
     }
-    const ext = extname(rel).toLowerCase();
+    const meta = this.readManifest(project).files[rel];
+    const name = basename(rel);
+    return {
+      name,
+      path: rel,
+      size: stat.size,
+      mime: mimeFor(name),
+      kind: kindFor(name),
+      modified_at: meta?.modified_at ?? stat.mtime.toISOString(),
+      uploader: meta?.uploader ?? null,
+      data: readFileSync(target),
+    };
+  }
+
+  /** Read a file for MCP: text is UTF-8, everything else base64. */
+  read(
+    project: string,
+    input: { path: string; encoding?: "utf8" | "base64" },
+  ): FileReadResult {
+    const file = this.readFile(project, input.path);
+    const wantBase64 = input.encoding === "base64" || file.kind !== "text";
+    if (wantBase64) {
+      return {
+        name: file.name,
+        path: file.path,
+        size: file.size,
+        mime: file.mime,
+        kind: file.kind,
+        modified_at: file.modified_at,
+        uploader: file.uploader,
+        encoding: "base64",
+        content_base64: file.data.toString("base64"),
+      };
+    }
+    if (!isUtf8Text(file.data)) {
+      return {
+        name: file.name,
+        path: file.path,
+        size: file.size,
+        mime: file.mime,
+        kind: file.kind,
+        modified_at: file.modified_at,
+        uploader: file.uploader,
+        encoding: "base64",
+        content_base64: file.data.toString("base64"),
+      };
+    }
+    return {
+      name: file.name,
+      path: file.path,
+      size: file.size,
+      mime: file.mime,
+      kind: file.kind,
+      modified_at: file.modified_at,
+      uploader: file.uploader,
+      encoding: "utf8",
+      content: file.data.toString("utf8"),
+    };
+  }
+
+  /** Save an online-edited text file. */
+  saveText(actor: AgentConfig, projectRef: string, rawPath: string, content: string): FileEntry {
+    requirePermission(actor, "file.upload");
+    const project = validateProject(projectRef, "project");
+    const rel = relativePath(rawPath);
+    if (kindFor(rel) !== "text") {
+      throw new BusError(
+        "UNSUPPORTED_MEDIA_TYPE",
+        "only text files can be edited online; download and re-upload binaries",
+        415,
+      );
+    }
+    const data = Buffer.from(content, "utf8");
+    if (data.length > this.maxBytes) {
+      throw new BusError(
+        "FILE_TOO_LARGE",
+        `超过 ${formatBytes(this.maxBytes)} 上限，请先压缩或换种方式传`,
+        413,
+      );
+    }
+    const projectRoot = this.ensureProject(project);
+    const target = this.assertPath(projectRoot, rel, true);
+    const stat = lstatSync(target);
+    if (stat.isSymbolicLink()) {
+      throw new BusError("FORBIDDEN", "refusing to write through a symlink", 403);
+    }
+    if (!stat.isFile()) {
+      throw new BusError("INVALID_ARGUMENT", "path is not a file");
+    }
+    this.assertCapacity(data.length, stat.size);
+    const now = new Date().toISOString();
+    this.writeAtomic(target, data);
+    const manifest = this.readManifest(project);
+    const previous = manifest.files[rel];
+    manifest.files[rel] = {
+      size: data.length,
+      uploader: previous?.uploader ?? actor.name,
+      uploader_id: previous?.uploader_id ?? actor.id,
+      uploaded_at: previous?.uploaded_at ?? now,
+      modified_at: now,
+    };
+    manifest.updated_at = now;
+    this.writeManifest(project, manifest);
+    const name = basename(rel);
+    return {
+      name,
+      path: rel,
+      type: "file",
+      size: data.length,
+      kind: kindFor(name),
+      mime: mimeFor(name),
+      uploader: manifest.files[rel].uploader,
+      uploader_id: manifest.files[rel].uploader_id,
+      uploaded_at: manifest.files[rel].uploaded_at,
+      modified_at: now,
+    };
+  }
+
+  mkdir(actor: AgentConfig, projectRef: string, rawDir: string, rawName: string): FileEntry {
+    requirePermission(actor, "file.manage");
+    const project = validateProject(projectRef, "project");
+    const parent = normalizeDir(rawDir);
+    const name = sanitizeName(rawName, "name");
+    const projectRoot = this.ensureProject(project);
+    this.ensureDir(projectRoot, parent);
+    const rel = parent ? `${parent}/${name}` : name;
+    const target = this.assertPath(projectRoot, rel, false);
+    if (existsSync(target)) {
+      throw new BusError("CONFLICT", "directory already exists", 409);
+    }
+    mkdirSync(target);
+    const now = new Date().toISOString();
+    const manifest = this.readManifest(project);
+    manifest.updated_at = now;
+    this.writeManifest(project, manifest);
+    return {
+      name,
+      path: rel,
+      type: "dir",
+      size: null,
+      kind: null,
+      mime: null,
+      uploader: actor.name,
+      uploader_id: actor.id,
+      uploaded_at: null,
+      modified_at: now,
+    };
+  }
+
+  renameDir(actor: AgentConfig, projectRef: string, rawPath: string, rawName: string): FileEntry {
+    requirePermission(actor, "file.manage");
+    const project = validateProject(projectRef, "project");
+    const rel = relativePath(rawPath);
+    const name = sanitizeName(rawName, "name");
+    const projectRoot = this.ensureProject(project);
+    const target = this.assertPath(projectRoot, rel, true);
+    const stat = lstatSync(target);
+    if (stat.isSymbolicLink()) {
+      throw new BusError("FORBIDDEN", "refusing to follow a symlink", 403);
+    }
+    if (!stat.isDirectory()) {
+      throw new BusError("INVALID_ARGUMENT", "only directories can be renamed");
+    }
+    const parent = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+    const next = parent ? `${parent}/${name}` : name;
+    if (next === rel) {
+      throw new BusError("INVALID_ARGUMENT", "new name is unchanged");
+    }
+    const nextTarget = this.assertPath(projectRoot, next, false);
+    if (existsSync(nextTarget)) {
+      throw new BusError("CONFLICT", "directory already exists", 409);
+    }
+    renameSync(target, nextTarget);
+    const now = new Date().toISOString();
+    const manifest = this.readManifest(project);
+    const moved: Record<string, FileMetaEntry> = {};
+    const prefix = `${rel}/`;
+    for (const [key, value] of Object.entries(manifest.files)) {
+      if (key === rel || key.startsWith(prefix)) {
+        moved[`${next}${key.slice(rel.length)}`] = value;
+      } else {
+        moved[key] = value;
+      }
+    }
+    manifest.files = moved;
+    manifest.updated_at = now;
+    this.writeManifest(project, manifest);
+    return {
+      name,
+      path: next,
+      type: "dir",
+      size: null,
+      kind: null,
+      mime: null,
+      uploader: actor.name,
+      uploader_id: actor.id,
+      uploaded_at: null,
+      modified_at: now,
+    };
+  }
+
+  remove(actor: AgentConfig, projectRef: string, rawPath: string): {
+    deleted: true;
+    path: string;
+    type: "file" | "dir";
+  } {
+    requirePermission(actor, "file.manage");
+    const project = validateProject(projectRef, "project");
+    const rel = relativePath(rawPath);
+    const projectRoot = this.ensureProject(project);
+    const target = this.assertPath(projectRoot, rel, true);
+    const stat = lstatSync(target);
+    if (stat.isSymbolicLink()) {
+      throw new BusError("FORBIDDEN", "refusing to follow a symlink", 403);
+    }
+    const type: "file" | "dir" = stat.isDirectory() ? "dir" : "file";
+    if (type === "dir") {
+      rmSync(target, { recursive: true, force: false });
+    } else {
+      rmSync(target, { force: false });
+    }
+    const now = new Date().toISOString();
+    const manifest = this.readManifest(project);
+    const prefix = `${rel}/`;
+    for (const key of Object.keys(manifest.files)) {
+      if (key === rel || key.startsWith(prefix)) delete manifest.files[key];
+    }
+    manifest.updated_at = now;
+    this.writeManifest(project, manifest);
+    return { deleted: true, path: rel, type };
+  }
+
+  projectStatus(projectRef: string): ProjectFileStatus {
+    const project = validateProject(projectRef, "project");
+    return this.readManifest(project);
+  }
+
+  markProjectPendingDelete(
+    projectRef: string,
+    deletedBy: string,
+    deletedAt = new Date().toISOString(),
+  ): ProjectFileStatus {
+    const project = validateProject(projectRef, "project");
+    const manifest = this.readManifest(project);
+    manifest.pending_delete = true;
+    manifest.deleted_at = deletedAt;
+    manifest.deleted_by = deletedBy;
+    manifest.updated_at = new Date().toISOString();
+    this.writeManifest(project, manifest);
+    return manifest;
+  }
+
+  restoreProject(projectRef: string): ProjectFileStatus {
+    const project = validateProject(projectRef, "project");
+    const manifest = this.readManifest(project);
+    manifest.pending_delete = false;
+    delete manifest.deleted_at;
+    delete manifest.deleted_by;
+    manifest.updated_at = new Date().toISOString();
+    this.writeManifest(project, manifest);
+    return manifest;
+  }
+
+  private assertCapacity(incoming: number, replacing: number): void {
+    const usage = this.usage();
+    const nextUsed = usage.used_bytes - replacing + incoming;
+    if (nextUsed > this.totalMaxBytes) {
+      throw new BusError(
+        "STORAGE_FULL",
+        `服务器文件空间不足：已用 ${formatBytes(usage.used_bytes)}，上限 ${formatBytes(
+          this.totalMaxBytes,
+        )}，请先删除文件`,
+        507,
+        { used_bytes: usage.used_bytes, limit_bytes: this.totalMaxBytes },
+      );
+    }
+    if (usage.free_bytes !== null && usage.free_bytes < incoming + MIN_FREE_DISK_BYTES) {
+      throw new BusError(
+        "DISK_FULL",
+        `服务器磁盘剩余空间不足（剩余 ${formatBytes(usage.free_bytes)}），已拒绝上传`,
+        507,
+        { free_bytes: usage.free_bytes },
+      );
+    }
+  }
+
+  private async validatePayload(name: string, data: Buffer): Promise<void> {
+    const ext = extname(name).toLowerCase();
     const video = sniffVideo(data);
     if (VIDEO_EXTENSIONS.has(ext) || video) {
       throw new BusError(
@@ -1018,7 +862,6 @@ export class FileBridge {
       );
     }
     if (!IMAGE_EXTENSIONS.has(ext)) return;
-
     const mime = sniffImageMime(data);
     if (!mime) {
       throw new BusError(
@@ -1030,7 +873,7 @@ export class FileBridge {
     if (data.length > this.imageMaxBytes) {
       throw new BusError(
         "FILE_TOO_LARGE",
-        `image exceeds the ${this.imageMaxBytes} byte limit; compress it before writing`,
+        `image exceeds the ${this.imageMaxBytes} byte limit; compress it before upload`,
         413,
         { image_max_bytes: this.imageMaxBytes },
       );
@@ -1046,91 +889,95 @@ export class FileBridge {
     if (width > this.imageMaxDimension || height > this.imageMaxDimension) {
       throw new BusError(
         "FILE_TOO_LARGE",
-        `image is ${width}x${height}, above the ${this.imageMaxDimension}px limit; compress it before writing`,
+        `image is ${width}x${height}, above the ${this.imageMaxDimension}px limit; compress it before upload`,
         413,
-        {
-          image_max_dimension: this.imageMaxDimension,
-          width,
-          height,
-        },
+        { image_max_dimension: this.imageMaxDimension, width, height },
       );
     }
   }
 
-  private authorFor(agent: AgentConfig): { name: string; email: string } {
-    const name = agent.name.replace(/[\r\n]+/g, " ").trim().slice(0, 64) || agent.id;
-    return { name, email: `${agent.id}@bus.local` };
-  }
-
-  private authEnv(): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-    const token = process.env[this.tokenEnv];
-    if (!token) return env;
-    const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
-    env.GIT_CONFIG_COUNT = "1";
-    env.GIT_CONFIG_KEY_0 = "http.extraheader";
-    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
-    return env;
-  }
-
-  private blobSize(spec: string): number {
-    const result = this.git(["-C", this.mirror, "cat-file", "-s", spec], {
-      allowFailure: true,
-    });
-    const value = Number(result.stdout.trim());
-    return Number.isFinite(value) ? value : 0;
-  }
-
-  private gitMessage(result: GitResult): string {
-    return (result.stderr || result.stdout).trim() || "git command failed";
-  }
-
-  private git(args: string[], options: GitOptions = {}): GitResult {
-    const result = spawnSync(this.gitBin, args, {
-      cwd: options.cwd,
-      env: options.env ?? { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      input: options.input,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    if (result.error) {
-      throw new BusError("INTERNAL", `git failed: ${result.error.message}`, 500);
+  private assertPath(projectRoot: string, rel: string, mustExist: boolean): string {
+    const root = resolve(projectRoot);
+    const target = resolve(root, rel);
+    if (target !== root && !target.startsWith(`${root}${sep}`)) {
+      throw new BusError("FORBIDDEN", "path escapes the project directory", 403);
     }
-    const status = result.status ?? 1;
-    if (status !== 0 && !options.allowFailure) {
-      throw new BusError("INTERNAL", this.gitMessage({
-        status,
-        stdout: result.stdout ?? "",
-        stderr: result.stderr ?? "",
-      }), 500);
+    let current = root;
+    if (rel) {
+      for (const part of rel.split("/")) {
+        current = join(current, part);
+        if (!existsSync(current)) break;
+        if (lstatSync(current).isSymbolicLink()) {
+          throw new BusError("FORBIDDEN", "refusing to follow a symlink", 403);
+        }
+      }
     }
-    return {
-      status,
-      stdout: result.stdout ?? "",
-      stderr: result.stderr ?? "",
-    };
+    if (mustExist && !existsSync(target)) {
+      throw new BusError("NOT_FOUND", "path not found", 404);
+    }
+    return target;
   }
 
-  private gitBuffer(args: string[], options: GitOptions = {}): Buffer {
-    const result: SpawnSyncReturns<Buffer> = spawnSync(this.gitBin, args, {
-      cwd: options.cwd,
-      env: options.env ?? { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      input: options.input,
-      encoding: "buffer",
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    if (result.error) {
-      throw new BusError("INTERNAL", `git failed: ${result.error.message}`, 500);
+  private ensureDir(projectRoot: string, rel: string): void {
+    let current = resolve(projectRoot);
+    if (!rel) return;
+    for (const part of rel.split("/")) {
+      current = join(current, part);
+      if (existsSync(current)) {
+        const stat = lstatSync(current);
+        if (stat.isSymbolicLink()) {
+          throw new BusError("FORBIDDEN", "refusing to write through a symlink", 403);
+        }
+        if (!stat.isDirectory()) {
+          throw new BusError("INVALID_ARGUMENT", `${part} is not a directory`);
+        }
+      } else {
+        mkdirSync(current);
+      }
     }
-    if ((result.status ?? 1) !== 0) {
-      throw new BusError(
-        "INTERNAL",
-        (result.stderr ?? Buffer.from("")).toString("utf8").trim() || "git command failed",
-        500,
-      );
+  }
+
+  private writeAtomic(target: string, data: Buffer): void {
+    const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, data, { mode: 0o600 });
+    renameSync(tmp, target);
+  }
+
+  private manifestPath(project: string): string {
+    return join(this.root, project, MANIFEST_NAME);
+  }
+
+  private readManifest(projectRef: string): ProjectFileStatus {
+    const project = validateProject(projectRef, "project");
+    const file = this.manifestPath(project);
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<ProjectFileStatus>;
+      return {
+        project,
+        files: parsed.files && typeof parsed.files === "object" ? parsed.files : {},
+        pending_delete: Boolean(parsed.pending_delete),
+        updated_at: parsed.updated_at ?? new Date().toISOString(),
+        ...(parsed.deleted_at ? { deleted_at: parsed.deleted_at } : {}),
+        ...(parsed.deleted_by ? { deleted_by: parsed.deleted_by } : {}),
+      };
+    } catch {
+      return {
+        project,
+        files: {},
+        pending_delete: false,
+        updated_at: new Date().toISOString(),
+      };
     }
-    return result.stdout ?? Buffer.alloc(0);
+  }
+
+  private writeManifest(project: string, manifest: ProjectFileStatus): void {
+    const dir = join(this.root, project);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, MANIFEST_NAME);
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, file);
   }
 }
 
-export { assertBranchName, normalizeRelativePath };
+export { sanitizeName, normalizeDir };

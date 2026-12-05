@@ -1,8 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { isBusError } from "./errors.js";
-import type { FileBridge } from "./files.js";
+import { isBusError, BusError } from "./errors.js";
+import type { FileService } from "./files.js";
 import { log } from "./logger.js";
 import { requirePermission } from "./permissions.js";
 import type { MessageService } from "./service.js";
@@ -62,7 +62,7 @@ export function registerTools(
   server: McpServer,
   service: MessageService,
   agent: AgentConfig,
-  files?: FileBridge,
+  files?: FileService,
 ): void {
   server.registerTool(
     "send_message",
@@ -338,49 +338,31 @@ export function registerTools(
   );
 
   if (files) {
-    const filePath = z
-      .string()
-      .min(1)
-      .max(512)
-      .describe("Path relative to the configured repository subdir, e.g. notes/plan.md");
-    const branchSlug = z
-      .string()
-      .min(1)
-      .max(64)
-      .optional()
-      .describe(
-        "Branch slug; the server names your branch feature/<agent>/<slug>. Default work. You can only touch your own branch.",
-      );
-    const slugAlias = z
-      .string()
-      .min(1)
-      .max(64)
-      .optional()
-      .describe("Alias for branch_slug");
     const projectRef = z
       .string()
       .min(1)
       .max(64)
+      .describe("Project id (board id such as brd_...); every project owns one folder");
+    const filePath = z
+      .string()
+      .min(1)
+      .max(512)
+      .describe("Path relative to the project folder, e.g. docs/plan.md");
+    const dirPath = z
+      .string()
+      .max(512)
       .optional()
-      .describe(
-        "Project id (use the board id); files are stored under files/<project>/ inside the file module. sessions/ and boards/ are reserved.",
-      );
+      .describe("Directory relative to the project folder; empty means the project root");
 
     server.registerTool(
       "file_list",
       {
         title: "List files",
         description:
-          "List one directory on your own work branch. Paths are confined to the configured repository subdir. Before your first write, reads fall back to the main branch. Video files are never accepted by file_write.",
+          "List one directory inside a project folder on the server disk. Files are stored per project; there is no git branch. Returns name, size, uploader, upload time and modified time.",
         inputSchema: {
-          path: z
-            .string()
-            .max(512)
-            .optional()
-            .describe("Directory relative to the configured subdir; empty means the subdir root"),
           project: projectRef,
-          branch_slug: branchSlug,
-          slug: slugAlias,
+          path: dirPath,
         },
         annotations: {
           readOnlyHint: true,
@@ -392,7 +374,7 @@ export function registerTools(
       async (args) => {
         try {
           requirePermission(agent, "file.read");
-          return ok(files.list(agent, args) as unknown as Record<string, unknown>);
+          return ok(files.list(args.project, args.path) as unknown as Record<string, unknown>);
         } catch (error) {
           return fail(error, "file_list");
         }
@@ -404,16 +386,14 @@ export function registerTools(
       {
         title: "Read a file",
         description:
-          "Read a text file, or an image as base64, from your own work branch. Before your first write, reads fall back to the main branch. The maximum read size is the server file limit.",
+          "Read a file from a project folder. Text and code are returned as UTF-8; images and binaries as base64. Single files are capped by the server file limit.",
         inputSchema: {
-          path: filePath,
           project: projectRef,
-          branch_slug: branchSlug,
-          slug: slugAlias,
+          path: filePath,
           encoding: z
             .enum(["utf8", "base64"])
             .optional()
-            .describe("Force an encoding; images are always returned as base64"),
+            .describe("Force an encoding; images and binaries are always base64"),
         },
         annotations: {
           readOnlyHint: true,
@@ -425,7 +405,7 @@ export function registerTools(
       async (args) => {
         try {
           requirePermission(agent, "file.read");
-          return ok(files.read(agent, args) as unknown as Record<string, unknown>);
+          return ok(files.read(args.project, args) as unknown as Record<string, unknown>);
         } catch (error) {
           return fail(error, "file_read");
         }
@@ -433,23 +413,25 @@ export function registerTools(
     );
 
     server.registerTool(
-      "file_write",
+      "file_upload",
       {
-        title: "Write a file to your work branch",
+        title: "Upload a file",
         description:
-          "Write one file into the server-side work copy and commit it to your own branch feature/<agent>/<slug>. Nothing is pushed to main: a human must review and confirm the push. Video files are rejected by extension and header. Images are rejected when they exceed the size or dimension limit; compress them on the client side first. Paths must stay inside the configured repository subdir.",
+          "Upload one file into a project folder on the server disk. Video files are rejected by extension and header. Images are rejected when they exceed the size or dimension limit; compress them on the client side first. Single files are limited to 10MB. Members cannot delete files or create directories.",
         inputSchema: {
-          path: filePath,
+          project: projectRef,
+          path: dirPath,
+          filename: z
+            .string()
+            .min(1)
+            .max(180)
+            .describe("Target file name; the server sanitizes reserved characters"),
           content: z.string().max(16 * 1024 * 1024).optional().describe("UTF-8 text content"),
           content_base64: z
             .string()
             .max(24 * 1024 * 1024)
             .optional()
-            .describe("Base64 content; required for images"),
-          project: projectRef,
-          branch_slug: branchSlug,
-          slug: slugAlias,
-          message: z.string().max(500).optional().describe("Optional commit message"),
+            .describe("Base64 content; required for images and binaries"),
         },
         annotations: {
           readOnlyHint: false,
@@ -460,43 +442,27 @@ export function registerTools(
       },
       async (args) => {
         try {
-          requirePermission(agent, "file.write");
-          const result = await files.write(agent, args);
-          return ok(result as unknown as Record<string, unknown>);
+          requirePermission(agent, "file.upload");
+          const hasText = args.content !== undefined;
+          const hasBase64 = args.content_base64 !== undefined;
+          if (hasText === hasBase64) {
+            throw new BusError(
+              "INVALID_ARGUMENT",
+              "provide exactly one of content or content_base64",
+            );
+          }
+          const data = hasBase64
+            ? Buffer.from(args.content_base64 ?? "", "base64")
+            : Buffer.from(args.content ?? "", "utf8");
+          const entry = await files.upload(agent, {
+            project: args.project,
+            path: args.path,
+            filename: args.filename,
+            data,
+          });
+          return ok({ ...entry, usage: files.usage() });
         } catch (error) {
-          return fail(error, "file_write");
-        }
-      },
-    );
-
-    server.registerTool(
-      "file_status",
-      {
-        title: "Show your work branch",
-        description:
-          "Show your current work branch and the summary of changes that have not been pushed to main. Omit branch_slug to list all of your branches.",
-        inputSchema: {
-          branch_slug: branchSlug,
-          slug: slugAlias,
-        },
-        annotations: {
-          readOnlyHint: true,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
-      },
-      async (args) => {
-        try {
-          requirePermission(agent, "file.read");
-          return ok(
-            files.status(agent, args.branch_slug, args.slug) as unknown as Record<
-              string,
-              unknown
-            >,
-          );
-        } catch (error) {
-          return fail(error, "file_status");
+          return fail(error, "file_upload");
         }
       },
     );
