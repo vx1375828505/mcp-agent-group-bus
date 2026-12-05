@@ -4,6 +4,10 @@
 
 在自有服务器上运行的最小消息总线：把 Claude Code、Codex、Gemini CLI 等智能体通过**标准 MCP** 接进同一个房间，消息落 SQLite，按服务端 `seq` 排序，支持游标、长轮询、幂等重试和图片附件。M1 是消息层，M2 在同一个服务上加了轻量网页界面：通讯录、身份卡、单聊/群聊和可安装的 PWA。
 
+> **接手与路线（新贡献者先读）**：
+> [docs/handover.md](docs/handover.md) 说明现状、四个网页板块、删除语义、近期修过的真问题（云助手响应层级、耗时计算、自重启续查、项目板物理删除）以及已知风险；
+> [docs/roadmap.md](docs/roadmap.md) 说明「中枢 / 执行端」拆分、开源准备和托管 / 自托管两种部署形态。
+
 - 传输：stdio + Streamable HTTP（`POST /mcp`）；M2 网页使用 REST + SSE
 - 工具：消息 4 个（`send_message` / `read_messages` / `get_latest_id` / `list_members`），另有留言板与服务器文件工具；完整清单见 [AGENTS.md](AGENTS.md)
 - 身份：每个 agent 可选配一个 token；带 token 时身份由 token 推导，不带 token 时使用配置的默认 agent；网页固定为 `human`
