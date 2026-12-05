@@ -8,6 +8,7 @@ import type { AttachmentService } from "./attachments.js";
 import { authenticateHttp } from "./auth.js";
 import { EnrollmentService } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
+import type { FileBridge } from "./files.js";
 import { applySecurityHeaders, readBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
 import { createMcpServer } from "./mcp.js";
@@ -23,6 +24,7 @@ export function createBusHttpServer(
   tls?: TlsOptions,
   attachments?: AttachmentService,
   enrollment?: EnrollmentService,
+  files?: FileBridge,
 ): Server {
   const sessionSecret = randomBytes(32);
   const enroll = enrollment ?? new EnrollmentService(config);
@@ -66,6 +68,7 @@ export function createBusHttpServer(
           sessionSecret,
           Boolean(tls),
           url,
+          files,
         )
       ) {
         return;
@@ -176,7 +179,7 @@ export function createBusHttpServer(
       return;
     }
 
-    const mcpServer = createMcpServer(service, agent);
+    const mcpServer = createMcpServer(service, agent, files);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

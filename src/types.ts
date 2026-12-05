@@ -34,6 +34,31 @@ export type TransportKind = "stdio" | "http";
 
 export type AuthMode = "password" | "none";
 
+/**
+ * File bridge settings. The server never treats its clone as the source of
+ * truth: it is a disposable mirror that can be removed at any time.
+ */
+export type FileBridgeConfig = {
+  /** Directory holding `mirror.git` and per-branch worktrees. */
+  repoDir: string;
+  /** Repository subdirectory exposed to file tools; "." means the repo root. */
+  subdir: string;
+  /** Origin used by the first `clone --mirror`; empty means use an existing mirror. */
+  remoteUrl?: string;
+  /** Branch that agents branch from and humans merge into. */
+  mainBranch: string;
+  /** Max bytes for a single file. */
+  maxBytes: number;
+  /** Max bytes for an image after client-side compression. */
+  imageMaxBytes: number;
+  /** Max width/height for an image after client-side compression. */
+  imageMaxDimension: number;
+  /** Environment variable holding the push token; never persisted. */
+  tokenEnv: string;
+  /** Git executable. */
+  gitBin: string;
+};
+
 export type BusConfig = {
   transport: TransportKind;
   authMode: AuthMode;
@@ -66,6 +91,8 @@ export type BusConfig = {
   enrollRateLimit?: number;
   /** Enrollment rate-limit window in milliseconds. */
   enrollRateWindowMs?: number;
+  /** File bridge; absent means the file tools/API are unavailable. */
+  fileBridge?: FileBridgeConfig;
 };
 
 export type PublicMessage = {

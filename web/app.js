@@ -102,6 +102,15 @@
     navProjects: $("#navProjects"),
     navInvites: $("#navInvites"),
     navOps: $("#navOps"),
+    navFiles: $("#navFiles"),
+    fileView: $("#fileView"),
+    fileDesc: $("#fileDesc"),
+    fileList: $("#fileList"),
+    fileRefresh: $("#fileRefresh"),
+    fileDiffWrap: $("#fileDiffWrap"),
+    fileDiffTitle: $("#fileDiffTitle"),
+    fileDiff: $("#fileDiff"),
+    fileDiffClose: $("#fileDiffClose"),
     boardView: $("#boardView"),
     boardSelect: $("#boardSelect"),
     boardNewBtn: $("#boardNewBtn"),
@@ -219,6 +228,11 @@
       formBoardId: null,
       doneTarget: null,
       deleteTarget: null,
+    },
+    files: {
+      active: false,
+      branches: [],
+      loading: false,
     },
     ready: false,
   };
@@ -1755,6 +1769,7 @@
       [els.navProjects, "project"],
       [els.navInvites, "invites"],
       [els.navOps, "ops"],
+      [els.navFiles, "files"],
     ];
     for (const [element, key] of items) {
       if (!element) continue;
@@ -1764,10 +1779,12 @@
   }
 
   function showChatView() {
-    if (!state.board.active) return;
+    if (!state.board.active && !state.files.active) return;
     state.board.active = false;
+    state.files.active = false;
     updateNavActive("ops");
     els.boardView.hidden = true;
+    els.fileView.hidden = true;
     els.messages.hidden = false;
     els.composer.hidden = false;
     els.pending.hidden = state.pending.length === 0;
@@ -1778,11 +1795,14 @@
 
   async function showBoardView() {
     state.board.active = true;
+    state.files.active = false;
     updateNavActive("project");
     closeSidebar();
     closeStream();
     state.reconnectTimer = null;
     els.boardView.hidden = false;
+    els.fileView.hidden = true;
+    els.fileDiffWrap.hidden = true;
     els.messages.hidden = true;
     els.composer.hidden = true;
     els.pending.hidden = true;
@@ -1846,6 +1866,152 @@
     } catch (error) {
       if (error.status !== 401) toast(error.message || "加载留言板失败");
       els.boardList.replaceChildren();
+    }
+  }
+
+  async function showFilesView() {
+    state.files.active = true;
+    state.board.active = false;
+    updateNavActive("files");
+    closeSidebar();
+    closeStream();
+    state.reconnectTimer = null;
+    els.fileView.hidden = false;
+    els.boardView.hidden = true;
+    els.messages.hidden = true;
+    els.composer.hidden = true;
+    els.pending.hidden = true;
+    els.newPill.hidden = true;
+    els.pausedBanner.hidden = true;
+    els.loadMore.hidden = true;
+    els.roomMembersBtn.hidden = true;
+    els.roomTitle.textContent = "文件";
+    els.roomMeta.textContent = "服务器侧工作分支 · 确认后推送 GitHub 主干";
+    setConnection("idle", "文件");
+    els.fileDiffWrap.hidden = true;
+    await refreshFiles();
+  }
+
+  async function refreshFiles() {
+    state.files.loading = true;
+    renderFiles();
+    try {
+      const payload = await api("/api/files/pending");
+      state.files.branches = payload.branches || [];
+      els.fileDesc.textContent =
+        `主干 ${payload.main || "main"} · 子目录 ${payload.subdir || "."}。` +
+        "智能体的改动只停在服务器侧工作分支；确认后才合并并推送到 GitHub 主干。";
+    } catch (error) {
+      state.files.branches = [];
+      if (error.status !== 401) toast(error.message || "加载待推送变更失败");
+    } finally {
+      state.files.loading = false;
+      renderFiles();
+    }
+  }
+
+  function renderFiles() {
+    els.fileList.replaceChildren();
+    if (state.files.loading) {
+      const loading = document.createElement("div");
+      loading.className = "board-empty";
+      loading.textContent = "加载中…";
+      els.fileList.append(loading);
+      return;
+    }
+    if (state.files.branches.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "board-empty";
+      empty.textContent = "没有待推送的变更。";
+      els.fileList.append(empty);
+      return;
+    }
+    for (const branch of state.files.branches) {
+      const card = document.createElement("div");
+      card.className = "file-branch";
+      card.dataset.branch = branch.branch;
+
+      const head = document.createElement("div");
+      head.className = "file-branch-head";
+      const name = document.createElement("strong");
+      name.textContent = branch.branch;
+      const meta = document.createElement("span");
+      meta.textContent = `${branch.agent_name || branch.agent_id} · ${branch.commits} 个提交`;
+      head.append(name, meta);
+      card.append(head);
+
+      if (branch.files && branch.files.length > 0) {
+        const list = document.createElement("ul");
+        list.className = "file-change-list";
+        for (const file of branch.files) {
+          const item = document.createElement("li");
+          const code = document.createElement("code");
+          code.textContent = `${file.status} ${file.path}`;
+          item.append(code);
+          if (file.additions !== null || file.deletions !== null) {
+            item.append(` (+${file.additions ?? 0}/-${file.deletions ?? 0})`);
+          }
+          list.append(item);
+        }
+        card.append(list);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "file-branch-actions";
+      const diffBtn = document.createElement("button");
+      diffBtn.type = "button";
+      diffBtn.className = "btn ghost";
+      diffBtn.dataset.action = "diff";
+      diffBtn.textContent = "查看 diff";
+      const pushBtn = document.createElement("button");
+      pushBtn.type = "button";
+      pushBtn.className = "btn primary";
+      pushBtn.dataset.action = "push";
+      pushBtn.textContent = "确认推送";
+      const discardBtn = document.createElement("button");
+      discardBtn.type = "button";
+      discardBtn.className = "btn danger";
+      discardBtn.dataset.action = "discard";
+      discardBtn.textContent = "丢弃";
+      actions.append(diffBtn, pushBtn, discardBtn);
+      card.append(actions);
+      els.fileList.append(card);
+    }
+  }
+
+  async function openFileDiff(branch) {
+    try {
+      const payload = await api(`/api/files/diff?branch=${encodeURIComponent(branch)}`);
+      els.fileDiffTitle.textContent = `diff · ${branch}`;
+      els.fileDiff.textContent = payload.diff || "（没有差异）";
+      els.fileDiffWrap.hidden = false;
+      els.fileDiffWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "加载 diff 失败");
+    }
+  }
+
+  async function pushFileBranch(branch) {
+    if (!window.confirm(`确认把 ${branch} 合并并推送到主干？此操作会直接更新 GitHub。`)) return;
+    try {
+      await api("/api/files/push", { method: "POST", body: { branch } });
+      toast("已推送到主干");
+      els.fileDiffWrap.hidden = true;
+      await refreshFiles();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "推送失败");
+    }
+  }
+
+  async function discardFileBranch(branch) {
+    if (!window.confirm(`丢弃 ${branch}？服务器侧工作分支会被删除。`)) return;
+    try {
+      await api("/api/files/discard", { method: "POST", body: { branch } });
+      toast("已丢弃工作分支");
+      els.fileDiffWrap.hidden = true;
+      await refreshFiles();
+    } catch (error) {
+      if (error.status !== 401) toast(error.message || "丢弃失败");
     }
   }
 
@@ -2565,6 +2731,24 @@
   els.navOps.addEventListener("click", () => {
     closeContactsDialog();
     void openOpsChat();
+  });
+  els.navFiles.addEventListener("click", () => {
+    closeContactsDialog();
+    void showFilesView();
+  });
+  els.fileRefresh.addEventListener("click", () => void refreshFiles());
+  els.fileDiffClose.addEventListener("click", () => {
+    els.fileDiffWrap.hidden = true;
+  });
+  els.fileList.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const card = button.closest(".file-branch");
+    const branch = card?.dataset.branch;
+    if (!branch) return;
+    if (button.dataset.action === "diff") void openFileDiff(branch);
+    if (button.dataset.action === "push") void pushFileBranch(branch);
+    if (button.dataset.action === "discard") void discardFileBranch(branch);
   });
   els.boardSelect.addEventListener("change", () => {
     state.board.boardId = els.boardSelect.value;

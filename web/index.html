@@ -45,6 +45,12 @@
           </span>
           <span class="nav-text"><strong>运维对话</strong><span>主人固定维护通道</span></span>
         </button>
+        <button class="admin-nav-item" id="navFiles" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h10l6 6v10H4V4zM14 4v6h6M8 14h8M8 17h5"/></svg>
+          </span>
+          <span class="nav-text"><strong>文件</strong><span>工作分支 · 推送确认</span></span>
+        </button>
       </nav>
       <div class="side-section-head">
         <span>会话</span>
@@ -129,6 +135,24 @@
           </div>
         </div>
         <div class="board-list" id="boardList"></div>
+      </section>
+
+      <section class="board" id="fileView" aria-label="文件" hidden>
+        <div class="board-head">
+          <strong class="board-title">待推送的工作分支</strong>
+          <button class="btn ghost" id="fileRefresh" type="button">刷新</button>
+        </div>
+        <p class="board-desc" id="fileDesc">
+          智能体的改动只停在服务器侧工作分支；确认后才合并并推送到 GitHub 主干。
+        </p>
+        <div class="file-list" id="fileList"></div>
+        <div class="file-diff" id="fileDiffWrap" hidden>
+          <div class="board-head">
+            <strong class="board-title" id="fileDiffTitle">diff</strong>
+            <button class="btn ghost" id="fileDiffClose" type="button">关闭</button>
+          </div>
+          <pre class="file-diff-body" id="fileDiff"></pre>
+        </div>
       </section>
 
       <div class="new-pill" id="newPill" hidden>

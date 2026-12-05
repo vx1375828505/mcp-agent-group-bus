@@ -9,6 +9,7 @@ import { validateSlug } from "./config.js";
 import { EnrollmentService, inviteTtlFromHours } from "./enroll.js";
 import type { PublicInvite } from "./enroll.js";
 import { BusError, isBusError } from "./errors.js";
+import type { FileBridge } from "./files.js";
 import { applySecurityHeaders, readBody, readRawBody, writeJson } from "./http-util.js";
 import { log } from "./logger.js";
 import { HUMAN_AGENT } from "./service.js";
@@ -240,6 +241,13 @@ function requireHuman(agent: AgentConfig): void {
   }
 }
 
+function requireFileBridge(files: FileBridge | undefined): FileBridge {
+  if (!files) {
+    throw new BusError("INVALID_ARGUMENT", "file bridge is not configured", 503);
+  }
+  return files;
+}
+
 function sendStatic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
   const asset = STATIC_ASSETS[pathname];
   if (!asset) return false;
@@ -429,6 +437,7 @@ async function handleApi(
   secret: Buffer,
   secureCookies: boolean,
   url: URL,
+  files?: FileBridge,
 ): Promise<boolean> {
   const { pathname, searchParams } = url;
   const origin = requestOrigin(req, config, secureCookies);
@@ -499,6 +508,11 @@ async function handleApi(
         keep_original: config.attachmentKeepOriginal,
       },
       enrollment: { enabled: enrollment.enabled() },
+      files: {
+        enabled: Boolean(files),
+        main_branch: config.fileBridge?.mainBranch ?? "main",
+        subdir: config.fileBridge?.subdir ?? ".",
+      },
     });
     return true;
   }
@@ -539,6 +553,74 @@ async function handleApi(
       return true;
     }
     writeJson(res, 200, { agents: service.pushStats() });
+    return true;
+  }
+
+  // ------------------------------------------------------------ 文件桥（仅 human）
+
+  if (pathname === "/api/files/pending") {
+    requireHuman(identity);
+    const bridge = requireFileBridge(files);
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    const names = new Map(config.agents.map((agent) => [agent.id, agent.name]));
+    writeJson(res, 200, {
+      main: config.fileBridge?.mainBranch ?? "main",
+      subdir: config.fileBridge?.subdir ?? ".",
+      branches: bridge.pending().map((branch) => ({
+        ...branch,
+        agent_name: names.get(branch.agent_id) ?? null,
+      })),
+    });
+    return true;
+  }
+
+  if (pathname === "/api/files/diff") {
+    requireHuman(identity);
+    const bridge = requireFileBridge(files);
+    if (req.method !== "GET") {
+      res.writeHead(405, { allow: "GET" });
+      res.end();
+      return true;
+    }
+    const branch = searchParams.get("branch") ?? "";
+    if (!branch) {
+      throw new BusError("INVALID_ARGUMENT", "branch is required");
+    }
+    const path = searchParams.get("path") || undefined;
+    writeJson(res, 200, {
+      branch,
+      diff: bridge.diff(branch, path),
+    });
+    return true;
+  }
+
+  if (pathname === "/api/files/push" || pathname === "/api/files/discard") {
+    requireHuman(identity);
+    const bridge = requireFileBridge(files);
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" });
+      res.end();
+      return true;
+    }
+    const body = (await readBody(req, Math.min(config.maxBodyBytes, MAX_JSON_BYTES))) as
+      | Record<string, unknown>
+      | null;
+    if (!body || typeof body !== "object") {
+      throw new BusError("INVALID_ARGUMENT", "body must be a JSON object");
+    }
+    const branch = asOptionalString(body.branch, "branch") ?? "";
+    if (!branch) {
+      throw new BusError("INVALID_ARGUMENT", "branch is required");
+    }
+    if (pathname === "/api/files/push") {
+      writeJson(res, 200, { pushed: true, ...bridge.push(branch) });
+    } else {
+      writeJson(res, 200, bridge.discard(branch));
+    }
     return true;
   }
 
@@ -1127,6 +1209,7 @@ export async function handleWebRequest(
   secret: Buffer,
   secureCookies: boolean,
   url: URL,
+  files?: FileBridge,
 ): Promise<boolean> {
   applySecurityHeaders(res);
 
@@ -1188,6 +1271,7 @@ export async function handleWebRequest(
       secret,
       secureCookies,
       url,
+      files,
     );
   } catch (error) {
     if (res.headersSent) {

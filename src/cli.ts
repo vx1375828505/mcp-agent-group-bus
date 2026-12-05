@@ -5,6 +5,7 @@ import { AttachmentService } from "./attachments.js";
 import { loadConfig, requireStdioAgent } from "./config.js";
 import { MessageStore, openDatabase } from "./db.js";
 import { BusError } from "./errors.js";
+import { FileBridge } from "./files.js";
 import { createBusHttpServer } from "./http.js";
 import { log } from "./logger.js";
 import { MessageService } from "./service.js";
@@ -40,6 +41,14 @@ Environment:
   BUS_PUSH_MAX_ATTEMPTS Total attempts per delivery (default 4)
   BUS_PUSH_BASE_DELAY_MS  First retry delay (default 500, doubles each retry)
   BUS_PUSH_MAX_DELAY_MS   Retry delay cap (default 8000)
+  BUS_FILE_REPO_DIR     File bridge mirror directory (optional; enables file tools)
+  BUS_FILE_REPO_SUBDIR  Repo subdir exposed to file tools (default .)
+  BUS_FILE_GIT_REMOTE   Origin cloned by scripts/ops/file-bridge clone
+  BUS_FILE_MAIN_BRANCH  Main branch (default main)
+  BUS_FILE_MAX_BYTES    Max bytes per file (default 5242880)
+  BUS_FILE_IMAGE_MAX_BYTES     Max compressed image bytes (default 524288)
+  BUS_FILE_IMAGE_MAX_DIMENSION Max compressed image edge (default 1600)
+  BUS_FILE_GIT_TOKEN_ENV       Env var holding the push token (default GITHUB_TOKEN)
 
 Agent callback (agents.json):
   callback_url / callback_socket   Local HTTP endpoint or unix socket path
@@ -137,6 +146,7 @@ async function main(): Promise<void> {
   const store = new MessageStore(db);
   const attachments = new AttachmentService(store, config);
   const service = new MessageService(store, config, attachments);
+  const files = config.fileBridge ? new FileBridge(config.fileBridge) : undefined;
 
   if (args.cleanupAttachments) {
     const result = attachments.cleanup();
@@ -188,12 +198,12 @@ async function main(): Promise<void> {
       agents: config.agents.map((item) => item.id),
       agent_id: agent.id,
     });
-    await runStdio(service, agent);
+    await runStdio(service, agent, files);
     return;
   }
 
   const tls = loadTls(config);
-  const server = createBusHttpServer(config, service, tls, attachments);
+  const server = createBusHttpServer(config, service, tls, attachments, undefined, files);
   await listen(server, config);
   const displayHost = config.host === "0.0.0.0" ? "127.0.0.1" : config.host;
   log("info", "startup", {

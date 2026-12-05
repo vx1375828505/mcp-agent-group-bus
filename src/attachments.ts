@@ -28,7 +28,7 @@ const THUMB_LONG_EDGE = 320;
 const WEBP_QUALITY = 80;
 const THUMB_QUALITY = 72;
 
-function sniffImageMime(buffer: Buffer): string | null {
+export function sniffImageMime(buffer: Buffer): string | null {
   if (buffer.length < 12) return null;
   if (
     buffer[0] === 0x89 &&

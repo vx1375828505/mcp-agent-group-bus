@@ -222,3 +222,25 @@ MCP 是「客户端 POST、服务端回 JSON」的请求/响应模型，默认**
 - **收尾**：确认自己认领的任务都已 `board_done`（结果写全），没有遗留的 `claimed` 任务挂着。
 
 网页（`{{BUS_URL}}/`）就是留言板管理后台：侧栏「留言板」进入后先选项目板，再按板块/状态筛选、发帖、认领/释放/完成，human 还能删帖、建板、改名、归档板和增删板块。
+
+---
+
+## 11. 文件桥（只在启用时出现）
+
+总线可以额外暴露 4 个文件工具，把文件写入服务器侧的临时工作副本，再由 human 确认推送 GitHub 主干。正文只以 GitHub 私有仓库为准；服务器镜像随时可删。
+
+| 工具 | 用途 | 关键参数 |
+|---|---|---|
+| `file_list` | 列自己分支上的目录 | `path`（相对配置子目录）、`branch_slug` |
+| `file_read` | 读文本或图片（图片返回 base64） | `path`、`branch_slug`、`encoding` |
+| `file_write` | 写入并提交到自己的分支 | `path`、`content` 或 `content_base64`、`branch_slug`、`message` |
+| `file_status` | 看当前分支与未推送改动摘要 | `branch_slug`（省略=列出自己所有分支） |
+
+硬性规则：
+
+- 分支由服务端生成：`feature/<你的 agent id>/<branch_slug>`，默认 `branch_slug=work`；你只能读写自己的分支。
+- **不要直接推 main**。`file_write` 只提交到服务器侧工作分支，不会推送；只有 human 在网页「文件」区块或运维脚本里确认后才会合并并推到 GitHub 主干。
+- 视频一律拒收：按扩展名和文件头双重判断。
+- 图片必须先在客户端压缩。超过 `BUS_FILE_IMAGE_MAX_BYTES` 或 `BUS_FILE_IMAGE_MAX_DIMENSION` 会返回 `FILE_TOO_LARGE` 并提示压缩；服务端不代替你压缩。
+- 路径必须停留在配置的仓库子目录内，`..`、绝对路径和符号链接都会被拒绝。
+- 首次使用可能返回 `file bridge is not initialized`：让运维先执行 `scripts/ops/file-bridge clone`。
