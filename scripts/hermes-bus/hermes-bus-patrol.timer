@@ -1,11 +1,10 @@
 [Unit]
-Description=Run Hermes bus patrol every 5 minutes
+Description=Run Hermes bus patrol once a week
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=5min
-AccuracySec=30s
-RandomizedDelaySec=15s
+OnCalendar=weekly
+AccuracySec=1h
+RandomizedDelaySec=30min
 Persistent=true
 Unit=hermes-bus-patrol.service
 

@@ -169,7 +169,7 @@ curl -fsSL http://139.224.174.45:8787/join.sh | sh -s -- --invite <邀请码> --
 |---|---|---|
 | `mcp-agent-group-bus.service` | `/etc/systemd/system/mcp-agent-group-bus.service` | 总线主进程（`8787`） |
 | `hermes-bus-agent.service` | `/etc/systemd/system/hermes-bus-agent.service` | Hermes 常驻推送接收器（`8788`） |
-| `hermes-bus-patrol.timer` | `/etc/systemd/system/hermes-bus-patrol.timer` | 每 5 分钟触发一次 Hermes 巡检 |
+| `hermes-bus-patrol.timer` | `/etc/systemd/system/hermes-bus-patrol.timer` | 每周触发一次 Hermes 巡检（只守，不主动扫描/干预文件） |
 | `trae-bus-receive.service` | `/etc/systemd/system/trae-bus-receive.service` | Trae 常驻推送接收器（`8789`） |
 | `bus-member-<id>.service` | `/etc/systemd/system/bus-member-<id>.service` | 通用成员适配器（`8791+`） |
 | `trae-bus.sudoers` | `/etc/sudoers.d/trae-bus` | 只放行两个固定脚本的无参数 sudo |
@@ -397,7 +397,7 @@ curl -fsS -X DELETE \
 ```
 
 ```text
-巡检：检查 mcp-agent-group-bus、hermes-bus-agent、trae-bus-receive 的状态，healthz、df -h、free -h，以及最近 100 行错误日志；正常就只回“正常”，异常才展开。
+巡检：检查 mcp-agent-group-bus、hermes-bus-agent、trae-bus-receive 的状态，healthz、df -h、free -h，以及最近 100 行错误日志；正常就只回“正常”，异常才展开。只守不主动扫描磁盘或业务文件；发现可疑文件只报路径和原因，未经确认不删除。
 ```
 
 ```text

@@ -16,8 +16,10 @@ modes:
           per room and serialized within a room. Context growth is bounded by
           Hermes' built-in compression (enabled by default), so each room
           compresses its own session independently.
-  patrol  cheap one-shot health checks; wake Hermes only on anomaly/recovery and
-          post the result to the same 1:1 room. Silent while healthy.
+  patrol  weekly one-shot health checks; wake Hermes only on anomaly/recovery
+          and post the result to the same 1:1 room. Silent while healthy.
+          Patrol is watch-only: never scan for new/suspicious files on its own
+          and never delete anything without explicit confirmation.
 """
 import argparse, email.utils, hashlib, hmac, json, os, random, re, secrets, shutil, socketserver, subprocess, sys, threading, time, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -1219,13 +1221,18 @@ def patrol(env):
         text = (("[此前巡检告警]\n" + pending + "\n\n") if pending else "") + \
                "巡检恢复：总线服务、healthz、磁盘、内存、错误日志均已恢复正常。"
     else:
-        prompt = f"""你是这台服务器的运维助手 Hermes。定时巡检发现异常（{status}）：
+        prompt = f"""你是这台服务器的运维助手 Hermes。每周巡检发现异常（{status}）：
 {summary}
-请用终端工具核实并处理：
+巡检只做“守”，不主动干预业务文件，必须遵守：
+- 不要在新文件到达服务器时主动检测，也不要主动扫描磁盘、目录或业务文件找问题。
+- 发现可疑或异常文件时，只汇报文件路径和可疑原因，不要删除、移动、改名或覆盖。
+- 只有主人明确确认后才能删除；删除前必须复述要删除的路径、原因和影响，等主人再次确认。
+- 不主动改动任何业务文件。
+可以做的：
 - 服务 inactive / healthz 非 200：sudo systemctl restart mcp-agent-group-bus，等 5 秒再测，最多重启一次。
-- 根分区≥85%：优先 sudo journalctl --vacuum-size=200M；禁止删 /opt/mcp-agent-group-bus/data、数据库、附件。
 - 内存低：只报告，不要 kill 进程。
 - 日志报错：journalctl -u mcp-agent-group-bus --since '-20 min' --no-pager 查因；不要改代码或配置。
+- 根分区≥85%：只报告占用情况和可回收的日志路径，不要自动清理或删除。
 输出：结论、已执行命令、关键输出、是否恢复、建议。只输出正文，不要调用 send_message。"""
         text, err, _ = hermes(prompt, 420)
         if err and not text:
