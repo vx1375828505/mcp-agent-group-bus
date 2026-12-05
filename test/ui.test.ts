@@ -230,6 +230,42 @@ describe("web page", () => {
     expect(total).toBeLessThan(240 * 1024);
   });
 
+  it("splits file uploads into camera, photo and any-file entries", async () => {
+    const html = await (await api("/")).text();
+    for (const id of ["fileCameraBtn", "filePhotoBtn", "fileUploadBtn"]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+
+    const inputTag = (id: string) =>
+      html.match(new RegExp(`<input[^>]*id="${id}"[^>]*>`))?.[0] ?? "";
+    const camera = inputTag("fileCameraInput");
+    expect(camera).toContain('accept="image/*"');
+    expect(camera).toContain('capture="environment"');
+
+    const photo = inputTag("filePhotoInput");
+    expect(photo).toContain('accept="image/png,image/jpeg,image/webp,image/gif"');
+    expect(photo).toContain("multiple");
+    expect(photo).not.toContain("video");
+
+    const anyFile = inputTag("fileUploadInput");
+    expect(anyFile).toContain('accept="*/*"');
+    expect(anyFile).toContain("multiple");
+
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).toContain("els.fileCameraBtn.addEventListener");
+    expect(script).toContain("els.filePhotoBtn.addEventListener");
+    expect(script).toContain("els.fileUploadBtn.addEventListener");
+    expect(script).toContain("视频不支持上传");
+  });
+
+  it("shows the project name instead of the internal board id in the upload target", async () => {
+    const script = await (await api("/ui/app.js")).text();
+    expect(script).toContain("function fileProjectName(project)");
+    expect(script).toContain("board ? board.name : project");
+    expect(script).toContain("上传到：${fileProjectName(folder.project)}");
+    expect(script).not.toContain("上传到：${folder.project}");
+  });
+
   it("ships the free-form ops command, copy and audit history entry points", async () => {
     const html = await (await api("/")).text();
     for (const id of [

@@ -197,6 +197,28 @@ describe("server file board", () => {
 });
 
 describe("upload limits and media checks", () => {
+  it("accepts documents, spreadsheets, archives, scripts, text and images", async () => {
+    const samples: Array<[string, Buffer | string]> = [
+      ["report.docx", Buffer.from("PK\x03\x04docx")],
+      ["table.xlsx", Buffer.from("PK\x03\x04xlsx")],
+      ["manual.pdf", Buffer.from("%PDF-1.4\n")],
+      ["bundle.zip", Buffer.from("PK\x03\x04zip")],
+      ["deploy.sh", Buffer.from("#!/bin/sh\necho ok\n")],
+      ["notes.txt", Buffer.from("hello\n")],
+    ];
+    for (const [name, data] of samples) {
+      const response = await upload("brd_types", "", name, data);
+      expect(response.status, name).toBe(201);
+    }
+
+    const png = await sharp({
+      create: { width: 8, height: 8, channels: 3, background: "#ffffff" },
+    })
+      .png()
+      .toBuffer();
+    expect((await upload("brd_types", "", "tiny.png", png)).status).toBe(201);
+  });
+
   it("rejects files above 10MB with a readable message", async () => {
     const response = await upload("brd_limits", "", "big.bin", Buffer.alloc(10 * 1024 * 1024 + 1));
     expect(response.status).toBe(413);

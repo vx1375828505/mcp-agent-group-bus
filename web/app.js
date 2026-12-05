@@ -133,7 +133,11 @@
     fileDesc: $("#fileDesc"),
     fileTree: $("#fileTree"),
     fileRefresh: $("#fileRefresh"),
+    fileCameraBtn: $("#fileCameraBtn"),
+    filePhotoBtn: $("#filePhotoBtn"),
     fileUploadBtn: $("#fileUploadBtn"),
+    fileCameraInput: $("#fileCameraInput"),
+    filePhotoInput: $("#filePhotoInput"),
     fileUploadInput: $("#fileUploadInput"),
     fileUsageText: $("#fileUsageText"),
     fileUsageBar: $("#fileUsageBar"),
@@ -2475,10 +2479,17 @@
     await openFilePreview(project, entry);
   }
 
+  function fileProjectName(project) {
+    const board = state.files.projects.find((item) => item.id === project);
+    return board ? board.name : project;
+  }
+
   function updateFileDesc() {
     const folder = selectedFolder();
     els.fileDesc.textContent = folder
-      ? `上传到：${folder.project}${folder.path ? ` / ${folder.path}` : " / 根目录"}`
+      ? `上传到：${fileProjectName(folder.project)}${
+          folder.path ? ` / ${folder.path}` : " / 根目录"
+        }`
       : "一个项目一个顶层文件夹。点文件夹展开，点文件在右侧预览；文本可在线编辑保存。";
   }
 
@@ -2622,6 +2633,36 @@
     link.remove();
   }
 
+  const VIDEO_FILE_EXTENSIONS = new Set([
+    ".mp4",
+    ".m4v",
+    ".mov",
+    ".avi",
+    ".mkv",
+    ".webm",
+    ".flv",
+    ".wmv",
+    ".mpeg",
+    ".mpg",
+    ".3gp",
+    ".3g2",
+    ".ogv",
+    ".ts",
+    ".m2ts",
+    ".mts",
+    ".vob",
+    ".rm",
+    ".rmvb",
+    ".asf",
+  ]);
+
+  function isVideoFile(file) {
+    if (file.type.startsWith("video/")) return true;
+    const name = file.name.toLowerCase();
+    const dot = name.lastIndexOf(".");
+    return dot !== -1 && VIDEO_FILE_EXTENSIONS.has(name.slice(dot));
+  }
+
   async function uploadSelectedFiles(files) {
     const folder = selectedFolder();
     if (!folder) {
@@ -2632,7 +2673,16 @@
     const limit = Math.round(maxBytes / (1024 * 1024));
     let ok = 0;
     let failed = 0;
+    const candidates = [];
     for (const file of files) {
+      if (isVideoFile(file)) {
+        toast("视频不支持上传");
+        failed += 1;
+        continue;
+      }
+      candidates.push(file);
+    }
+    for (const file of candidates) {
       if (file.size > maxBytes) {
         toast(`超过 ${limit}M 上限，请先压缩或换种方式传`);
         failed += 1;
@@ -2652,7 +2702,13 @@
         });
         const payload = await response.json().catch(() => null);
         if (!response.ok) {
-          throw new Error(payload?.error?.message || `上传失败（HTTP ${response.status}）`);
+          const message = payload?.error?.message || `上传失败（HTTP ${response.status}）`;
+          const code = payload?.error?.code;
+          throw new Error(
+            code === "UNSUPPORTED_MEDIA_TYPE" && /video/i.test(message)
+              ? "视频不支持上传"
+              : message,
+          );
         }
         ok += 1;
         if (payload?.usage) {
@@ -4084,12 +4140,16 @@
   els.cleanupInvitesCancel.addEventListener("click", closeCleanupInvites);
   els.cleanupInvitesConfirm.addEventListener("click", () => void confirmCleanupInvites());
   els.fileRefresh.addEventListener("click", () => void refreshFiles());
+  els.fileCameraBtn.addEventListener("click", () => els.fileCameraInput.click());
+  els.filePhotoBtn.addEventListener("click", () => els.filePhotoInput.click());
   els.fileUploadBtn.addEventListener("click", () => els.fileUploadInput.click());
-  els.fileUploadInput.addEventListener("change", () => {
-    const files = [...els.fileUploadInput.files];
-    els.fileUploadInput.value = "";
-    if (files.length) void uploadSelectedFiles(files);
-  });
+  for (const input of [els.fileCameraInput, els.filePhotoInput, els.fileUploadInput]) {
+    input.addEventListener("change", () => {
+      const files = [...input.files];
+      input.value = "";
+      if (files.length) void uploadSelectedFiles(files);
+    });
+  }
   els.fileNewDir.addEventListener("click", () => void createDirectory());
   els.fileRename.addEventListener("click", () => void renameSelectedNode());
   els.fileDelete.addEventListener("click", () => void deleteSelectedNode());

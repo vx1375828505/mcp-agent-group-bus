@@ -141,7 +141,9 @@
         <div class="board-head files-head">
           <strong class="board-title">文件</strong>
           <div class="files-actions">
-            <button class="btn" id="fileUploadBtn" type="button">上传</button>
+            <button class="btn" id="fileCameraBtn" type="button">拍照</button>
+            <button class="btn" id="filePhotoBtn" type="button">相册/照片</button>
+            <button class="btn" id="fileUploadBtn" type="button">文件</button>
             <button class="btn ghost" id="fileRefresh" type="button">刷新</button>
           </div>
         </div>
@@ -177,7 +179,9 @@
             </div>
           </div>
         </div>
-        <input class="file-input" id="fileUploadInput" type="file" multiple tabindex="-1">
+        <input class="file-input" id="fileCameraInput" type="file" accept="image/*" capture="environment" tabindex="-1">
+        <input class="file-input" id="filePhotoInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1">
+        <input class="file-input" id="fileUploadInput" type="file" accept="*/*" multiple tabindex="-1">
       </section>
 
       <section class="board" id="invitesView" aria-label="成员" hidden>
