@@ -257,6 +257,10 @@ describe("web page", () => {
     ]) {
       expect(script).toContain(token);
     }
+    // 执行中且 15 秒没有任何变化就自动对账，不能等到 600 秒 deadline。
+    expect(script).toContain("const OPS_STALL_RECONCILE_MS = 15_000;");
+    expect(script).toContain("now - state.ops.signalAt >= OPS_STALL_RECONCILE_MS");
+    expect(script).toContain("reconcileOpsRun(runId)");
 
     const css = await (await api("/ui/style.css")).text();
     expect(css).toContain(".ops-free-input");

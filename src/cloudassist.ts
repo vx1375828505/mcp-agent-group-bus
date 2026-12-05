@@ -314,16 +314,26 @@ function toCloudInvocationSummary(
   return {
     invokeId,
     command: decodeCloudCommand(item.CommandContent ?? item.commandContent),
+    // 汇总记录的状态字段是 InvocationStatus；兼容 InvokeStatus / InvokeRecordStatus。
     status:
       pickString(
+        item.InvocationStatus,
         item.InvokeStatus,
         item.InvokeRecordStatus,
+        nested.InvocationStatus,
         nested.InvokeRecordStatus,
         nested.InvokeStatus,
       ) ?? "Unknown",
     exitCode: pickNumber(item.ExitCode, nested.ExitCode),
-    startedAt: pickString(item.StartTime, item.CreationTime, nested.StartTime),
-    finishedAt: pickString(item.EndTime, nested.FinishedTime),
+    startedAt: pickString(nested.StartTime, item.StartTime, item.CreationTime),
+    // 实例级结束时间是 FinishTime；兼容 FinishedTime / EndTime。
+    finishedAt: pickString(
+      nested.FinishTime,
+      nested.FinishedTime,
+      item.EndTime,
+      item.FinishTime,
+      item.FinishedTime,
+    ),
     errorCode: pickString(item.ErrorCode, nested.ErrorCode),
     errorInfo: pickString(item.ErrorInfo, nested.ErrorInfo),
   };
@@ -464,19 +474,38 @@ export function createAliyunEcsClient(
         InstanceId: credentials.instanceId,
       });
 
+      // 阿里云真实响应把单实例结果放在 Invocation.InvocationResults.InvocationResult；
+      // 兼容旧响应/测试桩里的 Invocation.Results、顶层 InvocationResults 和
+      // InvokeInstances.InvokeInstance。取错层级会得到空对象，状态永远读成 Unknown。
       const invocation = isRecord(payload.Invocation) ? payload.Invocation : {};
-      const results = isRecord(invocation.Results)
-        ? invocation.Results.InvocationResult
-        : undefined;
-      const list = Array.isArray(results) ? results : results ? [results] : [];
-      const matched =
-        list.find(
-          (item) => isRecord(item) && item.InstanceId === credentials.instanceId,
-        ) ?? list[0];
-      const data = isRecord(matched) ? matched : {};
+      const results = [
+        isRecord(invocation.InvocationResults)
+          ? invocation.InvocationResults.InvocationResult
+          : undefined,
+        isRecord(invocation.Results) ? invocation.Results.InvocationResult : undefined,
+        isRecord(payload.InvocationResults)
+          ? payload.InvocationResults.InvocationResult
+          : undefined,
+        isRecord(invocation.InvokeInstances)
+          ? invocation.InvokeInstances.InvokeInstance
+          : undefined,
+      ]
+        .flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
+        .filter(isRecord);
+      const data =
+        results.find((entry) => entry.InstanceId === credentials.instanceId) ??
+        results[0] ??
+        {};
 
+      // 单实例执行结果优先看 InvocationStatus（Running/Success/Failed/Timeout），
+      // 再退回 InvokeRecordStatus 等字段；任一处取不到才是 Unknown。
       const status = String(
-        data.InvokeRecordStatus ?? data.InvokeStatus ?? invocation.InvokeStatus ?? "Unknown",
+        data.InvocationStatus ??
+          data.InvokeRecordStatus ??
+          data.InvokeStatus ??
+          invocation.InvocationStatus ??
+          invocation.InvokeStatus ??
+          "Unknown",
       );
       const rawExitCode = data.ExitCode;
       const exitCode =
@@ -492,8 +521,8 @@ export function createAliyunEcsClient(
         status,
         exitCode: Number.isFinite(exitCode) ? exitCode : null,
         output,
-        finishedAt:
-          typeof data.FinishedTime === "string" ? data.FinishedTime : null,
+        // DescribeInvocationResults 用 FinishedTime，DescribeInvocations 用 FinishTime。
+        finishedAt: pickString(data.FinishedTime, data.FinishTime),
         errorCode:
           typeof data.ErrorCode === "string" && data.ErrorCode ? data.ErrorCode : null,
         errorInfo:
@@ -534,6 +563,10 @@ const TERMINAL_STATUSES = new Set([
   "stopped",
   "timeout",
   "invalid",
+  "error",
+  "aborted",
+  "partialfailed",
+  "terminated",
   "cancelled",
   "canceled",
 ]);
@@ -615,6 +648,10 @@ function mapCloudStatus(raw: string, exitCode: number | null): OpsRunStatus {
     status === "stopped" ||
     status === "stopping" ||
     status === "invalid" ||
+    status === "error" ||
+    status === "aborted" ||
+    status === "partialfailed" ||
+    status === "terminated" ||
     status === "cancelled" ||
     status === "canceled"
   ) {
@@ -996,7 +1033,13 @@ export class CloudAssistService {
     const status = mapCloudStatus(record.status, record.exit_code);
     const started = record.started_at ? Date.parse(record.started_at) : NaN;
     const finished = record.finished_at ? Date.parse(record.finished_at) : NaN;
-    const ended = Number.isFinite(finished) ? finished : this.now().getTime();
+    // 终态耗时只认 FinishTime - StartTime；只有仍在执行时才用当前时间推算，
+    // 否则回看一条 32 秒的云端命令会显示成“现在 - 开始时间”的几十分钟。
+    const ended = Number.isFinite(finished)
+      ? finished
+      : status === "running"
+        ? this.now().getTime()
+        : started;
     const elapsed =
       Number.isFinite(started) && Number.isFinite(ended)
         ? Math.max(0, ended - started)
@@ -1165,7 +1208,13 @@ export class CloudAssistService {
 
   private view(row: OpsRunRecord): OpsRunView {
     const started = Date.parse(row.started_at);
-    const ended = row.finished_at ? Date.parse(row.finished_at) : this.now().getTime();
+    const finished = row.finished_at ? Date.parse(row.finished_at) : NaN;
+    // 与云端记录一致：终态用起止时间，只有仍在执行时才用当前时间推算。
+    const ended = Number.isFinite(finished)
+      ? finished
+      : row.status === "running"
+        ? this.now().getTime()
+        : started;
     const elapsed =
       Number.isFinite(started) && Number.isFinite(ended)
         ? Math.max(0, ended - started)

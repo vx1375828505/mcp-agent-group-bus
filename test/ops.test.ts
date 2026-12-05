@@ -484,6 +484,83 @@ describe("CloudAssistService", () => {
     secondStore.close();
   });
 
+  it("自重启后按真实云助手响应（Invocation.InvocationResults）恢复终态，不再停在执行中", async () => {
+    const runId = "ops_resume_real_shape";
+    store!.createOpsRun({
+      run_id: runId,
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: FREE_COMMAND_ID,
+      command: "cd /opt/mcp-agent-group-bus && systemctl restart mcp-agent-group-bus",
+      status: "running",
+      invoke_id: "t-real-shape",
+      exit_code: null,
+      output: "",
+      error: null,
+      started_at: new Date(Date.now() - 20_000).toISOString(),
+      finished_at: null,
+    });
+
+    // 与阿里云真实响应一致：单实例结果在 Invocation.InvocationResults 下。
+    const fetchImpl: FetchLike = async (url) => {
+      const action = new URL(url).searchParams.get("Action");
+      if (action !== "DescribeInvocationResults") {
+        throw new Error(`unexpected action ${action}`);
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            RequestId: "req-real-shape",
+            Invocation: {
+              PageSize: 1,
+              PageNumber: 1,
+              TotalCount: 1,
+              InvocationResults: {
+                InvocationResult: [
+                  {
+                    InstanceId: CREDS_ENV.ALIYUN_INSTANCE_ID,
+                    InvocationStatus: "Success",
+                    InvokeRecordStatus: "Finished",
+                    ExitCode: 0,
+                    Output: Buffer.from("deployed ok\n").toString("base64"),
+                    StartTime: "2026-12-05T10:21:10Z",
+                    FinishedTime: "2026-12-05T10:21:42Z",
+                  },
+                ],
+              },
+            },
+          }),
+      };
+    };
+    const client = createAliyunEcsClient(
+      {
+        accessKeyId: CREDS_ENV.ALIYUN_ACCESS_KEY_ID!,
+        accessKeySecret: CREDS_ENV.ALIYUN_ACCESS_KEY_SECRET!,
+        regionId: CREDS_ENV.ALIYUN_REGION_ID!,
+        instanceId: CREDS_ENV.ALIYUN_INSTANCE_ID!,
+      },
+      { fetch: fetchImpl },
+    );
+
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+    });
+
+    await cloud.waitFor(runId);
+    const run = cloud.get(runId)!;
+    // 修复前响应层级取错会读成 Unknown，状态一直是“执行中”、输出为空。
+    expect(run.status).toBe("success");
+    expect(run.exit_code).toBe(0);
+    expect(run.output).toBe("deployed ok\n");
+    expect(run.finished_at).toBe("2026-12-05T10:21:42Z");
+  });
+
   it("启动恢复扫描遇到临时数据库错误会重试，不会静默放弃", async () => {
     const runId = "ops_recovery_retry";
     store!.createOpsRun({
@@ -973,6 +1050,155 @@ describe("云控制台执行历史", () => {
     const cached = store!.getCloudInvocation("inv-external")!;
     expect(cached.output).toBe("");
     expect(cached.output_cached).toBe(false);
+  });
+
+  it("云端完成记录按 FinishTime − StartTime 计算耗时，而不是现在减开始时间", async () => {
+    // 现在距离开始约 44 分钟；真实执行只有 32 秒。
+    const now = new Date("2026-12-05T09:14:48.000Z");
+    const fetchImpl: FetchLike = async (url) => {
+      const action = new URL(url).searchParams.get("Action");
+      if (action !== "DescribeInvocations") {
+        throw new Error(`unexpected action ${action}`);
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            Invocations: {
+              Invocation: [
+                {
+                  InvokeId: "inv-finish-time",
+                  CommandContent: Buffer.from("apt-get update").toString("base64"),
+                  InvocationStatus: "Success",
+                  InvokeInstances: {
+                    InvokeInstance: [
+                      {
+                        InstanceId: CREDS_ENV.ALIYUN_INSTANCE_ID,
+                        InvocationStatus: "Success",
+                        ExitCode: 0,
+                        StartTime: "2026-12-05T08:30:00Z",
+                        FinishTime: "2026-12-05T08:30:32Z",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+      };
+    };
+    const client = createAliyunEcsClient(
+      {
+        accessKeyId: CREDS_ENV.ALIYUN_ACCESS_KEY_ID!,
+        accessKeySecret: CREDS_ENV.ALIYUN_ACCESS_KEY_SECRET!,
+        regionId: CREDS_ENV.ALIYUN_REGION_ID!,
+        instanceId: CREDS_ENV.ALIYUN_INSTANCE_ID!,
+      },
+      { fetch: fetchImpl, now: () => now },
+    );
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+      now: () => now,
+    });
+
+    const { runs } = await cloud.listMerged(50);
+    const entry = runs.find((run) => run.invoke_id === "inv-finish-time")!;
+    expect(entry.status).toBe("success");
+    expect(entry.started_at).toBe("2026-12-05T08:30:00Z");
+    expect(entry.finished_at).toBe("2026-12-05T08:30:32Z");
+    expect(entry.elapsed_ms).toBe(32_000);
+  });
+
+  it("仍在执行的记录耗时随刷新增长，而不是固定不变", async () => {
+    let now = new Date("2026-12-05T08:00:05.000Z");
+    const client: EcsClient = {
+      async runCommand() {
+        throw new Error("not used");
+      },
+      async describeInvocationResults() {
+        throw new Error("not used");
+      },
+      async describeInvocations() {
+        return {
+          invocations: [
+            {
+              invokeId: "inv-cloud-running",
+              command: "sleep 30",
+              status: "Running",
+              exitCode: null,
+              startedAt: "2026-12-05T08:00:00.000Z",
+              finishedAt: null,
+              errorCode: null,
+              errorInfo: null,
+            },
+          ],
+          nextToken: null,
+        };
+      },
+    };
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client,
+      sleep: noSleep,
+      pollIntervalMs: 1,
+      now: () => now,
+    });
+
+    const first = (await cloud.listMerged(10)).runs.find(
+      (run) => run.invoke_id === "inv-cloud-running",
+    )!;
+    expect(first.status).toBe("running");
+    expect(first.elapsed_ms).toBe(5_000);
+
+    now = new Date("2026-12-05T08:00:12.000Z");
+    const second = (await cloud.listMerged(10)).runs.find(
+      (run) => run.invoke_id === "inv-cloud-running",
+    )!;
+    expect(second.elapsed_ms).toBe(12_000);
+  });
+
+  it("本地执行中记录耗时随刷新增长，终态后固定为起止时间差", () => {
+    let now = new Date("2026-12-05T08:00:08.000Z");
+    const cloud = new CloudAssistService({
+      audit: store!,
+      env: CREDS_ENV,
+      client: finishedClient(),
+      sleep: noSleep,
+      pollIntervalMs: 1,
+      now: () => now,
+    });
+    store!.createOpsRun({
+      run_id: "ops_local_elapsed",
+      actor_id: "human",
+      actor_kind: "human",
+      command_id: FREE_COMMAND_ID,
+      command: "sleep 30",
+      status: "running",
+      invoke_id: "inv-local-elapsed",
+      exit_code: null,
+      output: "",
+      error: null,
+      started_at: "2026-12-05T08:00:00.000Z",
+      finished_at: null,
+    });
+    expect(cloud.get("ops_local_elapsed")!.elapsed_ms).toBe(8_000);
+
+    now = new Date("2026-12-05T08:00:21.000Z");
+    expect(cloud.get("ops_local_elapsed")!.elapsed_ms).toBe(21_000);
+
+    store!.updateOpsRun("ops_local_elapsed", {
+      status: "success",
+      finished_at: "2026-12-05T08:00:30.000Z",
+    });
+    // 终态后不再随 now 增长。
+    now = new Date("2026-12-05T09:00:00.000Z");
+    expect(cloud.get("ops_local_elapsed")!.elapsed_ms).toBe(30_000);
   });
 
   it("DescribeInvocations 403 时降级为本地记录并给出可读提示", async () => {

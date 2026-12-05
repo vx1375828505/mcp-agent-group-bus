@@ -2781,8 +2781,11 @@
   const OPS_POLL_RETRY_BASE_MS = 1500;
   const OPS_POLL_RETRY_MAX_MS = 5000;
   const OPS_DEADLINE_BUFFER_MS = 5000;
-  /** 轮询超过这么久没有可见进展（状态/输出/退出码都没变）就主动对账一次。 */
-  const OPS_STALL_RECONCILE_MS = 20_000;
+  /**
+   * 轮询超过 15 秒没有任何可见变化（状态/输出/退出码/错误都没变）就主动对账一次。
+   * 自重启命令会让服务端短暂失去轮询任务，不能等到 600 秒 deadline 才兜底。
+   */
+  const OPS_STALL_RECONCILE_MS = 15_000;
   const OPS_REQUEST_TIMEOUT_MS = 12_000;
   const OPS_RUN_STORAGE_KEY = "bus.ops.runId";
 
